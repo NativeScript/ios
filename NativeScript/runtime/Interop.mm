@@ -321,8 +321,7 @@ int Interop::ConsumedObjectArgumentIndex(SEL selector, const TypeEncoding* typeE
 
 bool Interop::IsObjectEncoding(const TypeEncoding* typeEncoding) {
   BinaryTypeEncodingType type = typeEncoding->type;
-  return type == BinaryTypeEncodingType::IdEncoding ||
-         type == BinaryTypeEncodingType::InterfaceDeclarationReference ||
+  return type == BinaryTypeEncodingType::IdEncoding || typeEncoding->isInterfaceReference() ||
          type == BinaryTypeEncodingType::InstanceTypeEncoding;
 }
 
@@ -389,8 +388,8 @@ void Interop::SetFFIParams(Local<Context> context, const TypeEncoding* typeEncod
 }
 
 bool Interop::isRefTypeEqual(const TypeEncoding* typeEncoding, const char* clazz) {
-  std::string n(&typeEncoding->details.interfaceDeclarationReference.name.value());
-  return n.compare(clazz) == 0;
+  const char* name = typeEncoding->interfaceName();
+  return name != nullptr && std::string(name).compare(clazz) == 0;
 }
 
 // this is experimental. Maybe we can have something like this to wrap all Local<Value> to avoid
@@ -527,8 +526,7 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
     FFICall::DisposeFFIType(ffiType, typeEncoding);
     memset(dest, 0, size);
   } else if (argHelper.isBool()) {
-    if (typeEncoding->type == BinaryTypeEncodingType::InterfaceDeclarationReference &&
-        isRefTypeEqual(typeEncoding, "NSNumber")) {
+    if (typeEncoding->isInterfaceReference() && isRefTypeEqual(typeEncoding, "NSNumber")) {
       bool value = tns::ToBool(arg);
       NSNumber* num = [NSNumber numberWithBool:value];
       Interop::SetValue(dest, num);
@@ -604,15 +602,14 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
       throw NativeScriptException("Only one character string can be converted to unichar.");
     }
     Interop::SetValue(dest, c);
-  } else if (argHelper.isString() &&
-             (typeEncoding->type == BinaryTypeEncodingType::InterfaceDeclarationReference ||
-              typeEncoding->type == BinaryTypeEncodingType::IdEncoding)) {
+  } else if (argHelper.isString() && (typeEncoding->isInterfaceReference() ||
+                                      typeEncoding->type == BinaryTypeEncodingType::IdEncoding)) {
     NSString* result = tns::ToNSString(isolate, arg);
     Interop::SetValue(dest, result);
   } else if (Interop::IsNumbericType(typeEncoding->type) || tns::IsNumber(arg)) {
     double value = tns::ToNumber(isolate, arg);
 
-    if (typeEncoding->type == BinaryTypeEncodingType::InterfaceDeclarationReference ||
+    if (typeEncoding->isInterfaceReference() ||
         typeEncoding->type == BinaryTypeEncodingType::IdEncoding) {
       // NSNumber
       NSNumber* num = [NSNumber numberWithDouble:value];
@@ -991,8 +988,8 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
     }
 
     bool isNSArray = false;
-    if (typeEncoding->type == BinaryTypeEncodingType::InterfaceDeclarationReference) {
-      std::string name = typeEncoding->details.interfaceDeclarationReference.name.valuePtr();
+    if (typeEncoding->isInterfaceReference()) {
+      std::string name = typeEncoding->interfaceName();
       isNSArray = name == "NSArray";
     }
 
@@ -1577,7 +1574,7 @@ Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* type
     return instance;
   }
 
-  if (typeEncoding->type == BinaryTypeEncodingType::InterfaceDeclarationReference ||
+  if (typeEncoding->isInterfaceReference() ||
       typeEncoding->type == BinaryTypeEncodingType::IdEncoding ||
       typeEncoding->type == BinaryTypeEncodingType::InstanceTypeEncoding) {
     id result = call->GetResult<id>();
@@ -1621,8 +1618,8 @@ Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* type
     }
 
     if (marshalToPrimitive && [result isKindOfClass:[NSString class]]) {
-      if (typeEncoding->type == BinaryTypeEncodingType::InterfaceDeclarationReference) {
-        const char* returnClassName = typeEncoding->details.declarationReference.name.valuePtr();
+      if (typeEncoding->isInterfaceReference()) {
+        const char* returnClassName = typeEncoding->interfaceName();
         Class returnClass = objc_getClass(returnClassName);
         if (returnClass != nil && returnClass == [NSMutableString class]) {
           marshalToPrimitive = false;
@@ -1653,9 +1650,9 @@ Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* type
       return cached;
     }
 
-    // For NSProxy we will try to read the metadata from
-    // typeEncoding->details.interfaceDeclarationReference.name because class_getSuperclass will
-    // directly return NSProxy and thus missing to attach all instance members
+    // For NSProxy we will try to read the metadata from the encoding's interface name because
+    // class_getSuperclass will directly return NSProxy and thus missing to attach all instance
+    // members
     const TypeEncoding* te = [result isProxy] ? typeEncoding : nullptr;
 
     ObjCDataWrapper* wrapper = new ObjCDataWrapper(result, te);
@@ -1788,9 +1785,7 @@ std::vector<std::string> Interop::GetAdditionalProtocols(const TypeEncoding* typ
       const char* protocolName = (*it).valuePtr();
       additionalProtocols.push_back(protocolName);
     }
-  } else if (typeEncoding->type == BinaryTypeEncodingType::InterfaceDeclarationReference &&
-             typeEncoding->details.interfaceDeclarationReference._protocols.offset > 0) {
-    PtrTo<Array<String>> protocols = typeEncoding->details.interfaceDeclarationReference._protocols;
+  } else if (const Array<String>* protocols = typeEncoding->interfaceProtocols()) {
     for (auto it = protocols->begin(); it != protocols->end(); it++) {
       const char* protocolName = (*it).valuePtr();
       additionalProtocols.push_back(protocolName);

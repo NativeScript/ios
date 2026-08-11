@@ -36,10 +36,9 @@ private:
 
    public:
     BinarySerializer(MetaFile* file)
-        : heapWriter(file->heap_writer())
-        , typeEncodingSerializer(heapWriter)
-    {
-        this->file = file;
+        : heapWriter(file->heap_writer()),
+          typeEncodingSerializer(heapWriter, file) {
+      this->file = file;
     }
 
     void serializeContainer(std::vector<std::pair<clang::Module*, std::vector< ::Meta::Meta*> > >& container);
