@@ -73,6 +73,37 @@ describe(module.id, function () {
         expect(Object.keys(UIViewContentMode).length).toBe(39);
     });
 
+    it("enums keep values wider than 32 bits", function () {
+        expect(TNSWideEnum.TNSWideEnumLowest).toBe(-Math.pow(2, 63));
+        expect(TNSWideEnum.TNSWideEnumHighBit).toBe(Math.pow(2, 62));
+        expect(TNSWideEnum.TNSWideEnumFortyBits).toBe(Math.pow(2, 40));
+        expect(TNSWideEnum[Math.pow(2, 40)]).toBe("TNSWideEnumFortyBits");
+    });
+
+    it("the last of several members sharing a value names it", function () {
+        expect(TNSWideEnum.TNSWideEnumMinusTwo).toBe(-2);
+        expect(TNSWideEnum.TNSWideEnumMinusTwoAlias).toBe(-2);
+        expect(TNSWideEnum[-2]).toBe("TNSWideEnumMinusTwoAlias");
+    });
+
+    // Enums are built on first access, so nothing else may read TNSUntouchedEnum.
+    it("enums are built without running Object.prototype setters", function () {
+        let ran = false;
+        let untouched;
+        Object.defineProperty(Object.prototype, "TNSUntouchedEnumOnly", {
+            configurable: true,
+            get: function () { return "polluted"; },
+            set: function () { ran = true; },
+        });
+        try {
+            untouched = TNSUntouchedEnum;
+        } finally {
+            delete Object.prototype.TNSUntouchedEnumOnly;
+        }
+        expect(ran).toBe(false);
+        expect(untouched.TNSUntouchedEnumOnly).toBe(7);
+    });
+
     it("UIKit enums", function () {
         expect(UIPageViewControllerNavigationOrientation.Horizontal).toBe(0);
         expect(UIPageViewControllerTransitionStyle.Scroll).toBe(1);

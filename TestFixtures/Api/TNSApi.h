@@ -12,6 +12,18 @@ typedef NS_OPTIONS(NSInteger, TNSOptions) {
   TNSOption3 = 1 << 2,
 };
 
+typedef NS_ENUM(int64_t, TNSWideEnum) {
+  TNSWideEnumLowest = INT64_MIN,
+  TNSWideEnumHighBit = 1LL << 62,
+  TNSWideEnumFortyBits = 1LL << 40,
+  TNSWideEnumMinusTwo = -2,
+  TNSWideEnumMinusTwoAlias = TNSWideEnumMinusTwo,
+};
+
+typedef NS_ENUM(NSInteger, TNSUntouchedEnum) {
+  TNSUntouchedEnumOnly = 7,
+};
+
 enum { AnonymousEnumField = -1 };
 
 extern NSString* const TNSConstant;
