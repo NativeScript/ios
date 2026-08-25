@@ -239,6 +239,9 @@ require("./ExternalMemoryTests");
 // The runtime's launch-time JIT decision on Mac Catalyst
 require("./CatalystJitTests");
 
+// Objects a worker autoreleases while booting drain before its run loop starts
+require("./WorkerAutoreleasePoolTests");
+
 // Tests common for all runtimes (git submodule of NativeScript/common-runtime-tests-app).
 require("../shared/index").runAllTests();
 

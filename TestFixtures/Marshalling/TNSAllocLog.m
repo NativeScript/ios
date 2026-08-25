@@ -31,6 +31,20 @@
     TNSLog(@"TNSAllocLog dealloc");
 }
 
+static __weak TNSAllocLog* autoreleasedInstance;
+
++ (void)autoreleaseInstance {
+  // CFBridgingRetain moves the instance's ownership out of ARC so the
+  // CFAutorelease'd reference in the current pool is the only one left.
+  TNSAllocLog* instance = [[TNSAllocLog alloc] init];
+  autoreleasedInstance = instance;
+  CFAutorelease(CFBridgingRetain(instance));
+}
+
++ (BOOL)autoreleasedInstanceAlive {
+  return autoreleasedInstance != nil;
+}
+
 @end
 
 @implementation TNSSubstitutingInit
