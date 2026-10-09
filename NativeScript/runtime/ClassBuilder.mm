@@ -1002,10 +1002,15 @@ void ClassBuilder::RegisterNativeTypeScriptExtendsFunction(Local<Context> contex
         cache->CtorFuncs.emplace(extendedClassName, poExtendedClassCtorFunc);
 
         IMP newInitialize = imp_implementationWithBlock(^(id self) {
-          if (!isolateWrapper.IsValid()) {
+          // +initialize runs on whichever thread first messages the class.
+          IsolatePin pin = isolateWrapper.Pin();
+          if (!pin || !isolateWrapper.IsValid()) {
             return;
           }
           v8::Locker locker(isolate);
+          if (!isolateWrapper.IsValid()) {
+            return;
+          }
           Isolate::Scope isolate_scope(isolate);
           HandleScope handle_scope(isolate);
           Local<Context> context = Caches::Get(isolate)->GetContext();
