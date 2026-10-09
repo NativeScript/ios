@@ -98,6 +98,11 @@
 // the calling thread. Returns the retain count the background retain started from.
 + (NSUInteger)retainOnBackgroundQueueThenRelease:(__unsafe_unretained id)object;
 
+// Reads `collection` (an NSArray or NSDictionary) in a tight loop from
+// `threads` global-queue threads until `ms` have passed. Those loops hold the
+// last references to it, so its final release lands on one of them.
++ (void)query:(id)collection fromThreads:(int)threads forMilliseconds:(int)ms;
+
 - (void (^)())getBlock;
 - (void (^)())getBlockFromNative;
 
