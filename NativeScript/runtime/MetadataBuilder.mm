@@ -2002,9 +2002,8 @@ namespace {
 // and an alias naming a native override in between would be re-entered when
 // that override calls super. Every replaced class gets an alias of its own,
 // which a later replacement keeps, so it never names an earlier replacement.
-void ReplaceKeepingOriginal(Class klass, SEL selector, const char* selectorName, IMP imp,
-                            const char* types) {
-  SEL alias = sel_registerName((Constants::SwizzledPrefix + selectorName).c_str());
+void ReplaceKeepingOriginal(Class klass, SEL selector, IMP imp, const char* types) {
+  SEL alias = Interop::RegisterSwizzledSelector(selector);
   bool inheritsAlias =
       !ClassBuilder::ImplementsItself(klass, selector) && class_respondsToSelector(klass, alias);
   Method method = class_getInstanceMethod(klass, inheritsAlias ? alias : selector);
@@ -2057,8 +2056,7 @@ v8::Intercepted MetadataBuilder::SwizzledInstanceMethodCallback(
       Interop::ConsumedObjectArgumentIndex(methodMeta->selector(), typeEncoding, argsCount));
   IMP methodBody =
       Interop::CreateMethod(2, argsCount, typeEncoding, ArgConverter::MethodCallback, userData);
-  ReplaceKeepingOriginal(klass, methodMeta->selector(), methodMeta->selectorAsString(), methodBody,
-                         compilerEncoding.c_str());
+  ReplaceKeepingOriginal(klass, methodMeta->selector(), methodBody, compilerEncoding.c_str());
   // Not intercepted: the native write is done, but V8 must still perform
   // the ordinary store, which is what the old void-returning callback did
   // by falling through without setting a return value.
@@ -2156,8 +2154,7 @@ v8::Intercepted MetadataBuilder::SwizzledPropertyCallback(
     PropertyCallbackContext* userData =
         new PropertyCallbackContext(isolate, poGetterFunc, propertyMeta);
     IMP impGetter = Interop::CreateMethod(2, 0, typeEncoding, getterCallback, userData);
-    ReplaceKeepingOriginal(klass, propertyMeta->getter()->selector(),
-                           propertyMeta->getter()->selectorAsString(), impGetter,
+    ReplaceKeepingOriginal(klass, propertyMeta->getter()->selector(), impGetter,
                            compilerEncoding.c_str());
   }
 
@@ -2215,8 +2212,7 @@ v8::Intercepted MetadataBuilder::SwizzledPropertyCallback(
     IMP impSetter = Interop::CreateMethod(2, 1, typeEncoding, setterCallback, userData);
 
     std::string compilerEncoding = ClassBuilder::GetAccessorTypeEncoding(typeEncoding, 1, "v@:@");
-    ReplaceKeepingOriginal(klass, propertyMeta->setter()->selector(),
-                           propertyMeta->setter()->selectorAsString(), impSetter,
+    ReplaceKeepingOriginal(klass, propertyMeta->setter()->selector(), impSetter,
                            compilerEncoding.c_str());
   }
   // Not intercepted: the native write is done, but V8 must still perform
