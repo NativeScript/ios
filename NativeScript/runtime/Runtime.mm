@@ -254,6 +254,11 @@ Runtime::~Runtime() {
     CFRelease(rejectionObserver_);
     rejectionObserver_ = nullptr;
   }
+  if (soleOwnerObserver_ != nullptr) {
+    CFRunLoopObserverInvalidate(soleOwnerObserver_);
+    CFRelease(soleOwnerObserver_);
+    soleOwnerObserver_ = nullptr;
+  }
 
   // Drop any pending uncaughtErrorPolicy "throw" deposit for this isolate so a
   // stale entry can't outlive the isolate it keys on.
@@ -429,6 +434,9 @@ void Runtime::Init(std::shared_ptr<const nativescript::common::LoaderConfig> loa
       CFRunLoopObserverCreate(kCFAllocatorDefault, kCFRunLoopBeforeWaiting, /*repeats*/ true,
                               /*order*/ 0, Runtime::DrainRejectionsObserver, &observerContext);
   CFRunLoopAddObserver(runtimeLoop_, rejectionObserver_, kCFRunLoopCommonModes);
+
+  soleOwnerObserver_ = ExternalMemory::CreateSoleOwnerObserver(isolate);
+  CFRunLoopAddObserver(runtimeLoop_, soleOwnerObserver_, kCFRunLoopCommonModes);
 
   DefineGlobalObject(context, isWorker);
   DefineCollectFunction(context);
