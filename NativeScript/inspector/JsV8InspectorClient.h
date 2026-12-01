@@ -103,6 +103,8 @@ class JsV8InspectorClient : V8InspectorClient {
     // One was ready, so the last holder starts the app. Without it, a frontend
     // that came and went (a probe, a reload) leaves the app waiting.
     bool anyReady = false;
+    // Past it, the app starts once no frontend holds it, ready or not.
+    bool deadlinePassed = false;
     bool pauseBeforeApp = false;
   };
   DebuggerWait debuggerWait_;  // guarded by debuggerWaitMutex_

@@ -163,11 +163,17 @@ void Send(std::shared_ptr<Connection> connection, const std::string& message) {
     WatchForStall(connection, 0);
   }
 
+  // Bytes of this message not yet written; only touched on the connection's
+  // queue.
+  __block size_t unwritten = size;
   dispatch_io_write(connection->channel, 0, data, connection->queue,
-                    ^(bool done, dispatch_data_t data, int error) {
-                      if (done) {
-                        connection->pendingWriteBytes.fetch_sub(size);
-                      }
+                    ^(bool done, dispatch_data_t remaining, int error) {
+                      // `remaining` is what is still to be written; on done,
+                      // nothing is left to count, written or not.
+                      size_t left =
+                          done || remaining == nullptr ? 0 : dispatch_data_get_size(remaining);
+                      connection->pendingWriteBytes.fetch_sub(unwritten - left);
+                      unwritten = left;
                       connection->lastWriteProgressNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                       if (error == 0) {
                         return;

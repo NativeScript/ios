@@ -315,6 +315,7 @@ void JsV8InspectorClient::StartDebuggerWait() {
 
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC * 30), dispatch_get_main_queue(), ^{
     std::lock_guard<std::mutex> lock(this->debuggerWaitMutex_);
+    this->debuggerWait_.deadlinePassed = true;
     if (this->debuggerWait_.waiting && this->debuggerWait_.holders.empty()) {
       this->debuggerWait_.waiting = false;
       NSLog(@"NativeScript waiting for debugger timeout elapsed. Continuing execution.");
@@ -351,9 +352,15 @@ void JsV8InspectorClient::StopHoldingLocked(uint64_t connectionId, bool ready) {
     return;
   }
   wait.anyReady |= ready;
-  if (wait.holders.empty() && wait.anyReady) {
+  if (!wait.holders.empty()) {
+    return;
+  }
+  if (wait.anyReady) {
     wait.waiting = false;
     wait.pauseBeforeApp = true;
+  } else if (wait.deadlinePassed) {
+    wait.waiting = false;
+    NSLog(@"NativeScript waiting for debugger timeout elapsed. Continuing execution.");
   }
 }
 
