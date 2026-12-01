@@ -924,10 +924,8 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
     bool enabling = hasHandler && command == "enable" &&
                     this->jsDomainEnablers_[domain].emplace(connectionId, false).second;
 
-    Local<Value> requestId;
     int64_t handlerId = 0;
     if (hasHandler) {
-      requestId = argObject->Get(context, tns::ToV8String(isolate, "id")).ToLocalChecked();
       handlerId = ++this->lastJsRequestId_;
       this->pendingJsReplies_[handlerId] = {connectionId, json_message["id"]};
       argObject
@@ -959,7 +957,8 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
     }
 
     if (success) {
-      auto returnString = GetReturnMessageFromDomainHandlerResult(result, requestId);
+      auto returnString =
+          GetReturnMessageFromDomainHandlerResult(result, json_message["id"]);
 
       if (returnString.size() > 0) {
         this->pendingJsReplies_.erase(handlerId);
@@ -1338,19 +1337,23 @@ void JsV8InspectorClient::inspectorSendEventCallback(const FunctionCallbackInfo<
   std::string message = tns::ToString(isolate, arg);
 
   // A reply the handler sends later carries the id it was given, which says
-  // which frontend asked.
+  // which frontend asked. Events carry a method and no id.
   if (message.find("\"id\"") != std::string::npos) {
     auto parsed = json::parse(message, nullptr, false);
     if (!parsed.is_discarded() && parsed.is_object() && parsed.contains("id") &&
-        parsed["id"].is_number_integer()) {
-      auto it = client->pendingJsReplies_.find(parsed["id"].get<int64_t>());
-      if (it != client->pendingJsReplies_.end()) {
-        parsed["id"] = it->second.id;
-        uint64_t connectionId = it->second.connectionId;
-        client->pendingJsReplies_.erase(it);
-        client->SendToConnection(connectionId, parsed.dump());
+        !parsed.contains("method")) {
+      auto it = parsed["id"].is_number_integer()
+                    ? client->pendingJsReplies_.find(parsed["id"].get<int64_t>())
+                    : client->pendingJsReplies_.end();
+      // Nobody else's reply to see: the frontend left, or was answered.
+      if (it == client->pendingJsReplies_.end()) {
         return;
       }
+      parsed["id"] = it->second.id;
+      uint64_t connectionId = it->second.connectionId;
+      client->pendingJsReplies_.erase(it);
+      client->SendToConnection(connectionId, parsed.dump());
+      return;
     }
   }
 
@@ -1458,7 +1461,7 @@ bool JsV8InspectorClient::CallDomainHandlerFunction(Local<Context> context,
 }
 
 std::string JsV8InspectorClient::GetReturnMessageFromDomainHandlerResult(
-    const Local<Value>& result, const Local<Value>& requestId) {
+    const Local<Value>& result, const json& requestId) {
   if (result.IsEmpty() ||
       !(result->IsBoolean() || result->IsObject() || result->IsNullOrUndefined())) {
     return "";
@@ -1470,7 +1473,7 @@ std::string JsV8InspectorClient::GetReturnMessageFromDomainHandlerResult(
     // if there return value is a "true" boolean or undefined/null we send back an "ack" response
     // with an empty result object
     if (result->IsNullOrUndefined() || result->BooleanValue(isolate_)) {
-      return "{ \"id\":" + tns::ToString(isolate, requestId) + ", \"result\": {} }";
+      return json{{"id", requestId}, {"result", json::object()}}.dump();
     }
 
     return "";
@@ -1480,31 +1483,25 @@ std::string JsV8InspectorClient::GetReturnMessageFromDomainHandlerResult(
   Local<Object> resObject = result.As<v8::Object>();
   Local<Value> stringified;
 
-  bool success = true;
-  // already a { result: ... } object, whose id may be the one the handler was
-  // given
-  if (resObject->Has(context, tns::ToV8String(isolate, "result")).ToChecked()) {
-    Context::Scope context_scope(context);
-    success = resObject->Set(context, tns::ToV8String(isolate, "id"), requestId).FromMaybe(false) &&
-              JSON::Stringify(context, result).ToLocal(&stringified);
-  } else {
-    // backwards compatibility - we wrap the response in a new object with the { id, result } keys
-    // since the returned response only contained the result part.
-    Context::Scope context_scope(context);
-
-    Local<Object> newResObject = v8::Object::New(isolate);
-    success = success &&
-              newResObject->Set(context, tns::ToV8String(isolate, "id"), requestId).ToChecked();
-    success = success &&
-              newResObject->Set(context, tns::ToV8String(isolate, "result"), resObject).ToChecked();
-    success = success && JSON::Stringify(context, newResObject).ToLocal(&stringified);
-  }
-
-  if (!success) {
+  // already a { result: ... } object, or only the result part
+  bool whole = resObject->Has(context, tns::ToV8String(isolate, "result")).ToChecked();
+  Context::Scope context_scope(context);
+  if (!JSON::Stringify(context, result).ToLocal(&stringified)) {
     return "";
   }
+  std::string text = tns::ToString(isolate, stringified);
+  if (!whole) {
+    return "{\"id\":" + requestId.dump() + ",\"result\":" + text + "}";
+  }
 
-  return tns::ToString(isolate, stringified);
+  // It may carry the id the handler was given, and may be frozen, so the
+  // frontend's own goes into a copy.
+  auto reply = json::parse(text, nullptr, false);
+  if (reply.is_discarded() || !reply.is_object()) {
+    return "";
+  }
+  reply["id"] = requestId;
+  return reply.dump();
 }
 
 std::map<std::string, Persistent<Object>*> JsV8InspectorClient::Domains;

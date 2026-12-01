@@ -243,8 +243,7 @@ class JsV8InspectorClient : V8InspectorClient {
                                  v8::Local<v8::Object>& domainDebugger,
                                  v8::Local<v8::Value>& result);
   std::string GetReturnMessageFromDomainHandlerResult(
-      const v8::Local<v8::Value>& result,
-      const v8::Local<v8::Value>& requestId);
+      const v8::Local<v8::Value>& result, const nlohmann::json& requestId);
 };
 
 }  // namespace v8_inspector
