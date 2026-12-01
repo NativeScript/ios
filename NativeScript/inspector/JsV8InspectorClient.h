@@ -1,22 +1,23 @@
 #ifndef JsV8InspectorClient_h
 #define JsV8InspectorClient_h
 
-#include <dispatch/dispatch.h>
 #include <netinet/in.h>
 
+#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <queue>
 #include <set>
 #include <string>
 #include <vector>
 
+#include "InspectorQueue.h"
 #include "InspectorSessions.h"
 #include "include/v8-inspector.h"
 #include "ns-v8-tracing-agent-impl.h"
+#include "runtime/IsolateWrapper.h"
 #include "runtime/Runtime.h"
 #include "src/inspector/v8-console-message.h"
 
@@ -54,8 +55,9 @@ class JsV8InspectorClient : V8InspectorClient {
   // Register/Unregister are called on the worker's own thread.
   void RegisterWorkerTarget(int workerId, WorkerInspectorClient* client);
   void UnregisterWorkerTarget(int workerId);
-  // Called on a worker thread by the Debugger.pause interrupt.
-  void SchedulePauseInWorker(int workerId);
+  // Called by the interrupt WorkerInspectorClient requests, on the thread
+  // running the worker's JS.
+  void DispatchInterruptingInWorker(int workerId);
 
   // Overrides of V8InspectorClient
   void runMessageLoopOnPause(int contextGroupId) override;
@@ -72,31 +74,25 @@ class JsV8InspectorClient : V8InspectorClient {
  private:
   static constexpr int contextGroupId = 1;
 
-  // Work for the main isolate, in arrival order. Connect and disconnect go
-  // through the same queue as messages so a frontend's session exists before
-  // its first message and outlives its last.
-  struct QueuedMessage {
-    enum class Kind { kConnect, kDisconnect, kMessage };
-    uint64_t connectionId;
-    Kind kind;
-    std::string message;
-  };
-
   in_port_t listenPort_ = 0;  // main queue only
   std::unique_ptr<V8Inspector> inspector_;
   v8::Persistent<v8::Context> context_;
-  // Main isolate sessions, one per frontend. Touched by whichever thread is
-  // draining messages_ (the main thread, or the pause loop's thread); see
-  // InspectorSessions for the exceptions.
+  // Main isolate sessions, one per frontend; needs the isolate's Locker.
   std::unique_ptr<InspectorSessions> sessions_;
   tns::Runtime* runtime_;
   v8::Isolate* isolate_;
-  bool terminated_ = false;
-  std::queue<QueuedMessage> messages_;
-  bool runningNestedLoops_;
-  dispatch_queue_t messagesQueue_;
-  dispatch_queue_t messageLoopQueue_;
-  dispatch_semaphore_t messageArrived_;
+  tns::IsolateWrapper isolateWrapper_;
+  // The runtime's loop. Outlives the runtime, after which it drops posts.
+  std::shared_ptr<tns::EventLoop> eventLoop_;
+  // Work for the main isolate. Connect and disconnect go through the same
+  // queue as messages so a frontend's session exists before its first message
+  // and outlives its last. Taken from only under the isolate's Locker.
+  InspectorQueue messages_;
+  // Written by the pause loop's thread. Read elsewhere only as a hint unless
+  // the Locker is held, which that thread keeps for the whole pause.
+  std::atomic<bool> runningPauseLoop_{false};
+  bool pauseTerminated_ = false;  // needs the Locker
+  bool draining_ = false;         // runtime thread only
   bool isWaitingForDebugger_ = false;
   bool hasScheduledDebugBreak_ = false;
 
@@ -108,7 +104,7 @@ class JsV8InspectorClient : V8InspectorClient {
   // Frontends that sent <Domain>.enable to a JS domain handler (DOM, CSS,
   // Network, ... from @nativescript/core). Those handlers are global, so a
   // <Domain>.disable only reaches them once no other frontend wants the
-  // domain. Only touched by whichever thread is draining messages_.
+  // domain. Needs the isolate's Locker.
   std::map<std::string, std::set<uint64_t>> jsDomainEnablers_;
 
   // The process-global trace controller serves one frontend at a time.
@@ -178,10 +174,10 @@ class JsV8InspectorClient : V8InspectorClient {
   void onFrontendDisconnected(uint64_t connectionId);
   void onFrontendMessageReceived(uint64_t connectionId,
                                  const std::string& message);
-  void EnqueueMessage(QueuedMessage message);
+  void Enqueue(InspectorQueue::Item item);
   void ScheduleMessageDrain();
-  bool PumpMessage(QueuedMessage& message);
-  void HandleQueued(const QueuedMessage& message);
+  void DrainMessages();
+  void HandleQueued(const InspectorQueue::Item& item);
   void DispatchFrontendMessage(uint64_t connectionId,
                                const std::string& message);
   static void registerDomainDispatcherCallback(

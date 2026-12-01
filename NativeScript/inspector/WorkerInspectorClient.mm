@@ -30,8 +30,6 @@ WorkerInspectorClient::WorkerInspectorClient(int workerId, Isolate* isolate,
       url_(url),
       isolate_(isolate),
       workerLoop_(workerLoop) {
-  messageArrived_ = dispatch_semaphore_create(0);
-
   CFRunLoopSourceContext sourceContext = {
       0, this,
       0, 0,
@@ -82,58 +80,82 @@ WorkerInspectorClient::~WorkerInspectorClient() {
   context_.Reset();
 }
 
-void WorkerInspectorClient::PushMessage(uint64_t connectionId, const std::string& message) {
-  this->PushIncoming({connectionId, false, message});
-}
-
-void WorkerInspectorClient::PushDisconnect(uint64_t connectionId) {
-  this->PushIncoming({connectionId, true, std::string()});
-}
-
-void WorkerInspectorClient::PushIncoming(Incoming incoming) {
-  if (dying_) {
+void WorkerInspectorClient::PushMessage(uint64_t connectionId, const std::string& method,
+                                        const std::string& message) {
+  InspectorQueue::Item item = InspectorQueue::Message(connectionId, method, message);
+  bool interrupting = item.interrupting;
+  this->PushIncoming(std::move(item));
+  if (!interrupting) {
     return;
   }
 
-  {
-    std::lock_guard<std::mutex> lock(incomingMutex_);
-    incoming_.push(std::move(incoming));
-  }
+  isolate_->RequestInterrupt(
+      [](Isolate* isolate, void* data) {
+        // The client may be gone by now, so it is looked up instead of being
+        // captured.
+        int workerId = static_cast<int>(reinterpret_cast<intptr_t>(data));
+        JsV8InspectorClient* root = JsV8InspectorClient::GetInstance();
+        if (root != nullptr) {
+          root->DispatchInterruptingInWorker(workerId);
+        }
+      },
+      reinterpret_cast<void*>(static_cast<intptr_t>(workerId_)));
+}
 
+void WorkerInspectorClient::PushDisconnect(uint64_t connectionId) {
+  this->PushIncoming({connectionId, InspectorQueue::Item::Kind::kDisconnect});
+}
+
+void WorkerInspectorClient::PushIncoming(InspectorQueue::Item item) {
+  if (dying_) {
+    return;
+  }
+  incoming_.Push(std::move(item));
+  this->WakeWorker();
+}
+
+void WorkerInspectorClient::WakeWorker() {
   if (source_ != nullptr && CFRunLoopSourceIsValid(source_)) {
     CFRunLoopSourceSignal(source_);
     CFRunLoopWakeUp(workerLoop_);
   }
-  dispatch_semaphore_signal(messageArrived_);
-}
-
-bool WorkerInspectorClient::PopIncoming(Incoming& incoming) {
-  std::lock_guard<std::mutex> lock(incomingMutex_);
-  if (incoming_.empty()) {
-    return false;
-  }
-  incoming = std::move(incoming_.front());
-  incoming_.pop();
-  return true;
 }
 
 void WorkerInspectorClient::DrainIncoming() {
-  Incoming incoming;
-  while (!dying_ && this->PopIncoming(incoming)) {
-    this->HandleIncoming(incoming);
+  InspectorQueue::Item item;
+  while (!dying_) {
+    // A pause loop pumps the queue itself, and wakes the drain when it exits.
+    if (runningPauseLoop_) {
+      return;
+    }
+    v8::Locker locker(isolate_);
+    if (runningPauseLoop_) {
+      return;
+    }
+    sessions_->DestroyClosed();
+    if (!incoming_.Take(item)) {
+      return;
+    }
+    this->HandleIncoming(item);
   }
 }
 
-void WorkerInspectorClient::HandleIncoming(const Incoming& incoming) {
-  if (incoming.disconnect) {
-    sessions_->Disconnect(incoming.connectionId);
+void WorkerInspectorClient::DispatchInterrupting() {
+  for (const auto& item : incoming_.TakeInterrupting()) {
+    sessions_->Connect(inspector_.get(), item.connectionId);
+    sessions_->Dispatch(item.connectionId, item.method, item.message);
+  }
+}
+
+void WorkerInspectorClient::HandleIncoming(const InspectorQueue::Item& item) {
+  if (item.kind == InspectorQueue::Item::Kind::kDisconnect) {
+    sessions_->Disconnect(item.connectionId);
     return;
   }
 
-  sessions_->Connect(inspector_.get(), incoming.connectionId);
-  sessions_->Dispatch(incoming.connectionId, incoming.message);
+  sessions_->Connect(inspector_.get(), item.connectionId);
+  sessions_->Dispatch(item.connectionId, item.method, item.message);
 
-  v8::Locker locker(isolate_);
   Isolate::Scope isolate_scope(isolate_);
   HandleScope handle_scope(isolate_);
   isolate_->PerformMicrotaskCheckpoint();
@@ -145,13 +167,13 @@ void WorkerInspectorClient::runMessageLoopOnPause(int contextGroupId) {
   }
   runningPauseLoop_ = true;
   pauseTerminated_ = false;
-  sessions_->ClearPauseRequests();
+  sessions_->PauseStarted();
 
   while (!pauseTerminated_ && !dying_) {
-    Incoming incoming;
-    bool shouldWait = !this->PopIncoming(incoming);
+    InspectorQueue::Item item;
+    bool shouldWait = !incoming_.Take(item);
     if (!shouldWait) {
-      this->HandleIncoming(incoming);
+      this->HandleIncoming(item);
     }
 
     // JS frames are on the stack, so only nestable v8 foreground tasks may
@@ -163,12 +185,13 @@ void WorkerInspectorClient::runMessageLoopOnPause(int contextGroupId) {
       eventLoop->RunNestableV8Tasks();
     }
     if (shouldWait && !pauseTerminated_ && !dying_) {
-      dispatch_semaphore_wait(messageArrived_,
-                              dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_MSEC));  // 1ms
+      incoming_.Wait();
     }
   }
 
+  sessions_->PauseEnded();
   runningPauseLoop_ = false;
+  this->WakeWorker();
 }
 
 void WorkerInspectorClient::quitMessageLoopOnPause() { pauseTerminated_ = true; }
@@ -176,27 +199,8 @@ void WorkerInspectorClient::quitMessageLoopOnPause() { pauseTerminated_ = true; 
 void WorkerInspectorClient::NotifyTerminating() {
   dying_ = true;
   pauseTerminated_ = true;
-  dispatch_semaphore_signal(messageArrived_);
+  incoming_.Wake();
 }
-
-void WorkerInspectorClient::RequestPauseInterrupt(uint64_t connectionId) {
-  sessions_->RequestPause(connectionId);
-  isolate_->RequestInterrupt(
-      [](Isolate* isolate, void* data) {
-        // Runs on the worker thread mid-JS. Teardown also happens on the
-        // worker thread, so the client either still exists or this resolves
-        // to nothing — re-resolve through the registry instead of capturing
-        // the pointer.
-        int workerId = static_cast<int>(reinterpret_cast<intptr_t>(data));
-        JsV8InspectorClient* root = JsV8InspectorClient::GetInstance();
-        if (root != nullptr) {
-          root->SchedulePauseInWorker(workerId);
-        }
-      },
-      reinterpret_cast<void*>(static_cast<intptr_t>(workerId_)));
-}
-
-void WorkerInspectorClient::SchedulePauseFromInterrupt() { sessions_->TakePauseRequests(); }
 
 void WorkerInspectorClient::SendWrapped(uint64_t connectionId, const std::string& message) {
   if (message.empty() || message[0] != '{') {

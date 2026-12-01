@@ -12,11 +12,17 @@ namespace {
 
 std::atomic<uint64_t> gLastConnectionId{0};
 
-// A client this far behind is assumed gone (e.g. a half-open socket whose
-// peer vanished without a FIN): every client receives broadcast events, so
-// its unsent output would otherwise grow without bound. Large enough for a
-// heap snapshot streamed over a slow link.
+// A client this far behind that has also read nothing for this long is
+// assumed gone (e.g. a half-open socket whose peer vanished without a FIN):
+// every client receives broadcast events, so its unsent output would otherwise
+// grow without bound. Size alone does not tell: V8 produces a heap snapshot
+// much faster than a slow link takes it.
 constexpr size_t kMaxPendingWriteBytes = 256 * 1024 * 1024;
+constexpr uint64_t kWriteStallNs = 30 * NSEC_PER_SEC;
+
+// How often a write in progress reports back, so that one large message on a
+// slow link still counts as progress.
+constexpr size_t kWriteProgressBytes = 256 * 1024;
 
 struct Connection {
   uint64_t id;
@@ -25,6 +31,7 @@ struct Connection {
   // Only changes on `queue`.
   std::atomic<bool> open{true};
   std::atomic<size_t> pendingWriteBytes{0};
+  std::atomic<uint64_t> lastWriteProgressNs{0};
   std::function<void(uint64_t)> onDisconnected;
   std::function<void(uint64_t, const std::string&)> onMessage;
 };
@@ -123,7 +130,13 @@ void Send(std::shared_ptr<Connection> connection, const std::string& message) {
     free(buffer);
   });
 
-  if (connection->pendingWriteBytes.fetch_add(size) + size > kMaxPendingWriteBytes) {
+  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  size_t pending = connection->pendingWriteBytes.fetch_add(size);
+  if (pending == 0) {
+    connection->lastWriteProgressNs = now;
+  }
+  uint64_t progress = connection->lastWriteProgressNs;
+  if (pending + size > kMaxPendingWriteBytes && now > progress && now - progress > kWriteStallNs) {
     NSLog(@"InspectorServer: closing a client that stopped reading");
     // Closed on its own queue to keep onDisconnected ordered after onMessage.
     dispatch_async(connection->queue, ^{
@@ -137,6 +150,7 @@ void Send(std::shared_ptr<Connection> connection, const std::string& message) {
                       if (done) {
                         connection->pendingWriteBytes.fetch_sub(size);
                       }
+                      connection->lastWriteProgressNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                       if (error == 0) {
                         return;
                       }
@@ -216,6 +230,7 @@ in_port_t InspectorServer::Init(
         close(clientSocket);
         continue;
       }
+      dispatch_io_set_high_water(connection->channel, kWriteProgressBytes);
 
       // Reads start only after this returns, so the client's first message
       // cannot overtake its own connect.

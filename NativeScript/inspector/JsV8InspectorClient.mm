@@ -223,12 +223,10 @@ bool GetInt32(const json& value, long long& out) {
       [[NSBundle mainBundle] bundleIdentifier])
 
 JsV8InspectorClient::JsV8InspectorClient(tns::Runtime* runtime)
-    : runtime_(runtime), isolate_(runtime_->GetIsolate()), messages_(), runningNestedLoops_(false) {
-  this->messagesQueue_ =
-      dispatch_queue_create("NativeScript.v8.inspector.message_queue", DISPATCH_QUEUE_SERIAL);
-  this->messageLoopQueue_ =
-      dispatch_queue_create("NativeScript.v8.inspector.message_loop_queue", DISPATCH_QUEUE_SERIAL);
-  this->messageArrived_ = dispatch_semaphore_create(0);
+    : runtime_(runtime),
+      isolate_(runtime_->GetIsolate()),
+      isolateWrapper_(isolate_),
+      eventLoop_(runtime_->GetEventLoop()) {
   instance_ = this;
 }
 
@@ -328,8 +326,7 @@ void JsV8InspectorClient::onFrontendConnected(uint64_t connectionId,
     this->targetStates_[connectionId] = TargetState();
   }
 
-  this->EnqueueMessage({connectionId, QueuedMessage::Kind::kConnect, std::string()});
-  this->ScheduleMessageDrain();
+  this->Enqueue({connectionId, InspectorQueue::Item::Kind::kConnect});
 }
 
 void JsV8InspectorClient::onFrontendDisconnected(uint64_t connectionId) {
@@ -369,8 +366,7 @@ void JsV8InspectorClient::onFrontendDisconnected(uint64_t connectionId) {
     }
   }
 
-  this->EnqueueMessage({connectionId, QueuedMessage::Kind::kDisconnect, std::string()});
-  this->ScheduleMessageDrain();
+  this->Enqueue({connectionId, InspectorQueue::Item::Kind::kDisconnect});
 }
 
 void JsV8InspectorClient::onFrontendMessageReceived(uint64_t connectionId,
@@ -398,7 +394,8 @@ void JsV8InspectorClient::onFrontendMessageReceived(uint64_t connectionId,
   // for any session — even while the main isolate is paused.
   if (method == "Network.loadNetworkResource") {
     std::string url;
-    if (parsed.contains("params") && parsed["params"].contains("url")) {
+    if (parsed.contains("params") && parsed["params"].contains("url") &&
+        parsed["params"]["url"].is_string()) {
       url = parsed["params"]["url"].get<std::string>();
     }
     this->HandleLoadNetworkResource(connectionId, static_cast<int>(msgId), url, sessionId);
@@ -527,64 +524,87 @@ void JsV8InspectorClient::onFrontendMessageReceived(uint64_t connectionId,
     return;
   }
 
-  this->EnqueueMessage({connectionId, QueuedMessage::Kind::kMessage, message});
+  this->Enqueue(InspectorQueue::Message(connectionId, method, message));
+}
 
-  // Debugger.pause needs to interrupt V8 even if the main thread is busy
-  // executing JS. RequestInterrupt fires at the next safe bytecode boundary.
-  if (method == "Debugger.pause") {
-    sessions_->RequestPause(connectionId);
+void JsV8InspectorClient::Enqueue(InspectorQueue::Item item) {
+  // The runtime is gone, and nothing will drain the queue again.
+  if (eventLoop_->IsStopped()) {
+    return;
+  }
+
+  bool interrupting = item.interrupting;
+  this->messages_.Push(std::move(item));
+  this->ScheduleMessageDrain();
+
+  // Whichever comes first dispatches it: the drain, or JS that keeps the
+  // runtime thread too busy to drain.
+  if (interrupting) {
+    tns::IsolatePin pin = isolateWrapper_.Pin();
+    if (!pin) {
+      return;
+    }
     isolate_->RequestInterrupt(
         [](Isolate* isolate, void* data) {
-          static_cast<JsV8InspectorClient*>(data)->sessions_->TakePauseRequests();
+          auto* client = static_cast<JsV8InspectorClient*>(data);
+          for (const auto& item : client->messages_.TakeInterrupting()) {
+            client->sessions_->Dispatch(item.connectionId, item.method, item.message);
+          }
         },
         this);
   }
-
-  this->ScheduleMessageDrain();
-}
-
-void JsV8InspectorClient::EnqueueMessage(QueuedMessage message) {
-  __block QueuedMessage queued = std::move(message);
-  dispatch_sync(this->messagesQueue_, ^{
-    this->messages_.push(std::move(queued));
-    dispatch_semaphore_signal(messageArrived_);
-  });
 }
 
 void JsV8InspectorClient::ScheduleMessageDrain() {
-  tns::ExecuteOnMainThread([this]() {
-    // A running pause loop pumps the queue itself, and schedules a drain once
-    // it has exited for anything that arrives after its last pump.
-    __block bool pauseLoopRunning = false;
-    dispatch_sync(this->messageLoopQueue_, ^{
-      pauseLoopRunning = runningNestedLoops_;
-    });
-    if (pauseLoopRunning) {
-      return;
-    }
-
-    // Not under messageLoopQueue_: a message can pause right here, and the
-    // pause loop needs that queue.
-    QueuedMessage message;
-    while (this->PumpMessage(message)) {
-      this->HandleQueued(message);
-    }
-  });
+  // Bare: the drain must not wait for the Locker when a pause on another
+  // thread will pump the queue anyway.
+  eventLoop_->PostInternalBare([this]() { this->DrainMessages(); });
 }
 
-void JsV8InspectorClient::HandleQueued(const QueuedMessage& message) {
-  switch (message.kind) {
-    case QueuedMessage::Kind::kConnect:
-      sessions_->Connect(inspector_.get(), message.connectionId);
+void JsV8InspectorClient::DrainMessages() {
+  // A command can spin the runloop; what arrives meanwhile waits for it.
+  if (this->draining_) {
+    return;
+  }
+  this->draining_ = true;
+  // Also when a native exception from evaluated code unwinds the drain.
+  std::unique_ptr<bool, void (*)(bool*)> drained(&this->draining_,
+                                                 [](bool* draining) { *draining = false; });
+
+  InspectorQueue::Item item;
+  while (true) {
+    // A running pause loop pumps the queue itself, and schedules a drain once
+    // it has exited for anything that arrives after its last pump.
+    if (runningPauseLoop_) {
       break;
-    case QueuedMessage::Kind::kDisconnect:
+    }
+    v8::Locker locker(isolate_);
+    // The Locker may have been lost to a thread that paused and then let go
+    // of it, e.g. in a native call evaluated while paused.
+    if (runningPauseLoop_) {
+      break;
+    }
+    sessions_->DestroyClosed();
+    if (!this->messages_.Take(item)) {
+      break;
+    }
+    this->HandleQueued(item);
+  }
+}
+
+void JsV8InspectorClient::HandleQueued(const InspectorQueue::Item& item) {
+  switch (item.kind) {
+    case InspectorQueue::Item::Kind::kConnect:
+      sessions_->Connect(inspector_.get(), item.connectionId);
+      break;
+    case InspectorQueue::Item::Kind::kDisconnect:
       for (auto& entry : this->jsDomainEnablers_) {
-        entry.second.erase(message.connectionId);
+        entry.second.erase(item.connectionId);
       }
-      sessions_->Disconnect(message.connectionId);
+      sessions_->Disconnect(item.connectionId);
       break;
-    case QueuedMessage::Kind::kMessage:
-      this->DispatchFrontendMessage(message.connectionId, message.message);
+    case InspectorQueue::Item::Kind::kMessage:
+      this->DispatchFrontendMessage(item.connectionId, item.message);
       break;
   }
 }
@@ -611,16 +631,9 @@ void JsV8InspectorClient::RouteToWorker(uint64_t connectionId, const std::string
     return;
   }
 
-  WorkerInspectorClient* client = it->second.client;
-
-  // Same fast path as the main session: pause a worker that is busy
-  // executing JS. The worker isolate is guaranteed alive while we hold the
-  // registry lock (teardown unregisters before disposing it).
-  if (method == "Debugger.pause") {
-    client->RequestPauseInterrupt(connectionId);
-  }
-
-  client->PushMessage(connectionId, message);
+  // The worker isolate is guaranteed alive while we hold the registry lock
+  // (teardown unregisters before disposing it).
+  it->second.client->PushMessage(connectionId, method, message);
 }
 
 void JsV8InspectorClient::init() {
@@ -654,28 +667,20 @@ void JsV8InspectorClient::init() {
 void JsV8InspectorClient::connect(int argc, char** argv) { this->enableInspector(argc, argv); }
 
 void JsV8InspectorClient::runMessageLoopOnPause(int contextGroupId) {
-  __block auto loopsRunning = false;
-  dispatch_sync(this->messageLoopQueue_, ^{
-    loopsRunning = runningNestedLoops_;
-    terminated_ = false;
-    if (runningNestedLoops_) {
-      return;
-    }
-    this->runningNestedLoops_ = true;
-  });
-
-  if (loopsRunning) {
+  if (runningPauseLoop_) {
     return;
   }
-  sessions_->ClearPauseRequests();
+  runningPauseLoop_ = true;
+  pauseTerminated_ = false;
+  sessions_->PauseStarted();
 
   bool shouldWait = false;
-  while (!terminated_) {
-    QueuedMessage message;
-    if (this->PumpMessage(message)) {
+  while (!pauseTerminated_) {
+    InspectorQueue::Item item;
+    if (this->messages_.Take(item)) {
       // A disconnect here may end the pause: once no frontend has the
       // debugger enabled, V8 calls quitMessageLoopOnPause.
-      this->HandleQueued(message);
+      this->HandleQueued(item);
       shouldWait = false;
     } else {
       shouldWait = true;
@@ -689,24 +694,17 @@ void JsV8InspectorClient::runMessageLoopOnPause(int contextGroupId) {
     if (eventLoop != nullptr) {
       eventLoop->RunNestableV8Tasks();
     }
-    if (shouldWait && !terminated_) {
-      dispatch_semaphore_wait(messageArrived_,
-                              dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_MSEC));  // 1ms
+    if (shouldWait && !pauseTerminated_) {
+      this->messages_.Wait();
     }
   }
 
-  dispatch_sync(this->messageLoopQueue_, ^{
-    terminated_ = false;
-    runningNestedLoops_ = false;
-  });
+  sessions_->PauseEnded();
+  runningPauseLoop_ = false;
   this->ScheduleMessageDrain();
 }
 
-void JsV8InspectorClient::quitMessageLoopOnPause() {
-  dispatch_sync(this->messageLoopQueue_, ^{
-    terminated_ = true;
-  });
-}
+void JsV8InspectorClient::quitMessageLoopOnPause() { pauseTerminated_ = true; }
 
 void JsV8InspectorClient::SendToConnection(uint64_t connectionId, const std::string& message) {
   this->SendRawToConnection(connectionId, MaybeRewriteSourceMapURL(message));
@@ -754,10 +752,9 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
   std::string method = json_message["method"];
 
   // Note: the Tracing domain is handled in onFrontendMessageReceived, so it
-  // never waits on the message queue or takes the Locker below.
+  // never waits on the message queue or for the isolate.
 
   Isolate* isolate = isolate_;
-  v8::Locker locker(isolate);
   Isolate::Scope isolate_scope(isolate);
   v8::HandleScope handle_scope(isolate);
   Local<Context> context = tns::Caches::Get(isolate)->GetContext();
@@ -787,6 +784,7 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
   if (method == "Target.setAutoAttach") {
     bool autoAttach = json_message.contains("params") &&
                       json_message["params"].contains("autoAttach") &&
+                      json_message["params"]["autoAttach"].is_boolean() &&
                       json_message["params"]["autoAttach"].get<bool>();
 
     json response = {{"id", json_message["id"]}, {"result", json::object()}};
@@ -850,7 +848,8 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
                                               result);
 
     if (success) {
-      if (command == "enable") {
+      // The handler may have paused, and the frontend left during the pause.
+      if (command == "enable" && sessions_->Has(connectionId)) {
         this->jsDomainEnablers_[domain].insert(connectionId);
       }
 
@@ -866,7 +865,7 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
   }
 
   // if no handler handled the message successfully, fall-through to the default V8 implementation
-  sessions_->Dispatch(connectionId, message);
+  sessions_->Dispatch(connectionId, method, message);
 
   // TODO: check why this is needed (it should trigger automatically when script depth is 0)
   isolate->PerformMicrotaskCheckpoint();
@@ -1102,35 +1101,27 @@ void JsV8InspectorClient::AnnounceWorkerTargetsLocked(uint64_t connectionId, Tar
   }
 }
 
-void JsV8InspectorClient::SchedulePauseInWorker(int workerId) {
-  std::lock_guard<std::mutex> lock(this->workerTargetsMutex_);
-  for (auto& entry : this->workerTargets_) {
-    if (entry.second.workerId == workerId) {
-      entry.second.client->SchedulePauseFromInterrupt();
-      return;
+void JsV8InspectorClient::DispatchInterruptingInWorker(int workerId) {
+  WorkerInspectorClient* client = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(this->workerTargetsMutex_);
+    for (auto& entry : this->workerTargets_) {
+      if (entry.second.workerId == workerId) {
+        client = entry.second.client;
+        break;
+      }
     }
+  }
+
+  // Stays alive for the call: its destructor needs the Locker this thread
+  // holds.
+  if (client != nullptr) {
+    client->DispatchInterrupting();
   }
 }
 
 Local<Context> JsV8InspectorClient::ensureDefaultContextInGroup(int contextGroupId) {
   return context_.Get(isolate_);
-}
-
-bool JsV8InspectorClient::PumpMessage(QueuedMessage& message) {
-  __block bool found = false;
-  __block QueuedMessage result;
-  dispatch_sync(this->messagesQueue_, ^{
-    if (!this->messages_.empty()) {
-      result = std::move(this->messages_.front());
-      this->messages_.pop();
-      found = true;
-    }
-  });
-
-  if (found) {
-    message = std::move(result);
-  }
-  return found;
 }
 
 void JsV8InspectorClient::scheduleBreak() {
