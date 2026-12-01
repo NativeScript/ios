@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 
 namespace v8_inspector {
 
@@ -32,6 +33,9 @@ struct Connection {
   std::atomic<bool> open{true};
   std::atomic<size_t> pendingWriteBytes{0};
   std::atomic<uint64_t> lastWriteProgressNs{0};
+  // Makes a send that starts the pending output and its timestamp one step
+  // for the stall check.
+  std::mutex pendingStartMutex;
   std::atomic<bool> watchingForStall{false};
   std::function<void(uint64_t)> onDisconnected;
   std::function<void(uint64_t, const std::string&)> onMessage;
@@ -90,7 +94,11 @@ void WatchForStall(std::shared_ptr<Connection> connection, uint64_t delayNs) {
       return;
     }
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    uint64_t progress = connection->lastWriteProgressNs;
+    uint64_t progress;
+    {
+      std::lock_guard<std::mutex> lock(connection->pendingStartMutex);
+      progress = connection->lastWriteProgressNs;
+    }
     uint64_t stalled = now > progress ? now - progress : 0;
     if (stalled >= kWriteStallNs) {
       NSLog(@"InspectorServer: closing a client that stopped reading");
@@ -154,9 +162,13 @@ void Send(std::shared_ptr<Connection> connection, const std::string& message) {
     free(buffer);
   });
 
-  size_t pending = connection->pendingWriteBytes.fetch_add(size);
-  if (pending == 0) {
-    connection->lastWriteProgressNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  size_t pending;
+  {
+    std::lock_guard<std::mutex> lock(connection->pendingStartMutex);
+    pending = connection->pendingWriteBytes.fetch_add(size);
+    if (pending == 0) {
+      connection->lastWriteProgressNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    }
   }
   if (pending + size > kMaxPendingWriteBytes) {
     // Checks now, and then when the stall would be long enough.
