@@ -47,9 +47,10 @@ class InspectorQueue {
   bool Take(Item& item);
 
   // Takes the interrupting commands, and with them what they need of their
-  // frontend's earlier items: its connect and Debugger.enable, so that a
-  // frontend can pause an isolate that was busy before it attached. Those run
-  // no JS either, but overtake the frontend's other commands only for that.
+  // frontend's earlier items: its connect, Debugger.enable and
+  // Debugger.setSkipAllPauses, so that a frontend can pause an isolate that
+  // was busy before it attached. Those run no JS either, but overtake the
+  // frontend's other commands only for that.
   // Nothing is taken past a disconnect or Debugger.disable.
   std::vector<Item> TakeInterrupting();
 

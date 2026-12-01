@@ -374,15 +374,17 @@ void JsV8InspectorClient::onFrontendConnected(uint64_t connectionId,
     }
   }
   {
-    std::lock_guard<std::mutex> lock(this->frontendsMutex_);
-    this->frontends_[connectionId] = std::move(sender);
-  }
-  {
     std::lock_guard<std::mutex> lock(this->workerTargetsMutex_);
     this->targetStates_[connectionId] = TargetState();
   }
-
   this->Enqueue({connectionId, InspectorQueue::Item::Kind::kConnect});
+
+  // Last: a broadcast can use the sender at once, and its failure disconnects
+  // the frontend, which must come after all of the above.
+  {
+    std::lock_guard<std::mutex> lock(this->frontendsMutex_);
+    this->frontends_[connectionId] = std::move(sender);
+  }
 }
 
 void JsV8InspectorClient::onFrontendDisconnected(uint64_t connectionId) {
@@ -622,10 +624,15 @@ void JsV8InspectorClient::Enqueue(InspectorQueue::Item item) {
 void JsV8InspectorClient::ScheduleMessageDrain() {
   // Bare: the drain must not wait for the Locker when a pause on another
   // thread will pump the queue anyway.
+  if (this->drainScheduled_.exchange(true)) {
+    return;
+  }
   eventLoop_->PostInternalBare([this]() { this->DrainMessages(); });
 }
 
 void JsV8InspectorClient::DrainMessages() {
+  // Before taking anything: what arrives from here on schedules a new drain.
+  this->drainScheduled_ = false;
   // A command can spin the runloop; what arrives meanwhile waits for it.
   if (this->draining_) {
     return;
@@ -664,6 +671,10 @@ void JsV8InspectorClient::HandleQueued(const InspectorQueue::Item& item) {
     case InspectorQueue::Item::Kind::kDisconnect:
       for (auto& entry : this->jsDomainEnablers_) {
         entry.second.erase(item.connectionId);
+      }
+      for (auto it = this->pendingJsReplies_.begin(); it != this->pendingJsReplies_.end();) {
+        it = it->second.connectionId == item.connectionId ? this->pendingJsReplies_.erase(it)
+                                                           : std::next(it);
       }
       sessions_->Disconnect(item.connectionId);
       this->StopHolding(item.connectionId, false);
@@ -899,7 +910,7 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
     bool hasHandler = !domainMethodFunc.IsEmpty() && domainMethodFunc->IsFunction();
 
     if (hasHandler && command == "disable") {
-      std::set<uint64_t>& enablers = this->jsDomainEnablers_[domain];
+      auto& enablers = this->jsDomainEnablers_[domain];
       enablers.erase(connectionId);
       if (!enablers.empty()) {
         json response = {{"id", json_message["id"]}, {"result", json::object()}};
@@ -911,25 +922,52 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
     // Recorded before the call: the handler may pause, and during the pause
     // another frontend may disable the domain, or this one leave.
     bool enabling = hasHandler && command == "enable" &&
-                    this->jsDomainEnablers_[domain].insert(connectionId).second;
+                    this->jsDomainEnablers_[domain].emplace(connectionId, false).second;
+
+    Local<Value> requestId;
+    int64_t handlerId = 0;
+    if (hasHandler) {
+      requestId = argObject->Get(context, tns::ToV8String(isolate, "id")).ToLocalChecked();
+      handlerId = ++this->lastJsRequestId_;
+      this->pendingJsReplies_[handlerId] = {connectionId, json_message["id"]};
+      argObject
+          ->Set(context, tns::ToV8String(isolate, "id"),
+                v8::Number::New(isolate, static_cast<double>(handlerId)))
+          .Check();
+    }
 
     Local<Value> result;
     success = this->CallDomainHandlerFunction(context, domainMethodFunc, argObject, domainDebugger,
                                               result);
-    if (enabling && !success) {
-      this->jsDomainEnablers_[domain].erase(connectionId);
+    if (enabling) {
+      auto& enablers = this->jsDomainEnablers_[domain];
+      auto it = enablers.find(connectionId);
+      // Not if it is gone, or a nested enable from the frontend finished.
+      if (it != enablers.end() && !it->second) {
+        if (success) {
+          it->second = true;
+        } else {
+          enablers.erase(it);
+        }
+      }
+    } else if (success && hasHandler && command == "enable") {
+      auto& enablers = this->jsDomainEnablers_[domain];
+      auto it = enablers.find(connectionId);
+      if (it != enablers.end()) {
+        it->second = true;
+      }
     }
 
     if (success) {
-      auto requestId =
-          arg.As<Object>()->Get(context, tns::ToV8String(isolate, "id")).ToLocalChecked();
       auto returnString = GetReturnMessageFromDomainHandlerResult(result, requestId);
 
       if (returnString.size() > 0) {
+        this->pendingJsReplies_.erase(handlerId);
         this->SendToConnection(connectionId, returnString);
       }
       return;
     }
+    this->pendingJsReplies_.erase(handlerId);
   }
 
   // if no handler handled the message successfully, fall-through to the default V8 implementation
@@ -1299,6 +1337,23 @@ void JsV8InspectorClient::inspectorSendEventCallback(const FunctionCallbackInfo<
   Local<v8::String> arg = args[0].As<v8::String>();
   std::string message = tns::ToString(isolate, arg);
 
+  // A reply the handler sends later carries the id it was given, which says
+  // which frontend asked.
+  if (message.find("\"id\"") != std::string::npos) {
+    auto parsed = json::parse(message, nullptr, false);
+    if (!parsed.is_discarded() && parsed.is_object() && parsed.contains("id") &&
+        parsed["id"].is_number_integer()) {
+      auto it = client->pendingJsReplies_.find(parsed["id"].get<int64_t>());
+      if (it != client->pendingJsReplies_.end()) {
+        parsed["id"] = it->second.id;
+        uint64_t connectionId = it->second.connectionId;
+        client->pendingJsReplies_.erase(it);
+        client->SendToConnection(connectionId, parsed.dump());
+        return;
+      }
+    }
+  }
+
   // The JS domains are shared by every frontend and emit events even before
   // any of them sent <Domain>.enable, so every frontend gets them.
   client->SendToAll(message);
@@ -1426,9 +1481,12 @@ std::string JsV8InspectorClient::GetReturnMessageFromDomainHandlerResult(
   Local<Value> stringified;
 
   bool success = true;
-  // already a { result: ... } object
+  // already a { result: ... } object, whose id may be the one the handler was
+  // given
   if (resObject->Has(context, tns::ToV8String(isolate, "result")).ToChecked()) {
-    success = JSON::Stringify(context, result).ToLocal(&stringified);
+    Context::Scope context_scope(context);
+    success = resObject->Set(context, tns::ToV8String(isolate, "id"), requestId).FromMaybe(false) &&
+              JSON::Stringify(context, result).ToLocal(&stringified);
   } else {
     // backwards compatibility - we wrap the response in a new object with the { id, result } keys
     // since the returned response only contained the result part.

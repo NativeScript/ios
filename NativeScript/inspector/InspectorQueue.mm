@@ -9,7 +9,8 @@ namespace v8_inspector {
 
 namespace {
 bool IsPrerequisite(const InspectorQueue::Item& item) {
-  return item.kind == InspectorQueue::Item::Kind::kConnect || item.method == "Debugger.enable";
+  return item.kind == InspectorQueue::Item::Kind::kConnect || item.method == "Debugger.enable" ||
+         item.method == "Debugger.setSkipAllPauses";
 }
 
 bool IsBarrier(const InspectorQueue::Item& item) {

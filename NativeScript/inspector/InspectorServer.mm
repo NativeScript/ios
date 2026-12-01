@@ -267,6 +267,9 @@ in_port_t InspectorServer::Init(
         continue;
       }
       dispatch_io_set_high_water(connection->channel, kWriteProgressBytes);
+      // Otherwise a slow reader's progress may go unreported until a whole
+      // high-water chunk is through.
+      dispatch_io_set_low_water(connection->channel, 1);
 
       // Reads start only after this returns, so the client's first message
       // cannot overtake its own connect.

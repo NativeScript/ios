@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "InspectorQueue.h"
+#include "third_party/json.hpp"
 #include "InspectorSessions.h"
 #include "include/v8-inspector.h"
 #include "ns-v8-tracing-agent-impl.h"
@@ -92,6 +93,7 @@ class JsV8InspectorClient : V8InspectorClient {
   std::atomic<bool> runningPauseLoop_{false};
   bool pauseTerminated_ = false;  // needs the Locker
   bool draining_ = false;         // runtime thread only
+  std::atomic<bool> drainScheduled_{false};
 
   // --nativescript-debug-brk: the app's start, held for frontends to get
   // ready.
@@ -118,8 +120,19 @@ class JsV8InspectorClient : V8InspectorClient {
   // Frontends that sent <Domain>.enable to a JS domain handler (DOM, CSS,
   // Network, ... from @nativescript/core). Those handlers are global, so a
   // <Domain>.disable only reaches them once no other frontend wants the
-  // domain. Needs the isolate's Locker.
-  std::map<std::string, std::set<uint64_t>> jsDomainEnablers_;
+  // domain. Needs the isolate's Locker. The value says whether an enable
+  // finished; one still running owns the entry it inserted.
+  std::map<std::string, std::map<uint64_t, bool>> jsDomainEnablers_;
+
+  // Requests a JS domain handler answers later, through __inspectorSendEvent,
+  // by the id it was given: one unique across frontends, standing for the
+  // frontend's own. Needs the isolate's Locker.
+  struct PendingJsReply {
+    uint64_t connectionId;
+    nlohmann::json id;
+  };
+  std::map<int64_t, PendingJsReply> pendingJsReplies_;
+  int64_t lastJsRequestId_ = 0;
 
   // The process-global trace controller serves one frontend at a time.
   std::unique_ptr<tns::inspector::TracingAgentImpl> tracing_agent_;
