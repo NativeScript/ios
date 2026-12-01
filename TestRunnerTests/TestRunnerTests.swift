@@ -41,6 +41,7 @@ class TestRunnerTests: XCTestCase {
                     .replacingOccurrences(of: "\"", with: "\\\"")
                     .replacingOccurrences(of: "\n", with: "\\n")
                     .replacingOccurrences(of: "\r", with: "\\r")
+                    .replacingOccurrences(of: "\u{0}", with: "\\u0000")
             }
 
             // Progress beacon from the in-app Jasmine reporter (fire-and-forget):
@@ -151,6 +152,36 @@ class TestRunnerTests: XCTestCase {
                         body = "export const path = \"\(jsStringLiteral(path))\";\n" +
                                "export const query = \"\(jsStringLiteral(query))\";\n" +
                                "export const url = import.meta.url;\n"
+                    }
+                    startResponse("200 OK", [("Content-Type", "application/javascript; charset=utf-8")])
+                    sendBody(body.data(using: .utf8) ?? Data())
+                    return
+                }
+
+                // Reports the import.meta of a module whose URL may carry a
+                // query, as dev servers' module endpoints do.
+                if path.hasPrefix("/esm/meta/") {
+                    let body = "export const hasDirname = \"dirname\" in import.meta;\n" +
+                               "export const dirname = import.meta.dirname;\n" +
+                               "export const url = import.meta.url;\n"
+                    startResponse("200 OK", [("Content-Type", "application/javascript; charset=utf-8")])
+                    sendBody(body.data(using: .utf8) ?? Data())
+                    return
+                }
+
+                // ── Workers created by an HTTP module ──
+                // `…/spawner.mjs` constructs the Worker itself, so the module
+                // is the innermost frame at construction; any other path is a
+                // worker entry that posts back the path it was served from.
+                if path.hasPrefix("/esm/worker/") {
+                    let body: String
+                    if path.hasSuffix("/spawner.mjs") {
+                        body = "export function spawn(spec) { return new Worker(spec); }\n" +
+                               "export function spawnUrl(spec) {\n" +
+                               "  return new Worker(new URL(spec, import.meta.url));\n" +
+                               "}\n"
+                    } else {
+                        body = "postMessage({ source: \"http\", path: \"\(jsStringLiteral(path))\" });\n"
                     }
                     startResponse("200 OK", [("Content-Type", "application/javascript; charset=utf-8")])
                     sendBody(body.data(using: .utf8) ?? Data())
