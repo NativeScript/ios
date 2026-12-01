@@ -766,13 +766,12 @@ static void PerformModuleFetchAsyncAttempt(
                 TNS_DEBUG(Esm, "[http-loader][fetch-async] retrying %s after transport error: %s",
                           urlCopy.c_str(),
                           (error.localizedDescription ?: @"<no description>").UTF8String);
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                             (int64_t)(kModuleFetchRetryDelaySeconds *
-                                                       NSEC_PER_SEC)),
-                               dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                                 PerformModuleFetchAsyncAttempt(urlCopy, 1, fetchDeadline,
-                                                                completionHeap);
-                               });
+                dispatch_after(
+                    dispatch_time(DISPATCH_TIME_NOW,
+                                  (int64_t)(kModuleFetchRetryDelaySeconds * NSEC_PER_SEC)),
+                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                      PerformModuleFetchAsyncAttempt(urlCopy, 1, fetchDeadline, completionHeap);
+                    });
                 // Set only once the retry is actually queued: it now owns the
                 // completion, and this attempt must not settle it too.
                 retrying = true;

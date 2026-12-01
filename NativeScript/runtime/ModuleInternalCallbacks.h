@@ -215,8 +215,8 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
 // calling isolate only.
 bool SetImportMap(const std::string& json, std::string* error);
 
-// Set URL patterns that should bypass the module registry (e.g. "?v=", "/hot/") on
-// the calling isolate.
+// Set URL patterns that should bypass the module registry (e.g. "?v=", "/hot/")
+// on the calling isolate.
 void SetVolatilePatterns(const std::vector<std::string>& patterns);
 
 // ─────────────────────────────────────────────────────────────
