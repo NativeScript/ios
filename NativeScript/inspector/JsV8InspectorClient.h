@@ -97,6 +97,7 @@ class JsV8InspectorClient : V8InspectorClient {
   // ready.
   struct DebuggerWait {
     bool waiting = false;
+    std::set<uint64_t> connected;
     // Frontends that may still be setting up.
     std::set<uint64_t> holders;
     // One was ready, so the last holder starts the app. Without it, a frontend
@@ -183,7 +184,7 @@ class JsV8InspectorClient : V8InspectorClient {
   bool IsWaitingForDebugger();
   // The frontend holds the app until it sends Runtime.runIfWaitingForDebugger,
   // leaves, or runs out of time.
-  void HoldForDebugger(uint64_t connectionId);
+  void HoldForDebuggerLocked(uint64_t connectionId);
   void StopHolding(uint64_t connectionId, bool ready);
   void PauseBeforeApp();
   void SendToAll(const std::string& message);

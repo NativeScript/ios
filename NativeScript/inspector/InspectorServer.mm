@@ -159,7 +159,8 @@ void Send(std::shared_ptr<Connection> connection, const std::string& message) {
     connection->lastWriteProgressNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
   }
   if (pending + size > kMaxPendingWriteBytes) {
-    WatchForStall(connection, kWriteStallNs);
+    // Checks now, and then when the stall would be long enough.
+    WatchForStall(connection, 0);
   }
 
   dispatch_io_write(connection->channel, 0, data, connection->queue,

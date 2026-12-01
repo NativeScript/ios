@@ -307,19 +307,11 @@ void JsV8InspectorClient::StartDebuggerWait() {
       return;
     }
     this->debuggerWait_.waiting = true;
-  }
-  NSLog(@"NativeScript waiting for debugger.");
-
-  std::vector<uint64_t> connected;
-  {
-    std::lock_guard<std::mutex> lock(this->frontendsMutex_);
-    for (const auto& entry : this->frontends_) {
-      connected.push_back(entry.first);
+    for (uint64_t connectionId : this->debuggerWait_.connected) {
+      this->HoldForDebuggerLocked(connectionId);
     }
   }
-  for (uint64_t connectionId : connected) {
-    this->HoldForDebugger(connectionId);
-  }
+  NSLog(@"NativeScript waiting for debugger.");
 
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC * 30), dispatch_get_main_queue(), ^{
     std::lock_guard<std::mutex> lock(this->debuggerWaitMutex_);
@@ -335,16 +327,18 @@ bool JsV8InspectorClient::IsWaitingForDebugger() {
   return this->debuggerWait_.waiting;
 }
 
-void JsV8InspectorClient::HoldForDebugger(uint64_t connectionId) {
-  {
-    std::lock_guard<std::mutex> lock(this->debuggerWaitMutex_);
-    if (!this->debuggerWait_.waiting || !this->debuggerWait_.holders.insert(connectionId).second) {
-      return;
-    }
-  }
+void JsV8InspectorClient::HoldForDebuggerLocked(uint64_t connectionId) {
+  this->debuggerWait_.holders.insert(connectionId);
   // For frontends that never send Runtime.runIfWaitingForDebugger: long enough
   // to enable the debugger.
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC * 3), dispatch_get_main_queue(), ^{
+    {
+      // One that left is not ready; its queued disconnect stops the hold.
+      std::lock_guard<std::mutex> lock(this->debuggerWaitMutex_);
+      if (this->debuggerWait_.connected.count(connectionId) == 0) {
+        return;
+      }
+    }
     this->StopHolding(connectionId, true);
   });
 }
@@ -365,6 +359,13 @@ void JsV8InspectorClient::StopHolding(uint64_t connectionId, bool ready) {
 void JsV8InspectorClient::onFrontendConnected(uint64_t connectionId,
                                               std::function<void(const std::string&)> sender) {
   {
+    std::lock_guard<std::mutex> lock(this->debuggerWaitMutex_);
+    this->debuggerWait_.connected.insert(connectionId);
+    if (this->debuggerWait_.waiting) {
+      this->HoldForDebuggerLocked(connectionId);
+    }
+  }
+  {
     std::lock_guard<std::mutex> lock(this->frontendsMutex_);
     this->frontends_[connectionId] = std::move(sender);
   }
@@ -372,8 +373,6 @@ void JsV8InspectorClient::onFrontendConnected(uint64_t connectionId,
     std::lock_guard<std::mutex> lock(this->workerTargetsMutex_);
     this->targetStates_[connectionId] = TargetState();
   }
-  // After frontends_ has it, so that StartDebuggerWait cannot miss it.
-  this->HoldForDebugger(connectionId);
 
   this->Enqueue({connectionId, InspectorQueue::Item::Kind::kConnect});
 }
@@ -391,6 +390,10 @@ void JsV8InspectorClient::onFrontendDisconnected(uint64_t connectionId) {
   {
     std::lock_guard<std::mutex> lock(this->frontendsMutex_);
     this->frontends_.erase(connectionId);
+  }
+  {
+    std::lock_guard<std::mutex> lock(this->debuggerWaitMutex_);
+    this->debuggerWait_.connected.erase(connectionId);
   }
 
   // Resource stream handles only have meaning to the frontend that opened
