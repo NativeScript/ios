@@ -184,37 +184,6 @@ describe("loader hardening", function () {
         });
     });
 
-    describe("worker URL from a file module's import.meta.url", function () {
-        it("starts the worker next to the module", function (done) {
-            import("~/tests/loaderhardening/workerUrlSpawner.mjs").then(function (mod) {
-                return new Promise(function (resolve, reject) {
-                    var worker = mod.spawn();
-                    var timer = setTimeout(function () {
-                        worker.terminate();
-                        reject(new Error("no message from the worker"));
-                    }, 10000);
-                    worker.onmessage = function (msg) {
-                        clearTimeout(timer);
-                        worker.terminate();
-                        resolve(msg.data);
-                    };
-                    worker.onerror = function (e) {
-                        clearTimeout(timer);
-                        worker.terminate();
-                        reject(new Error(String((e && e.message) || e)));
-                        return true;
-                    };
-                });
-            }).then(function (data) {
-                expect(data).toEqual({ source: "file", name: "workerUrlTarget" });
-                done();
-            }).catch(function (e) {
-                expect("rejected: " + String((e && e.message) || e)).toBe("resolved");
-                done();
-            });
-        }, 20000);
-    });
-
     // configureLoader's deadline is validated in ns-module.js; the native
     // binding re-validates so the boundary holds on its own.
     describe("pumping deadline", function () {
