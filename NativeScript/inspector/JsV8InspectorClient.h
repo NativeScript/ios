@@ -63,7 +63,6 @@ class JsV8InspectorClient : V8InspectorClient {
   void runMessageLoopOnPause(int contextGroupId) override;
   void quitMessageLoopOnPause() override;
 
-  void scheduleBreak();
   void registerModules();
 
   void consoleLog(v8::Isolate* isolate, ConsoleAPIType method,
@@ -93,8 +92,20 @@ class JsV8InspectorClient : V8InspectorClient {
   std::atomic<bool> runningPauseLoop_{false};
   bool pauseTerminated_ = false;  // needs the Locker
   bool draining_ = false;         // runtime thread only
-  bool isWaitingForDebugger_ = false;
-  bool hasScheduledDebugBreak_ = false;
+
+  // --nativescript-debug-brk: the app's start, held for frontends to get
+  // ready.
+  struct DebuggerWait {
+    bool waiting = false;
+    // Frontends that may still be setting up.
+    std::set<uint64_t> holders;
+    // One was ready, so the last holder starts the app. Without it, a frontend
+    // that came and went (a probe, a reload) leaves the app waiting.
+    bool anyReady = false;
+    bool pauseBeforeApp = false;
+  };
+  DebuggerWait debuggerWait_;  // guarded by debuggerWaitMutex_
+  std::mutex debuggerWaitMutex_;
 
   // Connected frontends' senders; guarded by frontendsMutex_, which is never
   // held while taking another lock or calling a sender.
@@ -168,6 +179,13 @@ class JsV8InspectorClient : V8InspectorClient {
       int contextGroupId) override;
 
   void enableInspector(int argc, char** argv);
+  void StartDebuggerWait();
+  bool IsWaitingForDebugger();
+  // The frontend holds the app until it sends Runtime.runIfWaitingForDebugger,
+  // leaves, or runs out of time.
+  void HoldForDebugger(uint64_t connectionId);
+  void StopHolding(uint64_t connectionId, bool ready);
+  void PauseBeforeApp();
   void SendToAll(const std::string& message);
   void onFrontendConnected(uint64_t connectionId,
                            std::function<void(const std::string&)> sender);

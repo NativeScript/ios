@@ -55,8 +55,6 @@ class InspectorSessions {
 
   bool Has(uint64_t connectionId) const;
 
-  void SchedulePauseInAll();
-
  private:
   class Channel;
   struct Session {

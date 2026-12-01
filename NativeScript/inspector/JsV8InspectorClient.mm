@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <tuple>
 
 #include "src/inspector/v8-console-message.h"
 #include "src/inspector/v8-inspector-impl.h"
@@ -237,23 +238,7 @@ void JsV8InspectorClient::enableInspector(int argc, char** argv) {
   notify_register_dispatch(
       NOTIFICATION("WaitForDebugger"), &waitForDebuggerSubscription, dispatch_get_main_queue(),
       ^(int token) {
-        this->isWaitingForDebugger_ = YES;
-
-        dispatch_time_t delay = dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC * 30);
-        dispatch_after(delay, dispatch_get_main_queue(), ^{
-          if (this->isWaitingForDebugger_) {
-            this->isWaitingForDebugger_ = NO;
-            NSLog(@"NativeScript waiting for debugger timeout elapsed. Continuing execution.");
-          }
-        });
-
-        NSLog(@"NativeScript waiting for debugger.");
-        CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopDefaultMode, ^{
-          do {
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, false);
-          } while (this->isWaitingForDebugger_);
-        });
-        CFRunLoopWakeUp(CFRunLoopGetMain());
+        this->StartDebuggerWait();
       });
 
   int attachRequestSubscription;
@@ -301,22 +286,84 @@ void JsV8InspectorClient::enableInspector(int argc, char** argv) {
 
   CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.5, false);
   notify_cancel(waitForDebuggerSubscription);
+
+  while (this->IsWaitingForDebugger()) {
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, false);
+  }
+  bool pauseBeforeApp;
+  {
+    std::lock_guard<std::mutex> lock(this->debuggerWaitMutex_);
+    pauseBeforeApp = this->debuggerWait_.pauseBeforeApp;
+  }
+  if (pauseBeforeApp) {
+    this->PauseBeforeApp();
+  }
+}
+
+void JsV8InspectorClient::StartDebuggerWait() {
+  {
+    std::lock_guard<std::mutex> lock(this->debuggerWaitMutex_);
+    if (this->debuggerWait_.waiting) {
+      return;
+    }
+    this->debuggerWait_.waiting = true;
+  }
+  NSLog(@"NativeScript waiting for debugger.");
+
+  std::vector<uint64_t> connected;
+  {
+    std::lock_guard<std::mutex> lock(this->frontendsMutex_);
+    for (const auto& entry : this->frontends_) {
+      connected.push_back(entry.first);
+    }
+  }
+  for (uint64_t connectionId : connected) {
+    this->HoldForDebugger(connectionId);
+  }
+
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC * 30), dispatch_get_main_queue(), ^{
+    std::lock_guard<std::mutex> lock(this->debuggerWaitMutex_);
+    if (this->debuggerWait_.waiting && this->debuggerWait_.holders.empty()) {
+      this->debuggerWait_.waiting = false;
+      NSLog(@"NativeScript waiting for debugger timeout elapsed. Continuing execution.");
+    }
+  });
+}
+
+bool JsV8InspectorClient::IsWaitingForDebugger() {
+  std::lock_guard<std::mutex> lock(this->debuggerWaitMutex_);
+  return this->debuggerWait_.waiting;
+}
+
+void JsV8InspectorClient::HoldForDebugger(uint64_t connectionId) {
+  {
+    std::lock_guard<std::mutex> lock(this->debuggerWaitMutex_);
+    if (!this->debuggerWait_.waiting || !this->debuggerWait_.holders.insert(connectionId).second) {
+      return;
+    }
+  }
+  // For frontends that never send Runtime.runIfWaitingForDebugger: long enough
+  // to enable the debugger.
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC * 3), dispatch_get_main_queue(), ^{
+    this->StopHolding(connectionId, true);
+  });
+}
+
+void JsV8InspectorClient::StopHolding(uint64_t connectionId, bool ready) {
+  std::lock_guard<std::mutex> lock(this->debuggerWaitMutex_);
+  DebuggerWait& wait = this->debuggerWait_;
+  if (!wait.waiting || wait.holders.erase(connectionId) == 0) {
+    return;
+  }
+  wait.anyReady |= ready;
+  if (wait.holders.empty() && wait.anyReady) {
+    wait.waiting = false;
+    wait.pauseBeforeApp = true;
+  }
 }
 
 void JsV8InspectorClient::onFrontendConnected(uint64_t connectionId,
                                               std::function<void(const std::string&)> sender) {
-  // Called from the server's accept handler, which never runs concurrently
-  // with itself, so only the first frontend triggers the debug-brk pause.
-  if (this->isWaitingForDebugger_) {
-    this->isWaitingForDebugger_ = NO;
-    CFRunLoopRef runloop = CFRunLoopGetMain();
-    CFRunLoopPerformBlock(runloop, (__bridge CFTypeRef)(NSRunLoopCommonModes), ^{
-      CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1, false);
-      this->scheduleBreak();
-    });
-    CFRunLoopWakeUp(runloop);
-  }
-
   {
     std::lock_guard<std::mutex> lock(this->frontendsMutex_);
     this->frontends_[connectionId] = std::move(sender);
@@ -325,6 +372,8 @@ void JsV8InspectorClient::onFrontendConnected(uint64_t connectionId,
     std::lock_guard<std::mutex> lock(this->workerTargetsMutex_);
     this->targetStates_[connectionId] = TargetState();
   }
+  // After frontends_ has it, so that StartDebuggerWait cannot miss it.
+  this->HoldForDebugger(connectionId);
 
   this->Enqueue({connectionId, InspectorQueue::Item::Kind::kConnect});
 }
@@ -602,6 +651,7 @@ void JsV8InspectorClient::HandleQueued(const InspectorQueue::Item& item) {
         entry.second.erase(item.connectionId);
       }
       sessions_->Disconnect(item.connectionId);
+      this->StopHolding(item.connectionId, false);
       break;
     case InspectorQueue::Item::Kind::kMessage:
       this->DispatchFrontendMessage(item.connectionId, item.message);
@@ -867,6 +917,11 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
   // if no handler handled the message successfully, fall-through to the default V8 implementation
   sessions_->Dispatch(connectionId, method, message);
 
+  // Follows the frontend's setup commands, Debugger.enable among them.
+  if (method == "Runtime.runIfWaitingForDebugger") {
+    this->StopHolding(connectionId, true);
+  }
+
   // TODO: check why this is needed (it should trigger automatically when script depth is 0)
   isolate->PerformMicrotaskCheckpoint();
 }
@@ -1124,26 +1179,22 @@ Local<Context> JsV8InspectorClient::ensureDefaultContextInGroup(int contextGroup
   return context_.Get(isolate_);
 }
 
-void JsV8InspectorClient::scheduleBreak() {
+void JsV8InspectorClient::PauseBeforeApp() {
   Isolate* isolate = isolate_;
   v8::Locker locker(isolate);
   Isolate::Scope isolate_scope(isolate);
   HandleScope handle_scope(isolate);
-  auto context = isolate->GetCurrentContext();
+  Local<Context> context = tns::Caches::Get(isolate)->GetContext();
   Context::Scope context_scope(context);
 
-  if (!this->hasScheduledDebugBreak_) {
-    this->hasScheduledDebugBreak_ = true;
-    // hack: force a debugger; statement in ModuleInternal to actually break before loading the next
-    // (main) script...
-    // FIXME: find a proper fix to not need to resort to this hack.
-    context->Global()
-        ->Set(context, tns::ToV8String(isolate, "__pauseOnNextRequire"),
-              v8::Boolean::New(isolate, true))
-        .ToChecked();
+  // A scheduled pause would not stop at the evaluation of the main module. A
+  // script of our own also stops before any app code has run, while its
+  // breakpoints can still be set.
+  ScriptOrigin origin(tns::ToV8String(isolate, "nativescript-debug-brk.js"));
+  Local<Script> script;
+  if (Script::Compile(context, tns::ToV8String(isolate, "debugger;"), &origin).ToLocal(&script)) {
+    std::ignore = script->Run(context);
   }
-
-  sessions_->SchedulePauseInAll();
 }
 
 void JsV8InspectorClient::registerModules() {

@@ -233,12 +233,4 @@ void InspectorSessions::Destroy(uint64_t connectionId) {
   node.mapped()->channel.reset();
 }
 
-void InspectorSessions::SchedulePauseInAll() {
-  for (auto& entry : sessions_) {
-    if (!entry.second->closing) {
-      entry.second->session->schedulePauseOnNextStatement({}, {});
-    }
-  }
-}
-
 }  // namespace v8_inspector
