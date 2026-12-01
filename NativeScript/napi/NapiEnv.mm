@@ -4,6 +4,7 @@
 #include <cstdlib>
 
 #include "NapiThreadSafeFunction.h"
+#include "runtime/Checks.h"
 #include "runtime/Helpers.h"
 #include "runtime/NativeScriptException.h"
 #include "runtime/Runtime.h"
@@ -14,7 +15,7 @@ namespace tns {
 
 NapiEnv::NapiEnv(Local<Context> context)
     : napi_env__(context, NODE_API_DEFAULT_MODULE_API_VERSION),
-      runtimeLoop_(CFRunLoopGetCurrent()),
+      threadId_(CurrentThreadId()),
       eventLoop_(Runtime::GetCurrentRuntime()->GetEventLoop()) {}
 
 NapiEnv::~NapiEnv() = default;
@@ -187,10 +188,7 @@ Local<Private> NapiPrivateKey(Local<Context> context, NapiPrivateKeySlot slot) {
 namespace v8impl {
 
 void OnFatalError(const char* location, const char* message) {
-  Log(@"NativeScript Node-API fatal error: %s%s%s", message,
-      location != nullptr ? " at " : "", location != nullptr ? location : "");
-  tns::LogBacktrace();
-  abort();
+  tns::Fatal(location, std::string("Node-API: ") + (message != nullptr ? message : ""));
 }
 
 }  // namespace v8impl

@@ -43,10 +43,11 @@
 #include "HttpLoader.h"
 #include "ModuleBinding.hpp"
 #include "ModuleInternalCallbacks.h"
-#include "napi/NapiEnv.h"
+#include "ModuleUrl.h"
 #include "URLImpl.h"
 #include "URLPatternImpl.h"
 #include "URLSearchParamsImpl.h"
+#include "napi/NapiEnv.h"
 
 using namespace v8;
 using namespace std;
@@ -76,31 +77,7 @@ static void InitializeImportMetaObject(Local<Context> context, Local<Module> mod
 
   std::string modulePath = tns::LookupModuleKeyForModule(isolate, module);
 
-  auto hasUrlScheme = [](const std::string& s) -> bool {
-    if (s.empty()) return false;
-    size_t colonPos = s.find(':');
-    if (colonPos == 0 || colonPos == std::string::npos) return false;
-    size_t slashPos = s.find('/');
-    if (slashPos != std::string::npos && slashPos < colonPos) return false;
-    for (size_t i = 0; i < colonPos; i++) {
-      char c = s[i];
-      const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-                      c == '+' || c == '-' || c == '.';
-      if (!ok) return false;
-    }
-    return true;
-  };
-
-  // Compute import.meta.url.
-  std::string moduleUrl;
-  if (modulePath.empty()) {
-    moduleUrl = "file:///app/";
-  } else if (hasUrlScheme(modulePath)) {
-    moduleUrl = modulePath;
-  } else {
-    std::string base = tns::ReplaceAll(modulePath, RuntimeConfig.BaseDir, "");
-    moduleUrl = "file://" + base;
-  }
+  const std::string moduleUrl = tns::ReportedModuleUrl(modulePath);
 
   Local<String> url =
       String::NewFromUtf8(isolate, moduleUrl.c_str(), NewStringType::kNormal).ToLocalChecked();
@@ -127,7 +104,7 @@ static void InitializeImportMetaObject(Local<Context> context, Local<Module> mod
   std::string dirname;
   if (modulePath.empty()) {
     dirname = "/app";
-  } else if (hasUrlScheme(modulePath)) {
+  } else if (tns::HasUrlScheme(modulePath)) {
     size_t schemeEnd = modulePath.find("://");
     size_t pathStart =
         (schemeEnd == std::string::npos) ? std::string::npos : modulePath.find('/', schemeEnd + 3);
@@ -510,9 +487,11 @@ void Runtime::Init() {
   Local<Context> context = Context::New(isolate, nullptr, globalTemplate);
   context->Enter();
 
-  // Drain tracked unhandled promise rejections once per runloop turn, just
-  // before the loop sleeps. The info pointer is the isolate; the callback
-  // re-validates liveness because the isolate may be torn down between turns.
+  // The event loop drains tracked unhandled promise rejections after each of
+  // its tasks; this observer catches rejections from JS entered any other way
+  // (native callbacks, NSTimer blocks) once per runloop turn, just before the
+  // loop sleeps. The info pointer is the isolate; the callback re-validates
+  // liveness because the isolate may be torn down between turns.
   CFRunLoopObserverContext observerContext = {0, isolate, nullptr, nullptr, nullptr};
   rejectionObserver_ =
       CFRunLoopObserverCreate(kCFAllocatorDefault, kCFRunLoopBeforeWaiting, /*repeats*/ true,
@@ -808,20 +787,7 @@ void Runtime::DrainRejectionsObserver(CFRunLoopObserverRef observer, CFRunLoopAc
   if (!Runtime::IsAlive(isolate)) {
     return;
   }
-  auto cache = Caches::Get(isolate);
-  // HasPending is an atomic read: OnReject can run on any thread holding the
-  // v8::Locker, so pending_ itself must only be touched under the lock below.
-  if (!cache->IsValid() || cache->PromiseRejections == nullptr ||
-      !cache->PromiseRejections->HasPending()) {
-    return;
-  }
-
-  v8::Locker locker(isolate);
-  Isolate::Scope isolate_scope(isolate);
-  HandleScope handle_scope(isolate);
-  Local<Context> context = cache->GetContext();
-  Context::Scope context_scope(context);
-  cache->PromiseRejections->Drain(context);
+  PromiseRejectionTracker::DrainIfPending(isolate);
 }
 
 bool Runtime::IsAlive(const Isolate* isolate) {
@@ -865,12 +831,12 @@ napi_env Runtime::GetNapiEnvIfAlive(const Runtime* runtime) {
   SpinLock lock(isolatesMutex_);
   for (Isolate* isolate : Runtime::isolates_) {
     Runtime* candidate = GetRuntime(isolate);
-    // The home-loop comparison closes the allocator-reuse (ABA) hole: a stale
-    // thread-local can only exist on the dead runtime's home thread, and a
-    // recycled same-address Runtime homed on this thread would have
+    // The home-thread comparison closes the allocator-reuse (ABA) hole: a
+    // stale thread-local can only exist on the dead runtime's home thread, and
+    // a recycled same-address Runtime homed on this thread would have
     // overwritten that thread-local — so an address match with a foreign home
-    // loop can only be a recycled pointer.
-    if (candidate == runtime && candidate->RuntimeLoop() == CFRunLoopGetCurrent()) {
+    // thread can only be a recycled pointer.
+    if (candidate == runtime && candidate->IsOnRuntimeThread()) {
       return candidate->GetNapiEnv();
     }
   }
