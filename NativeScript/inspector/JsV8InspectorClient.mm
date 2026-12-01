@@ -332,19 +332,20 @@ void JsV8InspectorClient::HoldForDebuggerLocked(uint64_t connectionId) {
   // For frontends that never send Runtime.runIfWaitingForDebugger: long enough
   // to enable the debugger.
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC * 3), dispatch_get_main_queue(), ^{
-    {
-      // One that left is not ready; its queued disconnect stops the hold.
-      std::lock_guard<std::mutex> lock(this->debuggerWaitMutex_);
-      if (this->debuggerWait_.connected.count(connectionId) == 0) {
-        return;
-      }
+    // One that left is not ready; its queued disconnect stops the hold.
+    std::lock_guard<std::mutex> lock(this->debuggerWaitMutex_);
+    if (this->debuggerWait_.connected.count(connectionId) != 0) {
+      this->StopHoldingLocked(connectionId, true);
     }
-    this->StopHolding(connectionId, true);
   });
 }
 
 void JsV8InspectorClient::StopHolding(uint64_t connectionId, bool ready) {
   std::lock_guard<std::mutex> lock(this->debuggerWaitMutex_);
+  this->StopHoldingLocked(connectionId, ready);
+}
+
+void JsV8InspectorClient::StopHoldingLocked(uint64_t connectionId, bool ready) {
   DebuggerWait& wait = this->debuggerWait_;
   if (!wait.waiting || wait.holders.erase(connectionId) == 0) {
     return;

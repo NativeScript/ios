@@ -186,6 +186,7 @@ class JsV8InspectorClient : V8InspectorClient {
   // leaves, or runs out of time.
   void HoldForDebuggerLocked(uint64_t connectionId);
   void StopHolding(uint64_t connectionId, bool ready);
+  void StopHoldingLocked(uint64_t connectionId, bool ready);
   void PauseBeforeApp();
   void SendToAll(const std::string& message);
   void onFrontendConnected(uint64_t connectionId,
