@@ -23,12 +23,13 @@ class InspectorQueue {
     Kind kind;
     std::string method;
     std::string message;
-    // See Interrupts and IsBarrier.
-    bool interrupting = false;
-    bool barrier = false;
+    bool interrupting = false;  // see Interrupts
   };
 
   InspectorQueue();
+  ~InspectorQueue();
+  InspectorQueue(const InspectorQueue&) = delete;
+  InspectorQueue& operator=(const InspectorQueue&) = delete;
 
   // Whether a command runs no JS, so it may be dispatched from an interrupt
   // in the middle of the isolate's JS and ahead of the frontend's earlier
@@ -36,10 +37,6 @@ class InspectorQueue {
   // V8 does not implement and without Runtime.terminateExecution, which would
   // unwind the app's own frames.
   static bool Interrupts(const std::string& method);
-
-  // Whether an interrupting command must stay behind this one: it creates or
-  // destroys what the command acts on.
-  static bool IsBarrier(const std::string& method);
 
   static Item Message(uint64_t connectionId, const std::string& method,
                       std::string message);
@@ -49,8 +46,11 @@ class InspectorQueue {
   // Takes the oldest item. Returns false when there is none.
   bool Take(Item& item);
 
-  // Takes the interrupting commands that no barrier of their frontend
-  // precedes.
+  // Takes the interrupting commands, and with them what they need of their
+  // frontend's earlier items: its connect and Debugger.enable, so that a
+  // frontend can pause an isolate that was busy before it attached. Those run
+  // no JS either, but overtake the frontend's other commands only for that.
+  // Nothing is taken past a disconnect or Debugger.disable.
   std::vector<Item> TakeInterrupting();
 
   // Waits briefly for a Push.

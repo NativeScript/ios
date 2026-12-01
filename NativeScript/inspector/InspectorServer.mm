@@ -32,6 +32,7 @@ struct Connection {
   std::atomic<bool> open{true};
   std::atomic<size_t> pendingWriteBytes{0};
   std::atomic<uint64_t> lastWriteProgressNs{0};
+  std::atomic<bool> watchingForStall{false};
   std::function<void(uint64_t)> onDisconnected;
   std::function<void(uint64_t, const std::string&)> onMessage;
 };
@@ -75,6 +76,29 @@ void ReadExactly(std::shared_ptr<Connection> connection, size_t length,
                      }
                      onComplete(received);
                    });
+}
+
+// Closes the connection once it is too far behind and stalled; checks for as
+// long as it is too far behind, since no other event need come.
+void WatchForStall(std::shared_ptr<Connection> connection, uint64_t delayNs) {
+  if (connection->watchingForStall.exchange(true)) {
+    return;
+  }
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayNs), connection->queue, ^{
+    connection->watchingForStall = false;
+    if (!connection->open.load() || connection->pendingWriteBytes <= kMaxPendingWriteBytes) {
+      return;
+    }
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t progress = connection->lastWriteProgressNs;
+    uint64_t stalled = now > progress ? now - progress : 0;
+    if (stalled >= kWriteStallNs) {
+      NSLog(@"InspectorServer: closing a client that stopped reading");
+      CloseConnection(connection);
+      return;
+    }
+    WatchForStall(connection, kWriteStallNs - stalled);
+  });
 }
 
 // Messages are a big-endian uint32 byte length followed by UTF-16LE text.
@@ -130,19 +154,12 @@ void Send(std::shared_ptr<Connection> connection, const std::string& message) {
     free(buffer);
   });
 
-  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
   size_t pending = connection->pendingWriteBytes.fetch_add(size);
   if (pending == 0) {
-    connection->lastWriteProgressNs = now;
+    connection->lastWriteProgressNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
   }
-  uint64_t progress = connection->lastWriteProgressNs;
-  if (pending + size > kMaxPendingWriteBytes && now > progress && now - progress > kWriteStallNs) {
-    NSLog(@"InspectorServer: closing a client that stopped reading");
-    // Closed on its own queue to keep onDisconnected ordered after onMessage.
-    dispatch_async(connection->queue, ^{
-      CloseConnection(connection);
-    });
-    return;
+  if (pending + size > kMaxPendingWriteBytes) {
+    WatchForStall(connection, kWriteStallNs);
   }
 
   dispatch_io_write(connection->channel, 0, data, connection->queue,

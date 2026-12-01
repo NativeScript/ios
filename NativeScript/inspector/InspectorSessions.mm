@@ -119,6 +119,11 @@ void InspectorSessions::TrackPause(uint64_t connectionId, Session* session,
     // Like V8, whose step over or into a return pauses in the next function
     // called.
     stepper_ = method == "Debugger.stepOut" ? 0 : connectionId;
+  } else if (paused_ && (method == "Debugger.resume" || method == "Debugger.continueToLocation" ||
+                         method == "Debugger.restartFrame")) {
+    // The pause goes on after a step only if V8 rejected it.
+    stepping_ = false;
+    stepper_ = 0;
   }
 }
 

@@ -597,7 +597,11 @@ void JsV8InspectorClient::Enqueue(InspectorQueue::Item item) {
         [](Isolate* isolate, void* data) {
           auto* client = static_cast<JsV8InspectorClient*>(data);
           for (const auto& item : client->messages_.TakeInterrupting()) {
-            client->sessions_->Dispatch(item.connectionId, item.method, item.message);
+            if (item.kind == InspectorQueue::Item::Kind::kConnect) {
+              client->sessions_->Connect(client->inspector_.get(), item.connectionId);
+            } else {
+              client->sessions_->Dispatch(item.connectionId, item.method, item.message);
+            }
           }
         },
         this);
@@ -893,16 +897,19 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
       }
     }
 
+    // Recorded before the call: the handler may pause, and during the pause
+    // another frontend may disable the domain, or this one leave.
+    bool enabling = hasHandler && command == "enable" &&
+                    this->jsDomainEnablers_[domain].insert(connectionId).second;
+
     Local<Value> result;
     success = this->CallDomainHandlerFunction(context, domainMethodFunc, argObject, domainDebugger,
                                               result);
+    if (enabling && !success) {
+      this->jsDomainEnablers_[domain].erase(connectionId);
+    }
 
     if (success) {
-      // The handler may have paused, and the frontend left during the pause.
-      if (command == "enable" && sessions_->Has(connectionId)) {
-        this->jsDomainEnablers_[domain].insert(connectionId);
-      }
-
       auto requestId =
           arg.As<Object>()->Get(context, tns::ToV8String(isolate, "id")).ToLocalChecked();
       auto returnString = GetReturnMessageFromDomainHandlerResult(result, requestId);

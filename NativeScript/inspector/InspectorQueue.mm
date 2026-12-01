@@ -2,11 +2,24 @@
 
 #include <algorithm>
 #include <iterator>
+#include <map>
 #include <set>
 
 namespace v8_inspector {
 
+namespace {
+bool IsPrerequisite(const InspectorQueue::Item& item) {
+  return item.kind == InspectorQueue::Item::Kind::kConnect || item.method == "Debugger.enable";
+}
+
+bool IsBarrier(const InspectorQueue::Item& item) {
+  return item.kind == InspectorQueue::Item::Kind::kDisconnect || item.method == "Debugger.disable";
+}
+}  // namespace
+
 InspectorQueue::InspectorQueue() : pushed_(dispatch_semaphore_create(0)) {}
+
+InspectorQueue::~InspectorQueue() { dispatch_release(pushed_); }
 
 bool InspectorQueue::Interrupts(const std::string& method) {
   static constexpr const char* kMethods[] = {
@@ -20,20 +33,12 @@ bool InspectorQueue::Interrupts(const std::string& method) {
                      [&](const char* name) { return method == name; });
 }
 
-bool InspectorQueue::IsBarrier(const std::string& method) {
-  return method == "Debugger.enable" || method == "Debugger.disable";
-}
-
 InspectorQueue::Item InspectorQueue::Message(uint64_t connectionId, const std::string& method,
                                              std::string message) {
-  return {connectionId,       Item::Kind::kMessage, method,
-          std::move(message), Interrupts(method),   IsBarrier(method)};
+  return {connectionId, Item::Kind::kMessage, method, std::move(message), Interrupts(method)};
 }
 
 void InspectorQueue::Push(Item item) {
-  if (item.kind != Item::Kind::kMessage) {
-    item.barrier = true;
-  }
   {
     std::lock_guard<std::mutex> lock(mutex_);
     items_.push_back(std::move(item));
@@ -53,13 +58,24 @@ bool InspectorQueue::Take(Item& item) {
 
 std::vector<InspectorQueue::Item> InspectorQueue::TakeInterrupting() {
   std::vector<Item> taken;
-  std::set<uint64_t> blocked;
   std::lock_guard<std::mutex> lock(mutex_);
-  for (auto it = items_.begin(); it != items_.end();) {
-    if (it->barrier) {
-      blocked.insert(it->connectionId);
+
+  // The index after each frontend's last command to take.
+  std::map<uint64_t, size_t> ends;
+  std::set<uint64_t> blocked;
+  for (size_t i = 0; i < items_.size(); i++) {
+    const Item& item = items_[i];
+    if (IsBarrier(item)) {
+      blocked.insert(item.connectionId);
+    } else if (item.interrupting && blocked.count(item.connectionId) == 0) {
+      ends[item.connectionId] = i + 1;
     }
-    if (it->interrupting && blocked.count(it->connectionId) == 0) {
+  }
+
+  size_t index = 0;
+  for (auto it = items_.begin(); it != items_.end(); index++) {
+    auto end = ends.find(it->connectionId);
+    if (end != ends.end() && index < end->second && (it->interrupting || IsPrerequisite(*it))) {
       taken.push_back(std::move(*it));
       it = items_.erase(it);
     } else {
