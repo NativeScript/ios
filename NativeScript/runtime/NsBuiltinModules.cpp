@@ -18,6 +18,7 @@
 #include "URLSearchParamsImpl.h"
 #include "Worker.h"
 #include "WrapperLifetime.h"
+#include "inspector/InspectorModule.h"
 
 using namespace v8;
 
@@ -53,6 +54,7 @@ struct Registration {
 // distinct and the standard module never carries compatibility code.
 constexpr Registration kRegistry[] = {
     {"ns:interop", BuiltinId::kNsInterop, Interop::NsInteropBinding},
+    {"ns:inspector", BuiltinId::kNsInspector, v8_inspector::NsInspectorBinding},
     {"ns:interop/ios", BuiltinId::kNsInteropIos, Interop::NsInteropIosBinding},
     {"ns:module", BuiltinId::kNsModule, NsModuleBinding},
     {"ns:runtime", BuiltinId::kNsRuntime, NsRuntimeBinding},

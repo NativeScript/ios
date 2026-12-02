@@ -1,0 +1,533 @@
+"use strict";
+
+// The `ns:inspector` builtin module: JS domains for the inspector protocol.
+// A domain registered here gets every command its name prefixes, from any
+// connected frontend; the runtime keeps who enabled it, answers each frontend
+// under its own ids, and tells the domain when a frontend leaves. See
+// docs/ns-builtin-modules.md for the contract.
+//
+// The native side (inspector/InspectorModule.mm) routes commands here through
+// the router passed to `attach`, and is the only way out to a frontend. It is
+// inert in release builds and in workers, where `available` is false.
+
+const {
+  available,
+  attach,
+  checkDomain,
+  register,
+  unregister,
+  connections,
+  send,
+  wrapObject,
+  unwrapObject,
+  releaseObjectGroup,
+  addInspectedObject,
+  captureStackTrace,
+  monotonicTime,
+  wallTime,
+  logError,
+} = binding;
+const {
+  Error,
+  Map,
+  Set,
+  TypeError,
+  ArrayPrototypePush,
+  ArrayPrototypeSlice,
+  ArrayPrototypeSplice,
+  FunctionPrototypeApply,
+  FunctionPrototypeCall,
+  JSONStringify,
+  MapPrototypeDelete,
+  MapPrototypeGet,
+  MapPrototypeSet,
+  NumberIsInteger,
+  ObjectCreate,
+  ObjectDefineProperty,
+  ObjectFreeze,
+  ObjectPrototypeHasOwnProperty,
+  PromisePrototypeThen,
+  PromiseResolve,
+  RegExpPrototypeTest,
+  SetIteratorPrototypeNext,
+  SetPrototypeAdd,
+  SetPrototypeDelete,
+  SetPrototypeHas,
+  SetPrototypeValues,
+} = primordials;
+
+const kDomainName = /^[A-Z][A-Za-z0-9]*$/;
+const kHooks = ["enabled", "disabled", "sessionEnabled", "sessionDisabled", "sessionClosed"];
+const kServerError = -32000;
+
+class ProtocolError extends Error {
+  constructor(code, message) {
+    if (!NumberIsInteger(code)) {
+      throw new TypeError("ProtocolError code must be an integer");
+    }
+    super(message);
+    this.code = code;
+  }
+}
+ObjectDefineProperty(ProtocolError.prototype, "name", {
+  value: "ProtocolError",
+  writable: true,
+  configurable: true,
+});
+
+function setValues(set) {
+  const values = [];
+  const iterator = SetPrototypeValues(set);
+  for (;;) {
+    const entry = SetIteratorPrototypeNext(iterator);
+    if (entry.done) {
+      return values;
+    }
+    ArrayPrototypePush(values, entry.value);
+  }
+}
+
+function isThenable(value) {
+  return value !== null && (typeof value === "object" || typeof value === "function") &&
+    typeof value.then === "function";
+}
+
+function report(error) {
+  try {
+    logError(error instanceof Error && typeof error.stack === "string" ? error.stack : `${error}`);
+  } catch {
+    // Reporting must not break the protocol bookkeeping around it.
+  }
+}
+
+// Every hook is user code that may throw, or pause, during which the
+// frontend may leave or another may change the domain: callers record their
+// state before calling and check it again after.
+function callHook(owner, name, ...args) {
+  const hook = owner[name];
+  if (typeof hook !== "function") {
+    return undefined;
+  }
+  try {
+    return FunctionPrototypeApply(hook, owner, args);
+  } catch (error) {
+    report(error);
+    return undefined;
+  }
+}
+
+// connectionId -> Session, for frontends that reached a JS domain.
+const sessions = new Map();
+// name -> Domain
+const domains = new Map();
+
+class Session {
+  #connectionId;
+  #closed = false;
+
+  constructor(connectionId) {
+    this.#connectionId = connectionId;
+  }
+
+  get closed() {
+    return this.#closed;
+  }
+
+  emit(method, params) {
+    if (typeof method !== "string") {
+      throw new TypeError("emit expects a method name");
+    }
+    if (this.#closed) {
+      return;
+    }
+    send(this.#connectionId, JSONStringify({ method, params: params === undefined ? {} : params }));
+  }
+
+  wrapObject(value, options) {
+    const objectGroup = options !== undefined && options !== null ? options.objectGroup : undefined;
+    const generatePreview = options !== undefined && options !== null && !!options.generatePreview;
+    this.#ensureOpen();
+    return wrapObject(this.#connectionId, value,
+      typeof objectGroup === "string" ? objectGroup : "", generatePreview);
+  }
+
+  unwrapObject(objectId) {
+    if (typeof objectId !== "string") {
+      throw new TypeError("unwrapObject expects an object id");
+    }
+    this.#ensureOpen();
+    try {
+      return unwrapObject(this.#connectionId, objectId);
+    } catch (error) {
+      throw new ProtocolError(kServerError, error instanceof Error ? error.message : `${error}`);
+    }
+  }
+
+  releaseObjectGroup(objectGroup) {
+    if (typeof objectGroup !== "string") {
+      throw new TypeError("releaseObjectGroup expects a group name");
+    }
+    if (!this.#closed) {
+      releaseObjectGroup(this.#connectionId, objectGroup);
+    }
+  }
+
+  addInspectedObject(get) {
+    if (typeof get !== "function") {
+      throw new TypeError("addInspectedObject expects a function");
+    }
+    this.#ensureOpen();
+    addInspectedObject(this.#connectionId, get);
+  }
+
+  // Called by the router only.
+  static close(session) {
+    session.#closed = true;
+  }
+
+  static connectionId(session) {
+    return session.#connectionId;
+  }
+
+  #ensureOpen() {
+    if (this.#closed) {
+      throw new Error("The session is closed");
+    }
+  }
+}
+
+function sessionFor(connectionId) {
+  let session = MapPrototypeGet(sessions, connectionId);
+  if (session === undefined) {
+    session = new Session(connectionId);
+    MapPrototypeSet(sessions, connectionId, session);
+  }
+  return session;
+}
+
+function reply(session, id, result) {
+  if (session.closed) {
+    return;
+  }
+  send(Session.connectionId(session),
+    JSONStringify({ id, result: result === undefined || result === null ? {} : result }));
+}
+
+function replyError(session, id, error) {
+  if (session.closed) {
+    return;
+  }
+  const isProtocolError = error instanceof ProtocolError;
+  if (!isProtocolError) {
+    report(error);
+  }
+  const message = error instanceof Error ? error.message : `${error}`;
+  send(Session.connectionId(session), JSONStringify({
+    id,
+    error: { code: isProtocolError ? error.code : kServerError, message: message || "Internal error" },
+  }));
+}
+
+// Answers once `value` settles, when it is a promise.
+function whenSettled(value, onResult, onError) {
+  if (!isThenable(value)) {
+    onResult(value);
+    return;
+  }
+  PromisePrototypeThen(PromiseResolve(value), onResult, onError);
+}
+
+class Domain {
+  #name;
+  #options;
+  #alwaysEnabled;
+  #registered = true;
+  // Sessions with the domain enabled, and those that enabled it or sent it a
+  // command, which get sessionClosed.
+  #enabled = new Set();
+  #enabledCount = 0;
+  #touched = new Set();
+
+  constructor(name, options, alwaysEnabled) {
+    this.#name = name;
+    this.#options = options;
+    this.#alwaysEnabled = alwaysEnabled;
+  }
+
+  get name() {
+    return this.#name;
+  }
+
+  get enabled() {
+    if (!this.#registered) {
+      return false;
+    }
+    return this.#alwaysEnabled ? connections().length > 0 : this.#enabledCount > 0;
+  }
+
+  emit(event, params) {
+    if (typeof event !== "string") {
+      throw new TypeError("emit expects an event name");
+    }
+    if (!this.#registered) {
+      return;
+    }
+    const message = JSONStringify({
+      method: `${this.#name}.${event}`,
+      params: params === undefined ? {} : params,
+    });
+    if (this.#alwaysEnabled) {
+      const ids = connections();
+      for (let i = 0; i < ids.length; i++) {
+        send(ids[i], message);
+      }
+      return;
+    }
+    const enabled = setValues(this.#enabled);
+    for (let i = 0; i < enabled.length; i++) {
+      if (!enabled[i].closed) {
+        send(Session.connectionId(enabled[i]), message);
+      }
+    }
+  }
+
+  unregister() {
+    if (!this.#registered) {
+      return;
+    }
+    this.#registered = false;
+    MapPrototypeDelete(domains, this.#name);
+    // A later registration of the name finds them enabled again.
+    const enabled = setValues(this.#enabled);
+    const stillEnabled = [];
+    for (let i = 0; i < enabled.length; i++) {
+      if (!enabled[i].closed) {
+        ArrayPrototypePush(stillEnabled, Session.connectionId(enabled[i]));
+      }
+    }
+    unregister(this.#name, stillEnabled);
+  }
+
+  // The router's side.
+
+  static dispatch(domain, session, id, command, params) {
+    return domain.#dispatch(session, id, command, params);
+  }
+
+  static enableWithoutReply(domain, session) {
+    domain.#enable(session, undefined, () => {});
+  }
+
+  static close(domain, session) {
+    domain.#close(session);
+  }
+
+  #dispatch(session, id, command, params) {
+    if (command === "enable") {
+      SetPrototypeAdd(this.#touched, session);
+      if (this.#alwaysEnabled) {
+        reply(session, id);
+      } else {
+        this.#enable(session, params, () => reply(session, id));
+      }
+      return true;
+    }
+    if (command === "disable") {
+      if (!this.#alwaysEnabled) {
+        this.#disable(session);
+      }
+      reply(session, id);
+      return true;
+    }
+
+    const commands = this.#options.commands;
+    if (commands === undefined || commands === null ||
+        !ObjectPrototypeHasOwnProperty(commands, command) || typeof commands[command] !== "function") {
+      return false;
+    }
+    SetPrototypeAdd(this.#touched, session);
+    let result;
+    try {
+      result = FunctionPrototypeCall(commands[command], commands,
+        params === undefined ? {} : params, session);
+    } catch (error) {
+      replyError(session, id, error);
+      return true;
+    }
+    whenSettled(result, (value) => reply(session, id, value), (error) => replyError(session, id, error));
+    return true;
+  }
+
+  #enable(session, params, done) {
+    if (SetPrototypeHas(this.#enabled, session)) {
+      done();
+      return;
+    }
+    const first = this.#enabledCount === 0;
+    SetPrototypeAdd(this.#enabled, session);
+    this.#enabledCount++;
+    SetPrototypeAdd(this.#touched, session);
+    if (first) {
+      callHook(this.#options, "enabled");
+    }
+    // The client may have left, or disabled it again, while `enabled` ran.
+    if (session.closed || !SetPrototypeHas(this.#enabled, session)) {
+      done();
+      return;
+    }
+    const result = callHook(this.#options, "sessionEnabled", session, params === undefined ? {} : params);
+    whenSettled(result, done, (error) => {
+      report(error);
+      done();
+    });
+  }
+
+  #disable(session) {
+    if (!SetPrototypeDelete(this.#enabled, session)) {
+      return;
+    }
+    this.#enabledCount--;
+    callHook(this.#options, "sessionDisabled", session);
+    if (this.#enabledCount === 0) {
+      callHook(this.#options, "disabled");
+    }
+  }
+
+  #close(session) {
+    this.#disable(session);
+    if (SetPrototypeDelete(this.#touched, session)) {
+      callHook(this.#options, "sessionClosed", session);
+    }
+  }
+}
+
+const router = ObjectFreeze({
+  __proto__: null,
+  dispatch(connectionId, id, domainName, command, params) {
+    const domain = MapPrototypeGet(domains, domainName);
+    if (domain === undefined) {
+      return false;
+    }
+    return Domain.dispatch(domain, sessionFor(connectionId), id, command, params);
+  },
+  closed(connectionId) {
+    const session = MapPrototypeGet(sessions, connectionId);
+    if (session === undefined) {
+      return;
+    }
+    Session.close(session);
+    MapPrototypeDelete(sessions, connectionId);
+    // A copy: a hook may register or unregister domains.
+    const names = ArrayPrototypeSlice(domainNames);
+    for (let i = 0; i < names.length; i++) {
+      const domain = MapPrototypeGet(domains, names[i]);
+      if (domain !== undefined) {
+        Domain.close(domain, session);
+      }
+    }
+  },
+});
+
+// Registration order, for closing domains in a stable order.
+const domainNames = [];
+
+function validateOptions(options) {
+  if (options === undefined) {
+    return ObjectCreate(null);
+  }
+  if (options === null || typeof options !== "object") {
+    throw new TypeError("registerDomain expects an options object");
+  }
+  for (let i = 0; i < kHooks.length; i++) {
+    const hook = kHooks[i];
+    if (options[hook] !== undefined && typeof options[hook] !== "function") {
+      throw new TypeError(`'${hook}' must be a function`);
+    }
+  }
+  const commands = options.commands;
+  if (commands !== undefined && (commands === null || typeof commands !== "object")) {
+    throw new TypeError("'commands' must be an object");
+  }
+  if (options.alwaysEnabled !== undefined && typeof options.alwaysEnabled !== "boolean") {
+    throw new TypeError("'alwaysEnabled' must be a boolean");
+  }
+  return options;
+}
+
+// Release builds and workers: the same checks, and nothing to serve.
+const inertNames = new Set();
+
+class InertDomain {
+  #name;
+  #registered = true;
+
+  constructor(name) {
+    this.#name = name;
+  }
+
+  get name() {
+    return this.#name;
+  }
+
+  get enabled() {
+    return false;
+  }
+
+  emit(event) {
+    if (typeof event !== "string") {
+      throw new TypeError("emit expects an event name");
+    }
+  }
+
+  unregister() {
+    if (this.#registered) {
+      this.#registered = false;
+      SetPrototypeDelete(inertNames, this.#name);
+    }
+  }
+}
+
+function registerDomain(name, options) {
+  if (typeof name !== "string" || !RegExpPrototypeTest(kDomainName, name)) {
+    throw new TypeError("registerDomain expects a domain name such as 'Network'");
+  }
+  options = validateOptions(options);
+  if (!available) {
+    checkDomain(name);
+    if (SetPrototypeHas(inertNames, name)) {
+      throw new Error(`The ${name} domain is already registered`);
+    }
+    SetPrototypeAdd(inertNames, name);
+    return new InertDomain(name);
+  }
+
+  // Throws for a domain the runtime implements, or one already registered.
+  const enabledBefore = register(name);
+  const domain = new Domain(name, options, options.alwaysEnabled === true);
+  MapPrototypeSet(domains, name, domain);
+  for (let i = 0; i < domainNames.length; i++) {
+    if (domainNames[i] === name) {
+      ArrayPrototypeSplice(domainNames, i, 1);
+      break;
+    }
+  }
+  ArrayPrototypePush(domainNames, name);
+  if (options.alwaysEnabled !== true) {
+    for (let i = 0; i < enabledBefore.length; i++) {
+      Domain.enableWithoutReply(domain, sessionFor(enabledBefore[i]));
+    }
+  }
+  return domain;
+}
+
+if (available) {
+  attach(router);
+}
+
+exports.registerDomain = registerDomain;
+exports.ProtocolError = ProtocolError;
+exports.monotonicTime = monotonicTime;
+exports.wallTime = wallTime;
+// Native, so that the trace starts at its caller.
+exports.captureStackTrace = captureStackTrace;
+ObjectFreeze(exports);

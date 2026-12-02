@@ -26,6 +26,7 @@
 // in docs/ns-builtin-modules.md, not something to restate in types that would
 // then conflict.
 
+/// <reference path="./ns-inspector.d.ts" />
 /// <reference path="./ns-interop.d.ts" />
 /// <reference path="./ns-interop-ios.d.ts" />
 /// <reference path="./ns-module.d.ts" />

@@ -918,6 +918,86 @@ New code should import from the modules.
 also what first builds the three modules in a realm that has not required
 them.
 
+### `ns:inspector`
+
+Inspector protocol domains implemented in JavaScript, served to every
+connected client (DevTools windows, CDP scripts). **Experimental, iOS-only**
+until the Android runtime ships it.
+
+| export | description |
+|---|---|
+| `registerDomain(name, options?)` | Handles every command `name.*` from every client and returns the domain. Throws a `TypeError` for a name that is not a capitalized identifier or for malformed options, and an `Error` for a domain the runtime implements (`Runtime`, `Debugger`, `Profiler`, `HeapProfiler`, `Console`, `Schema`, `Target`, `IO`, `Tracing`) or one already registered. |
+| `ProtocolError` | `new ProtocolError(code, message)`: thrown or rejected by a command to answer with that protocol error code. |
+| `monotonicTime()` | Seconds on the monotonic clock trace events use, sub-millisecond (`Network.MonotonicTime`). |
+| `wallTime()` | Seconds since the epoch, fractional (`Network.TimeSinceEpoch`). |
+| `captureStackTrace()` | The caller's stack as a `Runtime.StackTrace` (`Network.Initiator.stack`). |
+
+`options`: the hooks `enabled()`, `disabled()`, `sessionEnabled(session,
+params)`, `sessionDisabled(session)`, `sessionClosed(session)`; `commands`,
+an object of command handlers `(params, session) => result`; and
+`alwaysEnabled`, for domains with no `enable` command.
+
+```js
+import { registerDomain } from "ns:inspector";
+
+const network = registerDomain("Network", {
+  sessionEnabled(session) {
+    // replay state to a client that enabled the domain
+  },
+  commands: {
+    async getResponseBody({ requestId }, session) {
+      return { body: await bodyOf(requestId), base64Encoded: false };
+    },
+  },
+});
+
+if (network.enabled) {
+  network.emit("requestWillBeSent", params);
+}
+```
+
+Rules:
+
+- **The runtime owns `enable` and `disable`.** It answers them, keeps which
+  clients enabled the domain, and runs the hooks; handlers never receive them.
+  `enabled` runs for the first client and `disabled` after the last.
+  `domain.emit` reaches the clients that enabled the domain, or every client
+  for an `alwaysEnabled` one.
+- **A client that enabled a domain before it was registered** (or while it
+  was unregistered) is enabled at registration: `enabled` and
+  `sessionEnabled` run then, with empty params.
+- **Commands may be async.** The returned value, or what a returned promise
+  resolves to, answers the command; `undefined` answers `{}`. A throw or
+  rejection answers with an error whose code is the `ProtocolError`'s, or
+  -32000. A reply never reaches another client, and one for a client that
+  left is dropped. A command the handlers do not define goes to V8, which
+  does not know it.
+- **Per client, messages go out in the order they are sent.** Events a
+  command emits precede its reply, and events `sessionEnabled` emits precede
+  the reply to `enable`, which waits for a promise `sessionEnabled` returns.
+- **Disabling is not leaving.** `sessionClosed` runs once a client leaves,
+  for every client that enabled the domain or sent it a command, after
+  `sessionDisabled` if it had the domain enabled. Cleanup that must happen
+  belongs there.
+- **Commands run while the app is paused.** A command that must work at a
+  breakpoint answers synchronously: promise callbacks, the handler's own
+  included, run only after the resume.
+- **The `session` argument** stands for one client for as long as it is
+  connected: `closed`, `emit(method, params)`, and `wrapObject(value,
+  { objectGroup?, generatePreview? })`, `unwrapObject(objectId)`,
+  `releaseObjectGroup(objectGroup)` and `addInspectedObject(get)` for remote
+  objects. An object id belongs to the client it was made for, so wrapped
+  objects are never broadcast. `addInspectedObject` makes the getter's value
+  `$0` in that client's console. Once the client has left, `emit` does
+  nothing and the object methods throw.
+- **Commands the runtime answers natively stay native**:
+  `Network.loadNetworkResource`, `IO.*`, `Tracing.*` and `Target.*` reach no
+  domain.
+- A domain registered with `__registerDomainDispatcher` too is handled here.
+- **In release builds and in workers** the module loads, `registerDomain`
+  returns an inert domain (`enabled` is false, `emit` does nothing), and
+  `captureStackTrace` returns `undefined`.
+
 ### `node:` compatibility shims
 
 The same registry serves the `node:` scheme with **compatibility shims** so
@@ -1316,7 +1396,7 @@ resolvers read the same table differently:
 - The **`ns:`/`node:` resolver** — the app-facing one, behind `require()`,
   `import` and `import()` — serves only rows *not* marked internal-only. An
   internal-only specifier fails exactly as a name absent from the table does.
-  Eleven rows are public today: `ns:interop`, `ns:interop/ios`, `ns:module`,
+  Twelve rows are public today: `ns:inspector`, `ns:interop`, `ns:interop/ios`, `ns:module`,
   `ns:runtime`, `ns:url`, `ns:util`, `ns:worker_threads`, `node:module`,
   `node:url`, `node:util`, `node:worker_threads`. `ns:interop/visionos` and
   `ns:interop/macos` are aliases, canonicalized to `ns:interop/ios` before any
