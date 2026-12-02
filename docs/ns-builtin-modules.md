@@ -1215,6 +1215,7 @@ The cache is **on** unless one of these turns it off:
 | `setHttpCacheEnabled(false)` from `ns:module` | off until `setHttpCacheEnabled(true)` |
 | launch argument `--nativescript-no-module-cache` | starts off |
 | app config `"moduleHttpCache": false` (top level, next to `security`) | starts off |
+| a DevTools frontend sends `Network.setCacheDisabled` with `cacheDisabled: true` | off until that frontend sends `cacheDisabled: false` or disconnects; with several frontends connected, off while any of them has it disabled, whatever `setHttpCacheEnabled` says |
 
 The launch argument and the app config are read once per process, before the
 first module fetch, and `setHttpCacheEnabled` overrides them either way. They
@@ -1232,6 +1233,7 @@ These clear it:
 |---|---|
 | `clearHttpCache()` from `ns:module` | every origin |
 | launch argument `--nativescript-clear-module-cache` | every origin, before the first fetch |
+| DevTools `Network.clearBrowserCache` | every origin |
 | a module response with `Clear-Site-Data` listing `"cache"` or `"*"` | the origin of the response's URL |
 
 A clear applies to the next fetch and to later launches, including when the
@@ -1250,6 +1252,14 @@ it was stored, the cache it was stored in is the one cleared), so it clears
 once per time it is actually fetched, not on every later import. A `304` that
 carries the header counts too: on the iOS 26.3 simulator, a revalidation
 answered by such a `304` cleared the origin's cache.
+
+The two DevTools commands take effect as soon as they arrive, also while the
+app is paused in the debugger, and from a worker's session as well as the
+main one. On the main session they then still reach a `Network` domain
+handler the app registered (`@nativescript/core` registers one, and can clear
+its own state there), and that handler's reply is the one the frontend gets;
+without such a handler the runtime replies `{}`. A worker session's reply is
+always the runtime's `{}`.
 
 ### App entries and bootstraps
 
