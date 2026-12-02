@@ -967,9 +967,13 @@ unmodified where a shim exists:
 ### Specifier resolution
 
 A module loaded over http(s) resolves the specifiers it imports, with `import`
-and `import()` alike, as below. `ns:`/`node:` builtins resolve first, and the
-[import map](#import-maps-and-scopes) is consulted next; the table covers a
-specifier the map does not match.
+and `import()` alike, as below. `ns:`/`node:` builtins resolve first, without
+the import map, and the [import map](#import-maps-and-scopes) is consulted
+next; an entry whose target names a builtin (`{ "alias": "node:module" }`)
+loads that builtin, from any importer and either form of import, and a target
+naming a builtin that does not exist fails with the builtin registry's
+`No such built-in module` error. The table covers a specifier the map does not
+match.
 
 | specifier | from an http(s) importer |
 |---|---|
@@ -1029,6 +1033,12 @@ cache is per file, shared by every instance. File modules are not listed by
 `getLoadedModuleUrls()`, with or without a query.
 
 The Android runtime keeps one instance per file for now, whatever the query.
+
+A file named by its whole path rather than a specifier — the entry module, a
+worker's script, `require()` of an ES module — is read at that path even when
+a directory or file name in it contains `?`; that module's relative imports
+and `import.meta.dirname` use its real directory. A specifier, by contrast,
+always reads a `?` as the start of a query.
 
 `import()` resolves its specifier once, by the same rules and against the same
 importer as a static import from the module that calls it, so the import map is

@@ -97,11 +97,18 @@ void RemoveModuleFromRegistry(v8::Isolate* isolate,
 std::string LookupModuleKeyForModule(v8::Isolate* isolate,
                                      v8::Local<v8::Module> mod);
 
-// Record `mod` in the identity-hash index under `canonicalKey`. Call alongside
-// every registry insert performed outside ModuleInternalCallbacks.mm.
+// Record `mod` in the identity-hash index under `canonicalKey`, and, for a
+// file module, the file it was read from. Call alongside every registry
+// insert performed outside ModuleInternalCallbacks.mm.
 void IndexModuleForIsolate(v8::Isolate* isolate,
                            const std::string& canonicalKey,
-                           v8::Local<v8::Module> mod);
+                           v8::Local<v8::Module> mod,
+                           const std::string& filePath);
+
+// The file a file module's registry key names: the path recorded when it was
+// registered, or, for a key never registered, the key read as a path plus a
+// query (FileModulePath). Empty for an http(s), blob: or other URL key.
+std::string ModuleFilePathForKey(v8::Isolate* isolate, const std::string& key);
 
 // The require(esm) exports facade: a synthetic source-text module that
 // re-exports everything from `target` and adds `__esModule = true`, so
@@ -159,9 +166,25 @@ v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(
 // root — is left unregistered for the resolver (or the caller's own load
 // path) to report with its own message, so the walk introduces no new failure
 // modes and steals no error text.
+//
+// `root` says what the caller holds; the walk never infers it from a string.
+struct ModuleGraphRoot {
+  bool http = false;
+  std::string url;    // http: the absolute URL
+  std::string path;   // file: the file read and probed, used whole
+  std::string key;    // file: the registry key
+  std::string query;  // file: the query `key` carries after the path
+
+  // A filesystem path a native caller holds (entry module, worker entry,
+  // require() of an ES module): the whole string names the file, and the
+  // module is the instance without a query.
+  static ModuleGraphRoot FilePath(const std::string& path);
+  static ModuleGraphRoot HttpUrl(const std::string& url);
+};
+
 void StartModuleGraphLoad(
     v8::Isolate* isolate, v8::Local<v8::Context> context,
-    const std::string& root, double fetchDeadline,
+    const ModuleGraphRoot& root, double fetchDeadline,
     std::function<void(bool ok, const std::string& errorMessage,
                        v8::Local<v8::Context> context)>
         onComplete);
@@ -175,7 +198,8 @@ void StartModuleGraphLoad(
 // caller's own load path reports root failures).
 bool RunModuleGraphLoadPumped(v8::Isolate* isolate,
                               v8::Local<v8::Context> context,
-                              const std::string& root, double timeoutSeconds);
+                              const ModuleGraphRoot& root,
+                              double timeoutSeconds);
 
 // True while any async graph load (any isolate) has fetches or compiles
 // outstanding. Read by the boot handoff in [NativeScript runMainApplication]

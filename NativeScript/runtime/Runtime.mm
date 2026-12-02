@@ -102,7 +102,7 @@ static void InitializeImportMetaObject(Local<Context> context, Local<Module> mod
     dirname = "/app";
   } else {
     const std::string appRelative =
-        tns::ReplaceAll(tns::FileModulePath(modulePath), RuntimeConfig.BaseDir, "");
+        tns::ReplaceAll(tns::ModuleFilePathForKey(isolate, modulePath), RuntimeConfig.BaseDir, "");
     size_t lastSlash = appRelative.find_last_of("/\\");
     if (lastSlash != std::string::npos && lastSlash > 0) {
       dirname = appRelative.substr(0, lastSlash);

@@ -189,11 +189,23 @@ std::string ModuleQuery(const std::string& specifier) {
   }
   static const auto base = ada::parse<ada::url_aggregator>("file:///", nullptr);
   auto url = ada::parse<ada::url_aggregator>(specifier, &base.value());
-  if (!url || !url->has_search()) {
+  if (url) {
+    if (!url->has_search()) {
+      return std::string();
+    }
+    const std::string_view search = url->get_search();
+    return search.empty() ? std::string("?") : std::string(search);
+  }
+  // A specifier the parser rejects (`//host:port/x.mjs?v=1` against a file
+  // base) can still name a file; its query must not be lost, or two queries
+  // would share one instance.
+  const size_t query = specifier.find('?');
+  const size_t fragment = specifier.find('#');
+  if (fragment != std::string::npos && fragment < query) {
     return std::string();
   }
-  const std::string_view search = url->get_search();
-  return search.empty() ? std::string("?") : std::string(search);
+  return specifier.substr(
+      query, fragment == std::string::npos ? fragment : fragment - query);
 }
 
 std::string FileModulePath(const std::string& keyOrUrl) {

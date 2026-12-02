@@ -55,7 +55,8 @@ std::string ReportedModuleUrl(const std::string& keyOrPath);
 // The query of `specifier` as the URL parser serializes it, '?' included, the
 // fragment dropped: what a file module's registry key carries after its path.
 // "?" for an empty query, which the URL standard keeps distinct from none;
-// empty when there is no query.
+// empty when there is no query. When the parser rejects the specifier, the
+// text from its first '?' up to any '#', as written.
 std::string ModuleQuery(const std::string& specifier);
 
 // The filesystem path a file module's registry key, or a `file://` URL as

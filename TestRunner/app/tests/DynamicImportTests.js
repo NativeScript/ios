@@ -86,6 +86,16 @@ describe("import() resolution table", function () {
                 return m.load(spec);
             });
         },
+        // A static import: `spec` names the importing fixture, whose `dep`
+        // re-exports what it imports.
+        esmStatic: function (fixture) {
+            return import(dir + fixture).then(function (m) { return m.dep; });
+        },
+        // The test server's static.mjs statically imports its `spec` param.
+        httpStatic: function (spec) {
+            return import(origin + "/esm/resolve/import-pin/static.mjs?spec=" +
+                          encodeURIComponent(spec)).then(function (m) { return m.dep; });
+        },
     };
 
     beforeAll(function () {
@@ -96,6 +106,9 @@ describe("import() resolution table", function () {
                     "ns-pin-relative-target": "./leaf.mjs",
                     "ns-pin-chain": "ns-pin-mapped",
                     "ns-pin-dir/": "~/tests/esm/import-pin/dir/",
+                    "ns-pin-builtin-ns": "ns:module",
+                    "ns-pin-builtin-node": "node:url",
+                    "ns-pin-builtin-missing": "ns:import-pin-missing",
                 },
             },
         });
@@ -218,6 +231,30 @@ describe("import() resolution table", function () {
         ["http", function () { return blobUrl + "#f"; }, "ok:blob"],
     ];
 
+    // Import-map targets naming a builtin, from both forms of import. A
+    // static row names the fixture (or, from HTTP, the specifier) it imports.
+    var builtinTargetRows = [
+        ["esm", "ns-pin-builtin-ns", "ok:createRequire=function"],
+        ["esm", "ns-pin-builtin-node", "ok:keys=URL,URLSearchParams,default"],
+        ["esm", "ns-pin-builtin-missing",
+         "rejected:Error:No such built-in module: ns:import-pin-missing"],
+        ["esmStatic", "static-builtin-ns.mjs", "ok:createRequire=function"],
+        ["esmStatic", "static-builtin-node.mjs", "ok:keys=URL,URLSearchParams,default"],
+        ["esmStatic", "static-builtin-missing.mjs",
+         "rejected:Error:Failed to instantiate module: ~/tests/esm/import-pin/static-builtin-missing.mjs" +
+         " — Error: No such built-in module: ns:import-pin-missing"],
+        ["http", "ns-pin-builtin-ns", "ok:createRequire=function"],
+        ["http", "ns-pin-builtin-node", "ok:keys=URL,URLSearchParams,default"],
+        ["http", "ns-pin-builtin-missing",
+         "rejected:Error:No such built-in module: ns:import-pin-missing"],
+        ["httpStatic", "ns-pin-builtin-ns", "ok:createRequire=function"],
+        ["httpStatic", "ns-pin-builtin-node", "ok:keys=URL,URLSearchParams,default"],
+        ["httpStatic", "ns-pin-builtin-missing",
+         "rejected:Error:Instantiation failed (http-loader): " +
+         "<origin>/esm/resolve/import-pin/static.mjs?spec=ns-pin-builtin-missing" +
+         " — Uncaught Error: No such built-in module: ns:import-pin-missing"],
+    ];
+
     var rowCount = 0;
     function addRow(row, needsOrigin) {
         var label = typeof row[1] === "function"
@@ -243,6 +280,9 @@ describe("import() resolution table", function () {
     });
     httpRows.forEach(function (row) {
         addRow(row, true);
+    });
+    builtinTargetRows.forEach(function (row) {
+        addRow(row, row[0] === "http" || row[0] === "httpStatic");
     });
 
     it("from esm: the same namespace for a repeated import", function (done) {
@@ -506,5 +546,94 @@ describe("a script in a directory whose name contains '#'", function () {
         worker.onmessage = function (msg) {
             finish(msg.data);
         };
+    });
+});
+
+// Fixtures written into the built app at run time, for file names the
+// repository does not check in.
+function writeAppFile(path, body) {
+    var fileManager = NSFileManager.defaultManager;
+    fileManager.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(
+        NSString.stringWithString(path).stringByDeletingLastPathComponent, true, null, null);
+    var data = NSString.stringWithString(body).dataUsingEncoding(NSUTF8StringEncoding);
+    return fileManager.createFileAtPathContentsAttributes(path, data, null);
+}
+
+function removeAppPath(path) {
+    var fileManager = NSFileManager.defaultManager;
+    if (fileManager.fileExistsAtPath(path)) {
+        fileManager.removeItemAtPathError(path, null);
+    }
+}
+
+// A native caller names a file by its whole path, so a '?' in it is part of a
+// directory name, not a query: the module loaded is the file at that path, and
+// its relative imports and import.meta.dirname use that directory.
+describe("an ES module whose path contains '?', loaded by require()", function () {
+    var fixtureDir = NSBundle.mainBundle.resourcePath + "/app/tests/esm/qmark-tmp";
+
+    beforeAll(function () {
+        writeAppFile(fixtureDir + "/theme.mjs", "export const name = \"theme-file\";\n");
+        writeAppFile(fixtureDir + "/sibling.mjs", "export const name = \"outer-sibling\";\n");
+        writeAppFile(fixtureDir + "/theme.mjs?v=1/sibling.mjs",
+                     "export const name = \"inner-sibling\";\n");
+        writeAppFile(fixtureDir + "/theme.mjs?v=1/entry.mjs",
+                     "import { name as siblingName } from \"./sibling.mjs\";\n" +
+                     "export const name = \"entry\";\n" +
+                     "export const sibling = siblingName;\n" +
+                     "export const dirname = import.meta.dirname;\n");
+    });
+
+    afterAll(function () {
+        removeAppPath(fixtureDir);
+    });
+
+    it("evaluates that file, with its directory as the base of its imports", function () {
+        var ns;
+        try {
+            ns = require(fixtureDir + "/theme.mjs?v=1/entry.mjs");
+        } catch (e) {
+            expect("threw: " + String((e && e.message) || e)).toBe("loaded");
+            return;
+        }
+        expect([ns.name, ns.sibling, ns.dirname])
+            .toEqual(["entry", "inner-sibling", "/app/tests/esm/qmark-tmp/theme.mjs?v=1"]);
+    });
+});
+
+// `//host:port/…` does not parse against a file: base, yet as a root-absolute
+// specifier it names a file under the app root; its query still separates
+// instances.
+describe("a file specifier the URL parser rejects, with a query", function () {
+    var fixtureDir = NSBundle.mainBundle.resourcePath + "/app/import-pin-colon:dir";
+
+    beforeAll(function () {
+        writeAppFile(fixtureDir + "/leaf.mjs",
+                     "const counts = (globalThis.__colonDirEvaluations ??= {});\n" +
+                     "counts[import.meta.url] = (counts[import.meta.url] || 0) + 1;\n" +
+                     "export const url = import.meta.url;\n");
+    });
+
+    afterAll(function () {
+        removeAppPath(fixtureDir);
+    });
+
+    it("gives each query its own instance", function (done) {
+        import("~/tests/esm/import-pin/importer.mjs").then(function (m) {
+            return Promise.all([m.load("//import-pin-colon:dir/leaf.mjs?v=1"),
+                                m.load("//import-pin-colon:dir/leaf.mjs?v=2"),
+                                m.load("//import-pin-colon:dir/leaf.mjs")]);
+        }).then(function (r) {
+            var base = "file:///app/import-pin-colon:dir/leaf.mjs";
+            expect(r.map(function (ns) { return ns.url; }))
+                .toEqual([base + "?v=1", base + "?v=2", base]);
+            expect([r[0] === r[1], r[0] === r[2], r[1] === r[2]]).toEqual([false, false, false]);
+            expect(r.map(function (ns) { return globalThis.__colonDirEvaluations[ns.url]; }))
+                .toEqual([1, 1, 1]);
+            done();
+        }, function (e) {
+            expect("rejected: " + String((e && e.message) || e)).toBe("resolved");
+            done();
+        });
     });
 });
