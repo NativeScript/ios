@@ -812,6 +812,57 @@ void ClearModuleHttpCache() {
   }
 }
 
+// Whether a Clear-Site-Data value, a comma-separated list of quoted strings,
+// holds "cache" or "*".
+static bool ClearSiteDataClearsCache(NSString* value) {
+  NSCharacterSet* whitespace = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+  for (NSString* item in [value componentsSeparatedByString:@","]) {
+    NSString* directive = [item stringByTrimmingCharactersInSet:whitespace];
+    if ([directive isEqualToString:@"\"cache\""] || [directive isEqualToString:@"\"*\""]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Clear-Site-Data "cache" drops the cache of the response URL's origin. The
+// partition the response was fetched through goes too, which is the same one
+// unless a redirect crossed origins: the carrier itself is stored there, and
+// left in place it would be replayed from the cache and clear again on every
+// hit. Plain http: origins are honoured as well.
+static void ApplyClearSiteData(NSURLResponse* response, const std::string& fetchingOrigin) {
+  if (![response isKindOfClass:[NSHTTPURLResponse class]]) {
+    return;
+  }
+  NSString* value = [(NSHTTPURLResponse*)response valueForHTTPHeaderField:@"Clear-Site-Data"];
+  if (value == nil || !ClearSiteDataClearsCache(value)) {
+    return;
+  }
+  const std::string responseOrigin = HttpUrlOrigin(response.URL.absoluteString.UTF8String ?: "");
+
+  ModuleHttpCacheState& state = CacheState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  std::vector<std::string> origins{responseOrigin};
+  // Each origin once: a second pass would also trash the next-generation
+  // directory the first one reserved.
+  if (fetchingOrigin != responseOrigin) {
+    origins.push_back(fetchingOrigin);
+  }
+  for (const std::string& origin : origins) {
+    if (origin.empty()) {
+      continue;
+    }
+    if (state.partitions.count(origin) != 0) {
+      DropPartitionLocked(state, origin);
+    } else {
+      MoveToTrash(state,
+                  [OriginsDirectory(state) URLByAppendingPathComponent:OriginDirectoryName(origin)
+                                                           isDirectory:YES]);
+    }
+  }
+  PurgeTrashInBackground(state);
+}
+
 // Shared request builder for every module fetch. Caching follows the protocol
 // policy, so the server's response headers decide freshness. Returns an
 // autoreleased NSMutableURLRequest (nil for unparseable URLs).
@@ -862,8 +913,9 @@ static ModuleFetchOutcome ReadModuleFetchOutcome(NSData* data, NSURLResponse* re
 
 // Every module request goes out through here, whichever path issued it: the
 // cache switch is read now, so it decides this request alone. `handler` runs
-// exactly once, on the session's delegate queue. Returns the resumed task,
-// autoreleased.
+// exactly once, on the session's delegate queue, after the response's
+// Clear-Site-Data has taken effect, so nothing the loader requests from then on
+// can come from the cleared cache. Returns the resumed task, autoreleased.
 static NSURLSessionDataTask* StartModuleFetchTask(NSMutableURLRequest* request,
                                                   void (^handler)(NSData*, NSURLResponse*,
                                                                   NSError*)) {
@@ -883,9 +935,20 @@ static NSURLSessionDataTask* StartModuleFetchTask(NSMutableURLRequest* request,
     [request setValue:@"no-cache" forHTTPHeaderField:@"Pragma"];
     session = state.uncachedSession;
   }
+  void (^delivered)(NSData*, NSURLResponse*, NSError*) =
+      ^(NSData* data, NSURLResponse* response, NSError* error) {
+        @autoreleasepool {
+          try {
+            ApplyClearSiteData(response, origin);
+          } catch (...) {
+            Log(@"NativeScript: could not apply Clear-Site-Data from a module response");
+          }
+        }
+        handler(data, response, error);
+      };
   // Created and resumed under the lock: a cache dropped on another thread
   // invalidates its session, which then refuses new tasks.
-  NSURLSessionDataTask* task = [session dataTaskWithRequest:request completionHandler:handler];
+  NSURLSessionDataTask* task = [session dataTaskWithRequest:request completionHandler:delivered];
   [task resume];
   return task;
 }

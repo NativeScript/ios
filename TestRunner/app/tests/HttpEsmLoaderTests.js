@@ -3266,6 +3266,130 @@ describe("HTTP module cache", function () {
         }));
     }
 
+    describe("Clear-Site-Data", function () {
+        function carrierTarget(key, directives) {
+            return "/esm/csd/carrier.mjs?k=" + key + "&directives=" +
+                encodeURIComponent(directives);
+        }
+
+        // The same server under a second origin.
+        function otherOrigin(origin) {
+            return origin.replace("127.0.0.1", "localhost");
+        }
+
+        it("clears the response's origin once, before the response is delivered",
+           function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var key = uniqueKey("csd");
+            var before = cacheTarget("csd-before", key, "immutable");
+            var after = cacheTarget("csd-after", key, "immutable");
+            var elsewhere = cacheTarget("csd-elsewhere", key, "immutable");
+            var carrier = carrierTarget(key, "\"cookies\", \"cache\"");
+            var other = otherOrigin(origin);
+            Promise.all([import(origin + before), import(other + elsewhere)]).then(function () {
+                return import(origin + carrier);
+            }).then(function () {
+                return reimport(origin, before);
+            }).then(function () {
+                return import(origin + after);
+            }).then(function () {
+                return reimport(origin, after);
+            }).then(function () {
+                return reimport(other, elsewhere);
+            }).then(function () {
+                // The carrier was not kept: importing it again reaches the
+                // server, whose second response has no Clear-Site-Data, so
+                // nothing is cleared this time.
+                return reimport(origin, carrier);
+            }).then(function () {
+                return reimport(origin, after);
+            }).then(function () {
+                return requestCounts(origin, [before, after, elsewhere, carrier]);
+            }).then(function (counts) {
+                expect(counts).toEqual([2, 1, 1, 2]);
+                done();
+            }).catch(failWith(done));
+        });
+
+        it("clears on \"*\"", function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var key = uniqueKey("csd-star");
+            var cached = cacheTarget("csd-star", key, "immutable");
+            import(origin + cached).then(function () {
+                return import(origin + carrierTarget(key, "\"*\""));
+            }).then(function () {
+                return reimport(origin, cached);
+            }).then(function () {
+                return requestCount(origin, cached);
+            }).then(function (count) {
+                expect(count).toBe(2);
+                done();
+            }).catch(failWith(done));
+        });
+
+        it("ignores directives other than \"cache\" and \"*\"", function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var key = uniqueKey("csd-storage");
+            var cached = cacheTarget("csd-storage", key, "immutable");
+            import(origin + cached).then(function () {
+                return import(origin + carrierTarget(key, "\"storage\", cache"));
+            }).then(function () {
+                return reimport(origin, cached);
+            }).then(function () {
+                return requestCount(origin, cached);
+            }).then(function (count) {
+                expect(count).toBe(1);
+                done();
+            }).catch(failWith(done));
+        });
+
+        it("is applied to a response the synchronous fallback fetched", function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var key = uniqueKey("csd-sync");
+            var cached = cacheTarget("csd-sync", key, "immutable");
+            import(origin + cached).then(function () {
+                // dep-b's synchronously fetched 200 carries the header.
+                return import(origin + "/esm/fallback/entry.mjs?k=" + key +
+                              "&cache=immutable&csd=1");
+            }).then(function () {
+                return reimport(origin, cached);
+            }).then(function () {
+                return requestCount(origin, cached);
+            }).then(function (count) {
+                expect(count).toBe(2);
+                done();
+            }).catch(failWith(done));
+        });
+
+        // The 304's header reaches the loader through the stored response
+        // NSURLSession delivers for the revalidation.
+        it("is applied when a 304 revalidation carries it", function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var key = uniqueKey("csd-304");
+            var cached = cacheTarget("csd-304", key, "immutable");
+            var revalidate = "/esm/csd/revalidate.mjs?k=" + key;
+            import(origin + revalidate).then(function () {
+                return import(origin + cached);
+            }).then(function () {
+                return reimport(origin, revalidate);
+            }).then(function () {
+                return reimport(origin, cached);
+            }).then(function () {
+                return Promise.all([requestStats(origin, revalidate), requestCount(origin, cached)]);
+            }).then(function (results) {
+                expect(results[0].count).toBe(2);
+                expect(results[0].headers["if-none-match"]).toBe("\"v1\"");
+                expect(results[1]).toBe(2);
+                done();
+            }).catch(failWith(done));
+        });
+    });
+
     describe("the synchronous fallback", function () {
         // The entry's dependencies fail in the graph walk (503) and are then
         // fetched by the resolver's synchronous fallback (200, immutable).

@@ -1232,10 +1232,24 @@ These clear it:
 |---|---|
 | `clearHttpCache()` from `ns:module` | every origin |
 | launch argument `--nativescript-clear-module-cache` | every origin, before the first fetch |
+| a module response with `Clear-Site-Data` listing `"cache"` or `"*"` | the origin of the response's URL |
 
 A clear applies to the next fetch and to later launches, including when the
 app is killed right after it, and works the same whether the cache is on or
 off.
+
+`Clear-Site-Data` is honoured on every module response the loader receives,
+from the graph walk and the synchronous fallback alike, and the cache is
+cleared before that response is handed on, so nothing requested afterwards
+comes from the old cache. Unlike browsers, which honour the header only from
+secure origins, the loader honours it over plain `http:` too: dev servers
+usually serve `http:` on the local network. The value is a comma-separated
+list of quoted strings; directives other than `"cache"` and `"*"` are
+ignored. The response that carries the header is never kept in the cache (if
+it was stored, the cache it was stored in is the one cleared), so it clears
+once per time it is actually fetched, not on every later import. A `304` that
+carries the header counts too: on the iOS 26.3 simulator, a revalidation
+answered by such a `304` cleared the origin's cache.
 
 ### App entries and bootstraps
 
@@ -1417,7 +1431,9 @@ protocol cache policy. A clear moves the origin's directory aside (into
 `ns-module-http-cache/trash`, emptied in the background) and the next fetch
 opens a new session on the next generation: `removeAllCachedResponses` is not
 used because a process killed right after it still found the entries at its
-next launch. The synchronous fallback issues its request through the same
+next launch. `Clear-Site-Data` drops the partition of the response URL's
+origin and, when a redirect crossed origins, also the partition the response
+was fetched through, which is where the carrier was stored. The synchronous fallback issues its request through the same
 sessions and blocks for at most the request timeout plus five seconds per
 attempt.
 

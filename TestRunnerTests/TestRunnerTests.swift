@@ -286,6 +286,46 @@ class TestRunnerTests: XCTestCase {
                     return
                 }
 
+                // ── Clear-Site-Data routes ──
+                // `/esm/csd/carrier.mjs` is cacheable for an hour and sends
+                // `Clear-Site-Data: <directives>` on the first request of its
+                // target only, so a later request tells a network response
+                // (no header) from a cache replay of the first one.
+                // `/esm/csd/revalidate.mjs` answers a request carrying its
+                // ETag with a 304 that sends `Clear-Site-Data: "cache"`.
+                if path.hasPrefix("/esm/csd/") {
+                    let target = query.isEmpty ? path : "\(path)?\(query)"
+                    var directives = ""
+                    for pair in query.split(separator: "&") where pair.hasPrefix("directives=") {
+                        let raw = String(pair.dropFirst("directives=".count))
+                        directives = raw.removingPercentEncoding ?? raw
+                    }
+                    let javascript = ("Content-Type", "application/javascript; charset=utf-8")
+                    if path == "/esm/csd/revalidate.mjs" {
+                        if requestHeaders["if-none-match"] == "\"v1\"" {
+                            startResponse("304 Not Modified", [
+                                ("ETag", "\"v1\""),
+                                ("Cache-Control", "no-cache"),
+                                ("Clear-Site-Data", "\"cache\""),
+                            ])
+                            sendBody(Data())
+                            return
+                        }
+                        startResponse("200 OK", [
+                            javascript, ("ETag", "\"v1\""), ("Cache-Control", "no-cache"),
+                        ])
+                        sendBody(Data("export const revalidated = true;\n".utf8))
+                        return
+                    }
+                    var headers = [javascript, ("Cache-Control", "max-age=3600")]
+                    if self.requestCounts[target] == 1 && !directives.isEmpty {
+                        headers.append(("Clear-Site-Data", directives))
+                    }
+                    startResponse("200 OK", headers)
+                    sendBody(Data("export const carrier = true;\n".utf8))
+                    return
+                }
+
                 // ── Synchronous-fallback routes ──
                 // `…/entry.mjs` statically imports `dep-a.mjs` and `dep-b.mjs`,
                 // and `dep-a.mjs` imports `dep-a2.mjs`. `dep-a.mjs` and
@@ -293,7 +333,8 @@ class TestRunnerTests: XCTestCase {
                 // with the module, so the graph walk's fetch fails and the
                 // resolver's synchronous fallback fetches them. The walk never
                 // sees `dep-a2.mjs`, so the fallback fetches it too, first time
-                // round. `cache` sets the 200's Cache-Control.
+                // round. `cache` sets the 200's Cache-Control; `csd=1` adds
+                // `Clear-Site-Data: "cache"` to `dep-b.mjs`'s 200.
                 if path.hasPrefix("/esm/fallback/") {
                     var cacheControl = "no-cache"
                     for pair in query.split(separator: "&") where pair.hasPrefix("cache=") {
@@ -326,10 +367,14 @@ class TestRunnerTests: XCTestCase {
                             .replacingOccurrences(of: ".mjs", with: "")
                         body = "export const \(id) = \"\(id)\";\n"
                     }
-                    startResponse("200 OK", [
+                    var headers = [
                         ("Content-Type", "application/javascript; charset=utf-8"),
                         ("Cache-Control", cacheControl),
-                    ])
+                    ]
+                    if name == "dep-b.mjs" && query.split(separator: "&").contains("csd=1") {
+                        headers.append(("Clear-Site-Data", "\"cache\""))
+                    }
+                    startResponse("200 OK", headers)
                     sendBody(body.data(using: .utf8) ?? Data())
                     return
                 }
