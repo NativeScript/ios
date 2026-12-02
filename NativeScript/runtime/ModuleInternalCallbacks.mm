@@ -1957,6 +1957,11 @@ static void AsyncGraphMaybeComplete(const std::shared_ptr<AsyncGraphLoad>& load,
   }
   auto onComplete = std::move(load->onComplete);
   load->onComplete = nullptr;
+  // Fetch and compile threads may still hold the load and drop the last
+  // reference, so a completed load must own no V8 handle. Reset before the
+  // callback, so no way out of it skips this; the callback gets `context`
+  // from the caller's handle scope.
+  load->context.Reset();
   if (onComplete) {
     // The completion may run outside any V8 host callback (CFRunLoop
     // callout), where a pending exception thrown by the legacy loader's
@@ -1966,10 +1971,6 @@ static void AsyncGraphMaybeComplete(const std::shared_ptr<AsyncGraphLoad>& load,
     v8::TryCatch tc(load->isolate);
     onComplete(!load->failed, load->failureMessage, context);
   }
-  // Fetch and compile threads may still hold the load and drop the last
-  // reference, so a completed load must own no V8 handle. Nothing reads the
-  // context of a completed load: no fetch of it is left to complete.
-  load->context.Reset();
 }
 
 // A fetched body arrived on the isolate's JS thread: compile + register it,
