@@ -65,6 +65,7 @@ class WorkerInspectorClient final : public V8InspectorClient {
   // Overrides of V8InspectorClient
   void runMessageLoopOnPause(int contextGroupId) override;
   void quitMessageLoopOnPause() override;
+  double currentTimeMS() override;
 
  private:
   static constexpr int contextGroupId = 1;

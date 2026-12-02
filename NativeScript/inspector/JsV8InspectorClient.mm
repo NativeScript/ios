@@ -782,6 +782,13 @@ void JsV8InspectorClient::runMessageLoopOnPause(int contextGroupId) {
 
 void JsV8InspectorClient::quitMessageLoopOnPause() { pauseTerminated_ = true; }
 
+// V8 stamps console messages and exceptions with it; its default is 0.
+double JsV8InspectorClient::currentTimeMS() {
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
 void JsV8InspectorClient::SendToConnection(uint64_t connectionId, const std::string& message) {
   this->SendRawToConnection(connectionId, MaybeRewriteSourceMapURL(message));
 }
@@ -935,8 +942,9 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
     }
 
     Local<Value> result;
+    std::optional<std::string> thrownMessage;
     success = this->CallDomainHandlerFunction(context, domainMethodFunc, argObject, domainDebugger,
-                                              result);
+                                              result, thrownMessage);
     if (enabling) {
       auto& enablers = this->jsDomainEnablers_[domain];
       auto it = enablers.find(connectionId);
@@ -967,6 +975,15 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
       return;
     }
     this->pendingJsReplies_.erase(handlerId);
+
+    // The handler owns the command, so V8, which does not know the domain,
+    // must not answer it instead.
+    if (thrownMessage.has_value()) {
+      json error = {{"id", json_message["id"]},
+                    {"error", {{"code", -32000}, {"message", *thrownMessage}}}};
+      this->SendRawToConnection(connectionId, error.dump());
+      return;
+    }
   }
 
   // if no handler handled the message successfully, fall-through to the default V8 implementation
@@ -977,8 +994,11 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
     this->StopHolding(connectionId, true);
   }
 
-  // TODO: check why this is needed (it should trigger automatically when script depth is 0)
-  isolate->PerformMicrotaskCheckpoint();
+  // Runs what the command queued. Not while paused, as in Chrome: it would
+  // also run the app's own promise callbacks in the middle of paused JS.
+  if (!runningPauseLoop_) {
+    isolate->PerformMicrotaskCheckpoint();
+  }
 }
 
 void JsV8InspectorClient::HandleLoadNetworkResource(uint64_t connectionId, int msgId,
@@ -1421,7 +1441,8 @@ bool JsV8InspectorClient::CallDomainHandlerFunction(Local<Context> context,
                                                     Local<Function> domainMethodFunc,
                                                     const Local<Object>& arg,
                                                     Local<Object>& domainDebugger,
-                                                    Local<Value>& result) {
+                                                    Local<Value>& result,
+                                                    std::optional<std::string>& thrownMessage) {
   if (domainMethodFunc.IsEmpty() || !domainMethodFunc->IsFunction()) {
     return false;
   }
@@ -1453,6 +1474,24 @@ bool JsV8InspectorClient::CallDomainHandlerFunction(Local<Context> context,
 
     // log any other errors - they are caught, but still make them visible to the user.
     tns::LogError(isolate, tc);
+
+    // The error's message, as Chromium reports a failed command; the whole
+    // text for anything else that was thrown.
+    if (!tc.HasTerminated()) {
+      Local<Value> exception = tc.Exception();
+      TryCatch messageTc(isolate);
+      Local<Value> message;
+      if (exception->IsNativeError() &&
+          exception.As<Object>()->Get(context, tns::ToV8String(isolate, "message")).ToLocal(&message) &&
+          message->IsString()) {
+        thrownMessage = tns::ToString(isolate, message);
+      } else if (exception->ToString(context).ToLocal(&message)) {
+        thrownMessage = tns::ToString(isolate, message);
+      }
+      if (!thrownMessage.has_value()) {
+        thrownMessage = std::string();
+      }
+    }
 
     return false;
   }
