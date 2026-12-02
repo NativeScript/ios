@@ -1260,10 +1260,10 @@ struct AsyncGraphLoad {
       onComplete;
 
   ~AsyncGraphLoad() {
-    // Runs on the JS thread on the normal path (the last reference is the
-    // completion task executed there). On the teardown path the context
-    // Global has already been Reset by KillAsyncGraphLoadsForIsolate, so
-    // destroying it from a background thread is a no-op.
+    // May run on any thread: fetch and compile threads hold references until
+    // they unwind. By then `context` must be empty, which completion
+    // (AsyncGraphMaybeComplete) and teardown (KillAsyncGraphLoadsForIsolate)
+    // ensure on the isolate thread.
     g_asyncGraphLoadsInFlightCounter().fetch_sub(1, std::memory_order_acq_rel);
   }
 
@@ -1471,21 +1471,33 @@ bool DispatchStreamedCompile(const std::shared_ptr<AsyncGraphLoad>& load,
     ticket->gate->Leave();
     return false;
   }
-  const bool posted = StreamCompilePool::Shared().Post([load, ticket, result, postCompletion]() {
-    if (!load->dead.load(std::memory_order_acquire)) {
-      const std::string& body = result->body;
-      std::unique_ptr<uint8_t[]> chunk(new uint8_t[body.size()]);
-      memcpy(chunk.get(), body.data(), body.size());
-      ticket->ascii = IsAscii(body);
-      ticket->feed->Feed(std::move(chunk), body.size());
-      ticket->task->Run();
-      ticket->ran = true;
-      // Posted before Leave(): teardown stops the event loop only after the
-      // gate drains, so this post cannot be dropped off the isolate thread.
-      postCompletion();
-    }
-    ticket->gate->Leave();
-  });
+  // Init-captures: a plain copy of a const& parameter is a const member, which
+  // std::move below would copy instead of releasing.
+  const bool posted = StreamCompilePool::Shared().Post(
+      [load = load, ticket = ticket, result = result, postCompletion]() mutable {
+        const std::shared_ptr<StreamCompileGate> gate = ticket->gate;
+        {
+          // Teardown waits on the gate and nothing else, so everything the job
+          // holds is released before Leave().
+          const std::shared_ptr<AsyncGraphLoad> jobLoad = std::move(load);
+          const std::shared_ptr<StreamTicket> jobTicket = std::move(ticket);
+          const std::shared_ptr<ModuleFetchResult> jobResult = std::move(result);
+          const std::function<void()> jobPostCompletion = std::move(postCompletion);
+          if (!jobLoad->dead.load(std::memory_order_acquire)) {
+            const std::string& body = jobResult->body;
+            std::unique_ptr<uint8_t[]> chunk(new uint8_t[body.size()]);
+            memcpy(chunk.get(), body.data(), body.size());
+            jobTicket->ascii = IsAscii(body);
+            jobTicket->feed->Feed(std::move(chunk), body.size());
+            jobTicket->task->Run();
+            jobTicket->ran = true;
+            // Posted before Leave(): teardown stops the event loop only after the
+            // gate drains, so this post cannot be dropped off the isolate thread.
+            jobPostCompletion();
+          }
+        }
+        gate->Leave();
+      });
   if (!posted) {
     ticket->gate->Leave();
     return false;
@@ -1954,6 +1966,10 @@ static void AsyncGraphMaybeComplete(const std::shared_ptr<AsyncGraphLoad>& load,
     v8::TryCatch tc(load->isolate);
     onComplete(!load->failed, load->failureMessage, context);
   }
+  // Fetch and compile threads may still hold the load and drop the last
+  // reference, so a completed load must own no V8 handle. Nothing reads the
+  // context of a completed load: no fetch of it is left to complete.
+  load->context.Reset();
 }
 
 // A fetched body arrived on the isolate's JS thread: compile + register it,
