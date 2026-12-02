@@ -16,6 +16,7 @@
 #include "Helpers.h"
 #include "InspectorServer.h"
 #include "JsV8InspectorClient.h"
+#include "ModuleUrl.h"
 #include "NativeScriptException.h"
 #include "NativeScriptPlatform.h"
 #include "RuntimeConfig.h"
@@ -92,7 +93,7 @@ std::string MaybeRewriteSourceMapURL(const std::string& message) {
 
   std::string path;
   if (sourceMapURL.rfind("file://", 0) == 0) {
-    path = sourceMapURL.substr(strlen("file://"));
+    path = tns::FileModulePath(sourceMapURL);
   } else if (sourceMapURL[0] == '/') {
     path = sourceMapURL;
   } else {
@@ -102,8 +103,7 @@ std::string MaybeRewriteSourceMapURL(const std::string& message) {
       return message;
     }
     @autoreleasepool {
-      NSString* scriptPath =
-          [NSString stringWithUTF8String:scriptUrl.substr(strlen("file://")).c_str()];
+      NSString* scriptPath = [NSString stringWithUTF8String:tns::FileModulePath(scriptUrl).c_str()];
       NSString* mapPath = [NSString stringWithUTF8String:sourceMapURL.c_str()];
       if (scriptPath != nil && mapPath != nil) {
         NSString* resolved = [[[scriptPath stringByDeletingLastPathComponent]
@@ -1008,7 +1008,7 @@ void JsV8InspectorClient::HandleLoadNetworkResource(uint64_t connectionId, int m
   if (url.rfind(kSourceMapScheme, 0) == 0) {
     path = url.substr(strlen(kSourceMapScheme));
   } else if (url.rfind("file://", 0) == 0) {
-    path = url.substr(strlen("file://"));
+    path = tns::FileModulePath(url);
   } else {
     // Reply with a protocol error (not success:false) so DevTools falls back
     // to loading the resource from the frontend host, which is the

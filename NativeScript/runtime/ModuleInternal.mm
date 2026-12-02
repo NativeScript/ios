@@ -1009,7 +1009,8 @@ Local<Script> ModuleInternal::LoadClassicScript(Isolate* isolate, const std::str
   return script;
 }
 
-MaybeLocal<Module> ModuleInternal::CompileFileEsModule(Isolate* isolate, const std::string& path) {
+MaybeLocal<Module> ModuleInternal::CompileFileEsModule(Isolate* isolate, const std::string& path,
+                                                       const std::string& query) {
   std::string canonicalPath = NormalizePath(path);
 
   struct stat st;
@@ -1017,7 +1018,7 @@ MaybeLocal<Module> ModuleInternal::CompileFileEsModule(Isolate* isolate, const s
     throw NativeScriptException("Cannot find module " + canonicalPath);
   }
 
-  const std::string url = ReportedModuleUrl(canonicalPath);
+  const std::string url = ReportedModuleUrl(canonicalPath + query);
 
   Local<v8::String> sourceText = ModuleInternal::WrapModuleContent(isolate, canonicalPath);
   auto* cacheData = ModuleInternal::LoadScriptCache(canonicalPath, ScriptCacheKind::kEsModule);

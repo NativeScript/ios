@@ -47,8 +47,22 @@ bool HasUrlScheme(const std::string& s);
 // import.meta.url, inspector target), from its registry key or path: an
 // http(s) URL as NormalizeHttpModuleUrl spells it; any other string that
 // carries a URL scheme unchanged; a filesystem path as `file://` plus the path
-// with RuntimeConfig.BaseDir removed, `file:///app/` for an empty one. The only
-// place a `file://` URL is built from a path.
+// with RuntimeConfig.BaseDir removed, then a file module key's query,
+// `file:///app/` for an empty one. The only place a `file://` URL is built from
+// a path.
 std::string ReportedModuleUrl(const std::string& keyOrPath);
+
+// The query of `specifier` as the URL parser serializes it, '?' included, the
+// fragment dropped: what a file module's registry key carries after its path.
+// "?" for an empty query, which the URL standard keeps distinct from none;
+// empty when there is no query.
+std::string ModuleQuery(const std::string& specifier);
+
+// The filesystem path a file module's registry key, or a `file://` URL as
+// ReportedModuleUrl spells it, names: the key or URL path without its query or
+// fragment. A URL's path is relative to RuntimeConfig.BaseDir. Empty for a key
+// or URL with any other scheme. The one way a module key or script URL is
+// read as a path.
+std::string FileModulePath(const std::string& keyOrUrl);
 
 }  // namespace tns

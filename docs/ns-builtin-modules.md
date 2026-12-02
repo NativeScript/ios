@@ -665,7 +665,8 @@ ending in `/` must have a target ending in `/`.
 
 A **scope key is matched as a plain prefix of the importing module's canonical
 registry key** — an absolute `http(s)` URL for a served module, or a canonical
-absolute path for a file on disk. That key is this runtime's analogue of the
+absolute path for a file on disk, without the query a file module may have been
+imported with. That key is this runtime's analogue of the
 web's resolved referrer URL, which is what scope prefixes match in a browser.
 An `http(s)` scope key is spelled the way registry keys are (see
 [Registry canonicalization](#registry-canonicalization)) when the map is
@@ -1006,6 +1007,28 @@ up in the import map, exactly as written: an entry for `pkg` does not match it,
 while a `pkg/` prefix entry matches `pkg/x.js?v=1`. A query or fragment is
 dropped only when a file path is derived, so `./x.js?v=1` and `./x.js#f` load
 `x.js`.
+
+#### File module identity
+
+As in browsers and Node, the query is part of a file module's identity:
+`./x.js?v=1`, `./x.js?v=2` and `./x.js` are three instances of one file, each
+evaluated once, whether imported statically or with `import()`; an import-map
+target's query counts the same way. `./x.js?` is a fourth: the URL standard
+keeps an empty query distinct from none. The fragment is not part of the
+identity — `./x.js#a` and `./x.js#b` are the `./x.js` instance — matching how
+this loader keys http(s) modules. The query is kept as the URL parser
+serializes it.
+
+Inside such a module, `import.meta.url` carries the query
+(`file:///app/x.js?v=1`) while `import.meta.dirname` does not, and relative
+imports, `createRequire(import.meta.url)`, `new Worker('./w.js')` and
+import-map scopes resolve exactly as for the module without a query. Anything
+that names a file without a specifier — the entry module, a worker's script,
+`require()` of an ES module — loads the instance without a query. The code
+cache is per file, shared by every instance. File modules are not listed by
+`getLoadedModuleUrls()`, with or without a query.
+
+The Android runtime keeps one instance per file for now, whatever the query.
 
 `import()` resolves its specifier once, by the same rules and against the same
 importer as a static import from the module that calls it, so the import map is

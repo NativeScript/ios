@@ -66,10 +66,12 @@ using namespace std;
 //      filesystem. Their identity is the scheme + body itself;
 //      `import.meta.url` keeps that string unchanged.
 //
-//   3. Absolute filesystem path — `/Users/.../app/src/foo.js`. The
-//      production / non-HMR dev shape. Strip the runtime base dir to
-//      recover the canonical "/app/<rel>" shape JS consumers see, then
-//      prepend `file://` so the result is a well-formed URL.
+//   3. Absolute filesystem path — `/Users/.../app/src/foo.js`, followed by
+//      the query the module was imported with, if any. The production /
+//      non-HMR dev shape. Strip the runtime base dir to recover the
+//      canonical "/app/<rel>" shape JS consumers see, then prepend
+//      `file://` so the result is a well-formed URL; the query stays on the
+//      url and never reaches dirname.
 //
 static void InitializeImportMetaObject(Local<Context> context, Local<Module> module,
                                        Local<Object> meta) {
@@ -99,7 +101,8 @@ static void InitializeImportMetaObject(Local<Context> context, Local<Module> mod
   if (modulePath.empty()) {
     dirname = "/app";
   } else {
-    const std::string appRelative = tns::ReplaceAll(modulePath, RuntimeConfig.BaseDir, "");
+    const std::string appRelative =
+        tns::ReplaceAll(tns::FileModulePath(modulePath), RuntimeConfig.BaseDir, "");
     size_t lastSlash = appRelative.find_last_of("/\\");
     if (lastSlash != std::string::npos && lastSlash > 0) {
       dirname = appRelative.substr(0, lastSlash);
