@@ -59,10 +59,10 @@ std::string ReportedModuleUrl(const std::string& keyOrPath);
 std::string ModuleQuery(const std::string& specifier);
 
 // The filesystem path a file module's registry key, or a `file://` URL as
-// ReportedModuleUrl spells it, names: the key or URL path without its query or
-// fragment. A URL's path is relative to RuntimeConfig.BaseDir. Empty for a key
-// or URL with any other scheme. The one way a module key or script URL is
-// read as a path.
+// ReportedModuleUrl spells it, names: everything before the query. Neither
+// carries a fragment, so a '#' is part of the path. A URL's path is relative
+// to RuntimeConfig.BaseDir. Empty for a key or URL with any other scheme. The
+// one way a module key or script URL is read as a path.
 std::string FileModulePath(const std::string& keyOrUrl);
 
 }  // namespace tns

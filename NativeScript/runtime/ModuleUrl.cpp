@@ -198,11 +198,12 @@ std::string ModuleQuery(const std::string& specifier) {
 
 std::string FileModulePath(const std::string& keyOrUrl) {
   // The inverse of ReportedModuleUrl's spelling, which writes the path
-  // verbatim (not percent-encoded) after `file://`.
+  // verbatim (not percent-encoded, so a '#' is part of it) after `file://`
+  // and appends only a key's query.
   if (StartsWith(keyOrUrl, "file://")) {
     const std::string rest =
         keyOrUrl.substr(std::char_traits<char>::length("file://"));
-    return rest.substr(0, rest.find_first_of("?#"));
+    return rest.substr(0, rest.find('?'));
   }
   if (keyOrUrl.empty() || HasUrlScheme(keyOrUrl) ||
       IsHttpRegistryKey(keyOrUrl)) {

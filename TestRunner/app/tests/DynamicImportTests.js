@@ -450,3 +450,61 @@ describe("file module instances per query", function () {
         });
     });
 });
+
+// A script's URL spells its path verbatim, so a '#' in a directory name is part
+// of the path there, not a fragment. Written at run time: the fixture lives in
+// the built app only for the duration of the spec.
+describe("a script in a directory whose name contains '#'", function () {
+    var fileManager = NSFileManager.defaultManager;
+    var fixtureDir = NSBundle.mainBundle.resourcePath + "/app/tests/esm/hash#dir";
+
+    function writeFile(path, body) {
+        var data = NSString.stringWithString(body).dataUsingEncoding(NSUTF8StringEncoding);
+        return fileManager.createFileAtPathContentsAttributes(path, data, null);
+    }
+
+    beforeAll(function () {
+        fileManager.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(
+            fixtureDir, true, null, null);
+        writeFile(fixtureDir + "/spawner.js",
+                  "exports.start = function () { return new Worker(\"./w.js\"); };\n");
+        writeFile(fixtureDir + "/w.js", "postMessage(\"hash-dir-worker\");\n");
+    });
+
+    afterAll(function () {
+        if (fileManager.fileExistsAtPath(fixtureDir)) {
+            fileManager.removeItemAtPathError(fixtureDir, null);
+        }
+    });
+
+    it("starts a relative worker from that directory", function (done) {
+        var worker;
+        var timer = setTimeout(function () {
+            if (worker) {
+                worker.terminate();
+            }
+            expect("no message").toBe("hash-dir-worker");
+            done();
+        }, 10000);
+        function finish(actual) {
+            clearTimeout(timer);
+            if (worker) {
+                worker.terminate();
+            }
+            expect(actual).toBe("hash-dir-worker");
+            done();
+        }
+        try {
+            worker = require(fixtureDir + "/spawner.js").start();
+        } catch (e) {
+            finish("threw: " + String((e && e.message) || e));
+            return;
+        }
+        worker.onerror = function (e) {
+            finish("error: " + String((e && e.message) || e));
+        };
+        worker.onmessage = function (msg) {
+            finish(msg.data);
+        };
+    });
+});
