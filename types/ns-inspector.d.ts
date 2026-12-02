@@ -72,9 +72,9 @@ declare module "ns:inspector" {
 
   /**
    * Handles the commands of `name` from every connected client. Throws for
-   * a domain the runtime implements (`Runtime`, `Debugger`, `Target`, ...) and
-   * for one already registered. In release builds and in workers the domain
-   * is inert: `enabled` is false and `emit` does nothing.
+   * a domain the runtime implements (`Runtime`, `Debugger`, `Target`, ...) and,
+   * for now, for one already registered. In release builds and in workers the
+   * domain is inert: `enabled` is false and `emit` does nothing.
    */
   export function registerDomain(name: string, options?: DomainOptions): InspectorDomain;
 

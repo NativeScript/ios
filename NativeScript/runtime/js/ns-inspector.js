@@ -33,6 +33,7 @@ const {
   Set,
   String,
   TypeError,
+  ArrayIsArray,
   ArrayPrototypePush,
   ArrayPrototypeSlice,
   ArrayPrototypeSplice,
@@ -85,6 +86,14 @@ function setValues(set) {
       return values;
     }
     ArrayPrototypePush(values, entry.value);
+  }
+}
+
+// Refused rather than coerced: a function is reserved for params built per session.
+function checkParams(params) {
+  if (params !== undefined &&
+      (params === null || typeof params !== "object" || ArrayIsArray(params))) {
+    throw new TypeError("emit expects params to be an object");
   }
 }
 
@@ -149,6 +158,7 @@ class Session {
     if (typeof method !== "string") {
       throw new TypeError("emit expects a method name");
     }
+    checkParams(params);
     if (this.#closed) {
       return;
     }
@@ -319,6 +329,7 @@ class Domain {
     if (typeof event !== "string") {
       throw new TypeError("emit expects an event name");
     }
+    checkParams(params);
     if (!this.#registered) {
       return;
     }
@@ -581,10 +592,11 @@ class InertDomain {
     return false;
   }
 
-  emit(event) {
+  emit(event, params) {
     if (typeof event !== "string") {
       throw new TypeError("emit expects an event name");
     }
+    checkParams(params);
   }
 
   unregister() {

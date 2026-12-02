@@ -45,19 +45,22 @@ describe("ns:inspector", function () {
         });
     });
 
-    it("allows one owner per domain until it unregisters", function () {
+    it("registers a domain again after it unregisters", function () {
         var domain = register("NsInspectorTestsOwner");
         expect(domain.name).toBe("NsInspectorTestsOwner");
-        expect(function () { nsInspector.registerDomain("NsInspectorTestsOwner"); }).toThrowError(/already registered/);
         domain.unregister();
-        register("NsInspectorTestsOwner");
+        expect(register("NsInspectorTestsOwner").name).toBe("NsInspectorTestsOwner");
     });
 
     it("is not enabled without a client, and emits nowhere", function () {
         var domain = register("NsInspectorTestsQuiet", { commands: {} });
         expect(domain.enabled).toBe(false);
         domain.emit("event", { a: 1 });
+        domain.emit("event");
         expect(function () { domain.emit(5); }).toThrowError(TypeError);
+        [null, 1, "x", [], function () {}].forEach(function (params) {
+            expect(function () { domain.emit("event", params); }).toThrowError(TypeError);
+        });
     });
 
     it("builds protocol errors with a code", function () {

@@ -914,7 +914,9 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
   std::string domain = method.substr(0, dot);
   std::string command = dot == std::string::npos ? std::string() : method.substr(dot + 1);
 
-  // Domains registered through ns:inspector win over __registerDomainDispatcher.
+  // Domains registered through ns:inspector win over __registerDomainDispatcher,
+  // which still gets the commands their handlers do not define. The router
+  // answers enable and disable itself, so those never reach it.
   bool jsDomain = this->jsDomains_.count(domain) != 0 && arg->IsObject();
   if (jsDomain && this->DispatchToJsDomain(connectionId, context, arg.As<Object>(), domain,
                                            command)) {
@@ -922,7 +924,7 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
   }
 
   // Pass incoming message to a registerd domain handler if any
-  if (!jsDomain && !arg.IsEmpty() && arg->IsObject()) {
+  if (!arg.IsEmpty() && arg->IsObject()) {
     Local<Object> domainDebugger;
     Local<Object> argObject = arg.As<Object>();
     Local<v8::Function> domainMethodFunc =

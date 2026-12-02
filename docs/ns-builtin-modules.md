@@ -926,7 +926,7 @@ until the Android runtime ships it.
 
 | export | description |
 |---|---|
-| `registerDomain(name, options?)` | Handles every command `name.*` from every client and returns the domain. Throws a `TypeError` for a name that is not a capitalized identifier or for malformed options, and an `Error` for a domain the runtime implements (`Runtime`, `Debugger`, `Profiler`, `HeapProfiler`, `Console`, `Schema`, `Target`, `IO`, `Tracing`) or one already registered. |
+| `registerDomain(name, options?)` | Handles every command `name.*` from every client and returns the domain. Throws a `TypeError` for a name that is not a capitalized identifier or for malformed options, and an `Error` for a domain the runtime implements (`Runtime`, `Debugger`, `Profiler`, `HeapProfiler`, `Console`, `Schema`, `Target`, `IO`, `Tracing`) or, for now, one already registered. |
 | `ProtocolError` | `new ProtocolError(code, message)`: thrown or rejected by a command to answer with that protocol error code. |
 | `monotonicTime()` | Seconds on the monotonic clock trace events use, sub-millisecond (`Network.MonotonicTime`). |
 | `wallTime()` | Seconds since the epoch, fractional (`Network.TimeSinceEpoch`). |
@@ -965,13 +965,15 @@ Rules:
   for an `alwaysEnabled` one.
 - **A client that enabled a domain before it was registered** (or while it
   was unregistered) is enabled at registration: `enabled` and
-  `sessionEnabled` run then, with empty params.
+  `sessionEnabled` run then. `params` may be `undefined` there instead of
+  what the client's `enable` carried.
 - **Commands may be async.** The returned value, or what a returned promise
   resolves to, answers the command; `undefined` answers `{}`. A throw or
   rejection answers with an error whose code is the `ProtocolError`'s, or
   -32000. A reply never reaches another client, and one for a client that
-  left is dropped. A command the handlers do not define goes to V8, which
-  does not know it.
+  left is dropped. A command the handlers do not define goes on to the
+  domain's `__registerDomainDispatcher` handler if there is one, and
+  otherwise to V8, which does not know it.
 - **Per client, messages go out in the order they are sent.** Events a
   command emits precede its reply, and events `sessionEnabled` emits precede
   the reply to `enable`, which waits for a promise `sessionEnabled` returns.
@@ -990,10 +992,15 @@ Rules:
   objects are never broadcast. `addInspectedObject` makes the getter's value
   `$0` in that client's console. Once the client has left, `emit` does
   nothing and the object methods throw.
-- **Commands the runtime answers natively stay native**:
-  `Network.loadNetworkResource`, `IO.*`, `Tracing.*` and `Target.*` reach no
-  domain.
-- A domain registered with `__registerDomainDispatcher` too is handled here.
+- **Event params are an object.** `emit` throws a `TypeError` for any other
+  `params` but `undefined`, which sends `{}`.
+- **The runtime sees some commands first.** It answers
+  `Network.loadNetworkResource`, `IO.*`, `Tracing.*` and `Target.*` itself,
+  and they reach no domain. It may also act on other commands natively before
+  passing them on to the domain.
+- **A domain registered with `__registerDomainDispatcher` too** is handled
+  here; the dispatcher keeps the commands `commands` does not define, and
+  never receives `enable` or `disable`.
 - **In release builds and in workers** the module loads, `registerDomain`
   returns an inert domain (`enabled` is false, `emit` does nothing), and
   `captureStackTrace` returns `undefined`.
