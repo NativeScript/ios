@@ -675,12 +675,14 @@ void JsV8InspectorClient::HandleQueued(const InspectorQueue::Item& item) {
       for (auto& entry : this->rememberedEnables_) {
         entry.second.erase(item.connectionId);
       }
-      this->NotifyJsDomainsClosed(item.connectionId);
       for (auto it = this->pendingJsReplies_.begin(); it != this->pendingJsReplies_.end();) {
         it = it->second.connectionId == item.connectionId ? this->pendingJsReplies_.erase(it)
                                                            : std::next(it);
       }
       sessions_->Disconnect(item.connectionId);
+      // After the session: a hook that pauses must not hold the app for a
+      // frontend that is gone.
+      this->NotifyJsDomainsClosed(item.connectionId);
       this->StopHolding(item.connectionId, false);
       break;
     case InspectorQueue::Item::Kind::kMessage:

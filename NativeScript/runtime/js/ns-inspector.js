@@ -31,6 +31,7 @@ const {
   Error,
   Map,
   Set,
+  String,
   TypeError,
   ArrayPrototypePush,
   ArrayPrototypeSlice,
@@ -87,9 +88,20 @@ function setValues(set) {
   }
 }
 
+// Reads `then`, which may be a getter that throws.
 function isThenable(value) {
   return value !== null && (typeof value === "object" || typeof value === "function") &&
     typeof value.then === "function";
+}
+
+// The text of anything thrown, whatever it is.
+function messageOf(error) {
+  try {
+    const message = error instanceof Error ? error.message : String(error);
+    return typeof message === "string" ? message : String(message);
+  } catch {
+    return "";
+  }
 }
 
 function report(error) {
@@ -226,7 +238,7 @@ function replyError(session, id, error) {
   if (!isProtocolError) {
     report(error);
   }
-  const message = error instanceof Error ? error.message : `${error}`;
+  const message = messageOf(error);
   send(Session.connectionId(session), JSONStringify({
     id,
     error: { code: isProtocolError ? error.code : kServerError, message: message || "Internal error" },
@@ -235,7 +247,14 @@ function replyError(session, id, error) {
 
 // Answers once `value` settles, when it is a promise.
 function whenSettled(value, onResult, onError) {
-  if (!isThenable(value)) {
+  let thenable;
+  try {
+    thenable = isThenable(value);
+  } catch (error) {
+    onError(error);
+    return;
+  }
+  if (!thenable) {
     onResult(value);
     return;
   }
@@ -410,7 +429,13 @@ class Domain {
       return;
     }
     const result = callHook(this.#options, "sessionEnabled", session, params === undefined ? {} : params);
-    if (!isThenable(result)) {
+    let thenable = false;
+    try {
+      thenable = isThenable(result);
+    } catch (error) {
+      report(error);
+    }
+    if (!thenable) {
       settled();
       return;
     }
@@ -449,7 +474,14 @@ const router = ObjectFreeze({
     if (domain === undefined) {
       return false;
     }
-    return Domain.dispatch(domain, sessionFor(connectionId), id, command, params);
+    const session = sessionFor(connectionId);
+    try {
+      return Domain.dispatch(domain, session, id, command, params);
+    } catch (error) {
+      // The command was ours; it must not go unanswered.
+      replyError(session, id, error);
+      return true;
+    }
   },
   closed(connectionId) {
     const session = MapPrototypeGet(sessions, connectionId);
