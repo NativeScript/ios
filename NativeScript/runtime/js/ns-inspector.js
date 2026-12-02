@@ -234,7 +234,13 @@ function replyError(session, id, error) {
   if (session.closed) {
     return;
   }
-  const isProtocolError = error instanceof ProtocolError;
+  let isProtocolError = false;
+  try {
+    // Throws for a revoked proxy.
+    isProtocolError = error instanceof ProtocolError;
+  } catch {
+    // Not one of ours.
+  }
   if (!isProtocolError) {
     report(error);
   }
