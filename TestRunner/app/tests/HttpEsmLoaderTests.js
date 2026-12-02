@@ -1276,11 +1276,66 @@ describe("HTTP ESM Loader", function() {
                 expect(typeof module.metaUrl).toBe("string");
                 expect(module.metaUrl.indexOf("file://")).toBe(0);
                 expect(module.metaUrl).toContain("tests/esm/relative/meta.mjs");
-                expect(typeof module.metaDirname).toBe("string");
-                expect(module.metaDirname).toContain("tests/esm/relative");
-                expect(module.metaDirname).not.toContain("meta.mjs");
+                expect(module.metaHasDirname).toBe(true);
+                expect(module.metaDirname).toBe("/app/tests/esm/relative");
                 done();
             }).catch(function(error) {
+                expect("rejected: " + formatError(error)).toBe("resolved");
+                done();
+            });
+        });
+
+        it("gives an HTTP module no import.meta.dirname, even with a '/' in its query",
+           function(done) {
+            var origin = getHostOrigin();
+            if (!origin) {
+                pending("REPORT_BASEURL not set; skipping host HTTP tests");
+                done();
+                return;
+            }
+            var url = origin + "/esm/meta/asm?path=/src/app/main.ts";
+            import(url).then(function(module) {
+                expect(module.url).toBe(url);
+                expect(module.hasDirname).toBe(false);
+                expect(module.dirname).toBeUndefined();
+                done();
+            }).catch(function(error) {
+                expect("rejected: " + formatError(error)).toBe("resolved");
+                done();
+            });
+        });
+
+        it("gives a blob: module no import.meta.dirname", function(done) {
+            // The bare test realm has no Blob; createObjectURL needs an
+            // instance carrying `type`, and the loader only calls `.text()`.
+            var previousBlob = globalThis.Blob;
+            globalThis.Blob = function Blob(parts, options) {
+                this._text = (parts || []).join("");
+                this.type = (options && options.type) || "";
+            };
+            globalThis.Blob.prototype.text = function () {
+                return Promise.resolve(this._text);
+            };
+            var url = URL.createObjectURL(
+                new Blob(["export const hasDirname = \"dirname\" in import.meta;\n" +
+                          "export const url = import.meta.url;\n"],
+                         { type: "text/javascript" }),
+                { ext: ".mjs" });
+            function cleanUp() {
+                URL.revokeObjectURL(url);
+                if (typeof previousBlob === "undefined") {
+                    delete globalThis.Blob;
+                } else {
+                    globalThis.Blob = previousBlob;
+                }
+            }
+            import(url).then(function(module) {
+                cleanUp();
+                expect(module.url).toBe(url);
+                expect(module.hasDirname).toBe(false);
+                done();
+            }).catch(function(error) {
+                cleanUp();
                 expect("rejected: " + formatError(error)).toBe("resolved");
                 done();
             });
@@ -1640,6 +1695,199 @@ describe("HTTP ESM Loader", function() {
                 expect(message).toContain("\"~/\" paths are not available");
                 expect(globalThis.__nsHttpImporterDiskRead_tilde).toBeUndefined();
             });
+        });
+
+        function requestCount(origin, target) {
+            return import(origin + "/esm/request-stats.json?target=" +
+                          encodeURIComponent(target)).then(function (m) {
+                return m.default.count;
+            });
+        }
+
+        // A browser would percent-encode U+0000 against an http(s) base; the
+        // loader refuses it from every importer alike.
+        describe("with a specifier containing U+0000", function () {
+            var rule = "a module specifier must not contain U+0000";
+
+            it("rejects an import() without fetching anything", function (done) {
+                var origin = getHostOrigin();
+                if (!origin) {
+                    pending("REPORT_BASEURL not set; skipping host HTTP tests");
+                    done();
+                    return;
+                }
+                withTimeout(importer(origin, "nul-dynamic").then(function (mod) {
+                    return rejectionMessage(mod.load("./target.mjs\u0000junk"));
+                }).then(function (message) {
+                    expect(message).toContain(rule);
+                    expect(message.indexOf("\u0000")).toBe(-1);
+                    return Promise.all([
+                        requestCount(origin, "/esm/resolve/nul-dynamic/target.mjs"),
+                        requestCount(origin, "/esm/resolve/nul-dynamic/target.mjs%00junk"),
+                    ]);
+                }), 10000, "nul-dynamic").then(function (counts) {
+                    expect(counts).toEqual([0, 0]);
+                    done();
+                }).catch(function (error) {
+                    expect("rejected: " + formatError(error)).toBe("resolved");
+                    done();
+                });
+            }, 15000);
+
+            it("fails a static import without fetching anything", function (done) {
+                var origin = getHostOrigin();
+                if (!origin) {
+                    pending("REPORT_BASEURL not set; skipping host HTTP tests");
+                    done();
+                    return;
+                }
+                var spec = "./nul-static/target.mjs\u0000junk";
+                withTimeout(rejectionMessage(import(origin + "/esm/resolve/static.mjs?spec=" +
+                                                    encodeURIComponent(spec)))
+                    .then(function (message) {
+                        expect(message).toContain(rule);
+                        expect(message.indexOf("\u0000")).toBe(-1);
+                        return Promise.all([
+                            requestCount(origin, "/esm/resolve/nul-static/target.mjs"),
+                            requestCount(origin, "/esm/resolve/nul-static/target.mjs%00junk"),
+                        ]);
+                    }), 10000, "nul-static").then(function (counts) {
+                    expect(counts).toEqual([0, 0]);
+                    done();
+                }).catch(function (error) {
+                    expect("rejected: " + formatError(error)).toBe("resolved");
+                    done();
+                });
+            }, 15000);
+        });
+
+        // NativeScript resolves a relative Worker path against the calling
+        // module rather than a document base URL; for a module loaded over
+        // HTTP that is the module's URL. The decoys sit where the app-root
+        // join would land, so the spec fails loudly if that join is taken.
+        describe("new Worker() with a relative path from an HTTP module", function () {
+            var decoyName = "nsHttpRelWorkerDecoy.js";
+            var bundle = NSBundle.mainBundle.resourcePath;
+            var decoyPaths = [bundle + "/app/" + decoyName, bundle + "/" + decoyName];
+
+            beforeEach(function () {
+                var data = NSString.stringWithString("postMessage({ source: \"decoy\" });\n")
+                    .dataUsingEncoding(NSUTF8StringEncoding);
+                decoyPaths.forEach(function (p) {
+                    NSFileManager.defaultManager.createFileAtPathContentsAttributes(p, data, null);
+                });
+            });
+
+            afterEach(function () {
+                decoyPaths.forEach(function (p) {
+                    if (NSFileManager.defaultManager.fileExistsAtPath(p)) {
+                        NSFileManager.defaultManager.removeItemAtPathError(p);
+                    }
+                });
+            });
+
+            function firstMessage(worker) {
+                return new Promise(function (resolve, reject) {
+                    var timer = setTimeout(function () {
+                        worker.terminate();
+                        reject(new Error("no message from the worker"));
+                    }, 10000);
+                    worker.onmessage = function (msg) {
+                        clearTimeout(timer);
+                        worker.terminate();
+                        resolve(msg.data);
+                    };
+                    worker.onerror = function (e) {
+                        clearTimeout(timer);
+                        worker.terminate();
+                        reject(new Error(String((e && e.message) || e)));
+                        return true;
+                    };
+                });
+            }
+
+            function spawner(origin, dir) {
+                return import(origin + "/esm/worker/" + dir + "/spawner.mjs");
+            }
+
+            it("loads './x.js' from next to the module", function (done) {
+                var origin = getHostOrigin();
+                if (!origin) {
+                    pending("REPORT_BASEURL not set; skipping host HTTP tests");
+                    done();
+                    return;
+                }
+                var served = "/esm/worker/dot/sub/" + decoyName;
+                spawner(origin, "dot/sub").then(function (mod) {
+                    return firstMessage(mod.spawn("./" + decoyName));
+                }).then(function (data) {
+                    expect(data).toEqual({ source: "http", path: served });
+                    return requestCount(origin, served);
+                }).then(function (count) {
+                    expect(count).toBe(1);
+                    done();
+                }).catch(function (error) {
+                    expect("rejected: " + formatError(error)).toBe("resolved");
+                    done();
+                });
+            }, 20000);
+
+            it("loads '../x.js' from the module's parent path", function (done) {
+                var origin = getHostOrigin();
+                if (!origin) {
+                    pending("REPORT_BASEURL not set; skipping host HTTP tests");
+                    done();
+                    return;
+                }
+                var served = "/esm/worker/dotdot/" + decoyName;
+                spawner(origin, "dotdot/sub").then(function (mod) {
+                    return firstMessage(mod.spawn("../" + decoyName));
+                }).then(function (data) {
+                    expect(data).toEqual({ source: "http", path: served });
+                    return requestCount(origin, served);
+                }).then(function (count) {
+                    expect(count).toBe(1);
+                    done();
+                }).catch(function (error) {
+                    expect("rejected: " + formatError(error)).toBe("resolved");
+                    done();
+                });
+            }, 20000);
+
+            it("loads new URL('./x.js', import.meta.url) over HTTP", function (done) {
+                var origin = getHostOrigin();
+                if (!origin) {
+                    pending("REPORT_BASEURL not set; skipping host HTTP tests");
+                    done();
+                    return;
+                }
+                spawner(origin, "url-form").then(function (mod) {
+                    return firstMessage(mod.spawnUrl("./" + decoyName));
+                }).then(function (data) {
+                    expect(data).toEqual({ source: "http", path: "/esm/worker/url-form/" + decoyName });
+                    done();
+                }).catch(function (error) {
+                    expect("rejected: " + formatError(error)).toBe("resolved");
+                    done();
+                });
+            }, 20000);
+
+            it("loads an absolute http(s) URL given by a file module", function (done) {
+                var origin = getHostOrigin();
+                if (!origin) {
+                    pending("REPORT_BASEURL not set; skipping host HTTP tests");
+                    done();
+                    return;
+                }
+                var served = "/esm/worker/absolute/" + decoyName;
+                firstMessage(new Worker(origin + served)).then(function (data) {
+                    expect(data).toEqual({ source: "http", path: served });
+                    done();
+                }).catch(function (error) {
+                    expect("rejected: " + formatError(error)).toBe("resolved");
+                    done();
+                });
+            }, 20000);
         });
 
         // The fixture is written at run time: a colon in a checked-in file

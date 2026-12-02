@@ -1840,15 +1840,21 @@ std::string ModuleInternal::ResolvePathFromPackageJson(const std::string& packag
     return std::string();
   }
 
-  NSDictionary* dic = [NSJSONSerialization JSONObjectWithData:data options:kNilOptions error:nil];
-  if (dic == nil) {
+  id json = [NSJSONSerialization JSONObjectWithData:data options:kNilOptions error:nil];
+  if (![json isKindOfClass:[NSDictionary class]]) {
     error = true;
     return std::string();
   }
 
-  NSString* main = [dic objectForKey:@"main"];
-  if (main == nil) {
-    main = @"index";  // Fallback to "index" if no main field found
+  // As in Node, a `main` that is not a string is ignored.
+  id mainValue = [(NSDictionary*)json objectForKey:@"main"];
+  NSString* main = [mainValue isKindOfClass:[NSString class]] ? (NSString*)mainValue : @"index";
+  // The lookups below go through C strings, which would end the path at
+  // U+0000; a lone surrogate has no UTF-8 form at all.
+  const std::optional<std::string> mainUtf8 = tns::ToExactUtf8(main);
+  if (!mainUtf8.has_value() || mainUtf8->find('\0') != std::string::npos) {
+    error = true;
+    return std::string();
   }
 
   NSString* baseDir = [packageJsonStr stringByDeletingLastPathComponent];

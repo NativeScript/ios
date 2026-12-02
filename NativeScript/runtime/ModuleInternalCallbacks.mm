@@ -1619,6 +1619,30 @@ static std::string BlockedFromHttpMessage(const std::string& rawSpec,
          reason;
 }
 
+// A specifier's exact UTF-8, or nullopt when it contains U+0000: the path and
+// URL APIs behind resolution read C strings and would load whatever precedes it.
+static std::optional<std::string> ModuleSpecifierUtf8(v8::Isolate* isolate,
+                                                      v8::Local<v8::String> specifier) {
+  std::string spec = tns::ToString(isolate, specifier);
+  if (spec.find('\0') != std::string::npos) {
+    return std::nullopt;
+  }
+  return spec;
+}
+
+static std::string NulSpecifierMessage(v8::Isolate* isolate, v8::Local<v8::String> specifier) {
+  std::string shown;
+  for (char c : tns::ToString(isolate, specifier)) {
+    if (c == '\0') {
+      shown += "\\u0000";
+    } else {
+      shown += c;
+    }
+  }
+  return "Cannot resolve module specifier \"" + shown +
+         "\": a module specifier must not contain U+0000";
+}
+
 static bool IsRegularFile(const std::string& p) {
   std::string normalized = NormalizePath(p);
   struct stat st;
@@ -1919,9 +1943,9 @@ static void AsyncGraphWalkModuleRequests(const std::shared_ptr<AsyncGraphLoad>& 
     if (request.IsEmpty()) {
       continue;
     }
-    v8::Local<v8::String> specV8 = request->GetSpecifier();
-    v8::String::Utf8Value specUtf8(isolate, specV8);
-    if (!*specUtf8) {
+    // A specifier holding U+0000 is left for the resolver to refuse at link.
+    const std::optional<std::string> spec = ModuleSpecifierUtf8(isolate, request->GetSpecifier());
+    if (!spec.has_value()) {
       continue;
     }
     // Builtins are served by the resolver from the builtin registry, and an
@@ -1931,7 +1955,7 @@ static void AsyncGraphWalkModuleRequests(const std::shared_ptr<AsyncGraphLoad>& 
     // message. An unmapped bare specifier's subtree is therefore not
     // discovered here; any HTTP edge inside it is pathological and lands on
     // the synchronous anomaly guard.
-    const ModuleResolution resolution = ResolveSpecifierToPath(*specUtf8, moduleKey);
+    const ModuleResolution resolution = ResolveSpecifierToPath(*spec, moduleKey);
     if (resolution.kind == ModuleResolution::Kind::kBuiltin ||
         resolution.kind == ModuleResolution::Kind::kUnresolved) {
       continue;
@@ -2770,8 +2794,13 @@ v8::MaybeLocal<v8::Module> ResolveModuleCallback(v8::Local<v8::Context> context,
   }
   auto& registry = moduleState->registry;
 
-  v8::String::Utf8Value specUtf8(isolate, specifier);
-  const std::string rawSpec = *specUtf8 ? *specUtf8 : "";
+  const std::optional<std::string> spec = ModuleSpecifierUtf8(isolate, specifier);
+  if (!spec.has_value()) {
+    isolate->ThrowException(
+        v8::Exception::Error(tns::ToV8String(isolate, NulSpecifierMessage(isolate, specifier))));
+    return v8::MaybeLocal<v8::Module>();
+  }
+  const std::string& rawSpec = *spec;
   if (rawSpec.empty()) {
     return v8::MaybeLocal<v8::Module>();
   }
@@ -3004,12 +3033,23 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
   auto& registry = moduleState->registry;
   auto& modulesInFlight = moduleState->modulesInFlight;
   auto& httpDynamicWaiters = moduleState->httpDynamicWaiters;
-  // Diagnostic: log every dynamic import attempt.
-  v8::String::Utf8Value specUtf8(isolate, specifier);
-  const char* cSpec = (*specUtf8) ? *specUtf8 : "<invalid>";
-  NSString* specStr = [NSString stringWithUTF8String:cSpec];
+  const std::optional<std::string> specUtf8 = ModuleSpecifierUtf8(isolate, specifier);
+  if (!specUtf8.has_value()) {
+    v8::EscapableHandleScope nulScope(isolate);
+    v8::Local<v8::Promise::Resolver> nulResolver;
+    if (!v8::Promise::Resolver::New(context).ToLocal(&nulResolver)) {
+      return v8::MaybeLocal<v8::Promise>();
+    }
+    nulResolver
+        ->Reject(context, v8::Exception::Error(
+                              tns::ToV8String(isolate, NulSpecifierMessage(isolate, specifier))))
+        .FromMaybe(false);
+    return nulScope.Escape(nulResolver->GetPromise());
+  }
+  std::string rawSpec = *specUtf8;
+  NSString* specStr = tns::ToNSString(rawSpec);
   if (tns::LogCategoryEnabled(tns::LogCategory::Esm)) {
-    TNS_DEBUG(Esm, "[dyn-import] → %s", cSpec);
+    TNS_DEBUG(Esm, "[dyn-import] → %s", rawSpec.c_str());
     // Also log the referrer resource when available to correlate origin of dynamic imports
     v8::Local<v8::Value> resName = resource_name;
     if (!resName.IsEmpty() && resName->IsString()) {
@@ -3019,8 +3059,6 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
       }
     }
   }
-  std::string rawSpec = cSpec ? std::string(cSpec) : std::string();
-
   // Builtin modules never reach the loader below; the namespace comes straight
   // from the realm's synthetic module.
   if (NsBuiltinModules::IsBuiltinScheme(rawSpec)) {

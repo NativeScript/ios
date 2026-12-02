@@ -10,6 +10,7 @@
 #include "Helpers.h"
 #include "ModuleBinding.hpp"
 #include "ModuleInternalCallbacks.h"
+#include "ModuleUrl.h"
 #include "NativeScriptException.h"
 #include "ObjectManager.h"
 #include "Runtime.h"
@@ -384,35 +385,47 @@ void Worker::ConstructorCallback(const FunctionCallbackInfo<Value>& info) {
     // Relative worker paths are resolved against the calling module's directory,
     // matching the Android runtime and the legacy JSC iOS runtime. If no file is
     // found there, fall back to app-root-relative resolution, which is what this
-    // runtime historically did.
+    // runtime historically did. A module loaded over HTTP resolves them against
+    // its URL instead and never reaches the app root.
     if (workerPath.rfind("./", 0) == 0 || workerPath.rfind("../", 0) == 0) {
+      std::string callerScript;
       Local<StackTrace> stack = StackTrace::CurrentStackTrace(isolate, 1);
       if (!stack.IsEmpty() && stack->GetFrameCount() > 0) {
         Local<v8::String> scriptName = stack->GetFrame(isolate, 0)->GetScriptName();
         if (!scriptName.IsEmpty()) {
-          std::string callerScript = ToString(isolate, scriptName);
-          const std::string filePrefix = "file://";
-          if (callerScript.rfind(filePrefix, 0) == 0) {
-            callerScript = callerScript.substr(filePrefix.size());
-          }
-          // Script origins are relative to the app bundle root (BaseDir)
-          if (!callerScript.empty() && callerScript[0] == '/' &&
-              callerScript.rfind(RuntimeConfig.BaseDir, 0) != 0) {
-            callerScript = RuntimeConfig.BaseDir + callerScript;
-          }
-          if (!callerScript.empty() && callerScript[0] == '/') {
-            NSString* callerDir = [[NSString stringWithUTF8String:callerScript.c_str()]
-                stringByDeletingLastPathComponent];
-            NSString* candidate = [[callerDir
-                stringByAppendingPathComponent:[NSString stringWithUTF8String:workerPath.c_str()]]
-                stringByStandardizingPath];
-            if (tns::Exists([candidate fileSystemRepresentation]) ||
-                tns::Exists(
-                    [[candidate stringByAppendingPathExtension:@"js"] fileSystemRepresentation]) ||
-                tns::Exists([[candidate stringByAppendingPathComponent:@"index.js"]
-                    fileSystemRepresentation])) {
-              workerPath = [candidate UTF8String];
-            }
+          callerScript = ToString(isolate, scriptName);
+        }
+      }
+
+      if (IsHttpRegistryKey(callerScript)) {
+        const ModuleUrl resolved = ParseModuleUrl(workerPath, callerScript);
+        if (!resolved.parsed || !resolved.http) {
+          throw NativeScriptException("Cannot resolve worker path \"" + workerPath +
+                                      "\" against the calling module's URL " + callerScript);
+        }
+        workerPath = resolved.href;
+      } else if (!callerScript.empty()) {
+        const std::string filePrefix = "file://";
+        if (callerScript.rfind(filePrefix, 0) == 0) {
+          callerScript = callerScript.substr(filePrefix.size());
+        }
+        // Script origins are relative to the app bundle root (BaseDir)
+        if (!callerScript.empty() && callerScript[0] == '/' &&
+            callerScript.rfind(RuntimeConfig.BaseDir, 0) != 0) {
+          callerScript = RuntimeConfig.BaseDir + callerScript;
+        }
+        if (!callerScript.empty() && callerScript[0] == '/') {
+          NSString* callerDir = [[NSString stringWithUTF8String:callerScript.c_str()]
+              stringByDeletingLastPathComponent];
+          NSString* candidate = [[callerDir
+              stringByAppendingPathComponent:[NSString stringWithUTF8String:workerPath.c_str()]]
+              stringByStandardizingPath];
+          if (tns::Exists([candidate fileSystemRepresentation]) ||
+              tns::Exists(
+                  [[candidate stringByAppendingPathExtension:@"js"] fileSystemRepresentation]) ||
+              tns::Exists([[candidate stringByAppendingPathComponent:@"index.js"]
+                  fileSystemRepresentation])) {
+            workerPath = [candidate UTF8String];
           }
         }
       }
