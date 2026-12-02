@@ -174,6 +174,8 @@ const surface = {
   configureLoader: binding.configureLoader,
   invalidateModules: binding.invalidateModules,
   getLoadedModuleUrls: binding.getLoadedModuleUrls,
+  setHttpCacheEnabled: binding.setHttpCacheEnabled,
+  clearHttpCache: binding.clearHttpCache,
   createRequire,
   createPumpingRequire,
 };

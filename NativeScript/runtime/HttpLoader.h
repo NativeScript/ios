@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
@@ -110,10 +111,11 @@ void FetchModuleBodyAsync(
 // ─────────────────────────────────────────────────────────────
 // Remote-module security gate
 //
-// Seeded once from nativescript.config / package.json (`security.allowRemoteModules`,
-// `security.remoteModuleAllowlist`) the first time a fetch is gated. Debug
-// builds always allow. These values are not readable or writable through
-// ns:runtime getConfig/setConfig — only nativescript.config at boot.
+// Seeded once from nativescript.config / package.json
+// (`security.allowRemoteModules`, `security.remoteModuleAllowlist`) the first
+// time a fetch is gated. Debug builds always allow. These values are not
+// readable or writable through ns:runtime getConfig/setConfig — only
+// nativescript.config at boot.
 
 // In debug mode (RuntimeConfig.IsDebug): always returns true.
 // Otherwise returns the boot-time `security.allowRemoteModules` value.
@@ -146,5 +148,28 @@ RemoteModuleAllowlist RemoteModuleAllowlistFromConfig(id value);
 // force, otherwise when one entry matches it by prefix with the match ending
 // at a URL-component boundary.
 bool RemoteUrlAllowedByAllowlist(const std::string& url, const RemoteModuleAllowlist& allowlist);
+
+// ─────────────────────────────────────────────────────────────
+// Module HTTP cache controls
+//
+// Process-wide, shared by every isolate, callable from any thread. A fetch
+// uses the cache when it is enabled and no inspector connection has it
+// disabled; that is decided when the fetch is issued, so fetches in flight are
+// unaffected. Disabled means nothing is read from or written to it. The launch
+// arguments `--nativescript-no-module-cache` and
+// `--nativescript-clear-module-cache` and the `moduleHttpCache` app config key
+// are read once per process, before the first fetch.
+
+void SetModuleHttpCacheEnabled(bool enabled);
+
+// Records whether inspector connection `connectionId` has the cache disabled;
+// false also forgets the connection.
+void SetModuleHttpCacheDisabledByInspector(uint64_t connectionId,
+                                           bool disabled);
+
+// Empties the cache of every origin before returning, durably: a process
+// killed right after the call does not find the old entries at its next
+// launch.
+void ClearModuleHttpCache();
 
 }  // namespace tns

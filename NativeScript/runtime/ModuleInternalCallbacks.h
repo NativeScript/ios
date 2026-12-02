@@ -234,6 +234,8 @@ void SetVolatilePatterns(const std::vector<std::string>& patterns);
 //                                      the calling isolate)
 //   - invalidateModules(urls)         (registry + cache eviction)
 //   - getLoadedModuleUrls()           (registry introspection)
+//   - setHttpCacheEnabled(enabled)    (process-wide HTTP cache switch)
+//   - clearHttpCache()                (empties the process-wide HTTP cache)
 //   - createRequire(baseDir, pumping) (a require bound to baseDir; the JS half
 //                                      in ns-module.js validates the caller's
 //                                      filename/URL and splits the two

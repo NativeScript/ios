@@ -548,8 +548,10 @@ apply, worker teardown) belongs to whatever tooling drives it.
 | export | description |
 |---|---|
 | `configureLoader(config)` | Installs loader policy for the calling isolate. Sections: `importMap` (`imports` + `scopes`), `volatilePatterns` (URL substrings re-requested on every import instead of reused from the registry; see [HTTP caching](#http-caching)), `canonicalization` (registry-keying vocabulary). Each **present** section replaces its state wholesale, an empty array included. Throws `TypeError` on any malformed input, having validated the whole config first, so a rejected call installs nothing. |
-| `invalidateModules(urls)` | Evicts the given URLs (canonicalized) from the module registry, so the next import of each requests it again. That request goes through the loader's HTTP cache, so the server's caching headers decide whether it reaches the network; see [HTTP caching](#http-caching). Takes an array of strings; throws `TypeError` otherwise. |
+| `invalidateModules(urls)` | Evicts the given URLs (canonicalized) from the module registry, so the next import of each requests it again. While the HTTP cache is on, that request goes through it, so the server's caching headers decide whether it reaches the network; see [HTTP caching](#http-caching). Takes an array of strings; throws `TypeError` otherwise. |
 | `getLoadedModuleUrls()` | The **URL-like** keys currently in the module registry, as an array of strings (used to compute full-reload eviction sets). A key qualifies when it starts with `blob:` or contains `://` — plain filesystem paths are deliberately excluded, because a reload computes its eviction set from what a server can re-serve. |
+| `setHttpCacheEnabled(enabled)` | Turns the loader's HTTP cache on or off for the whole process, workers included; see [Turning the cache off and clearing it](#turning-the-cache-off-and-clearing-it). Throws `TypeError` unless `enabled` is a boolean. |
+| `clearHttpCache()` | Empties the loader's HTTP cache for every origin, for the whole process and for later launches. |
 | `createRequire(filenameOrURL)` | A `require` resolving against `filenameOrURL`'s directory (a trailing slash names the directory itself). Accepts an absolute path string, a `file:` URL string, or a URL object; anything else throws `TypeError`, and an `http(s)` base is refused outright because `require()` of a dev-served module is not supported — import those. ES module graphs load under Node's `require(esm)` rule: a graph containing top-level await is refused before it evaluates. |
 | `createPumpingRequire(filenameOrURL, options?)` | Same argument contract and same resolution, but an ES module graph with top-level await is evaluated by driving the loop until it settles, instead of being refused. **Callable only from a task context.** See [Pumping requires](#pumping-requires). |
 
@@ -1193,8 +1195,47 @@ module scripts: the request carries no cache directives of its own, and the
   a loader bug: send explicit cache headers instead.
 
 `invalidateModules` and `volatilePatterns` act on the module registry only.
-The request they cause is an ordinary one and is answered from the HTTP cache
-whenever the server's headers allow it.
+The request they cause is an ordinary one and, while the cache is on, is
+answered from the HTTP cache whenever the server's headers allow it.
+
+The cache is kept per origin (scheme, host and port), is shared by every
+isolate in the process, and serves every HTTP module fetch, the synchronous
+fallback included. It is separate from the cache the app's own networking
+uses, which the loader never touches.
+
+*Platform note (iOS):* the controls below are iOS behaviour for now; the
+Android runtime has no module HTTP cache.
+
+#### Turning the cache off and clearing it
+
+The cache is **on** unless one of these turns it off:
+
+| control | effect |
+|---|---|
+| `setHttpCacheEnabled(false)` from `ns:module` | off until `setHttpCacheEnabled(true)` |
+| launch argument `--nativescript-no-module-cache` | starts off |
+| app config `"moduleHttpCache": false` (top level, next to `security`) | starts off |
+
+The launch argument and the app config are read once per process, before the
+first module fetch, and `setHttpCacheEnabled` overrides them either way. They
+apply to Debug and Release builds alike.
+
+While the cache is off nothing is read from it and nothing is written to it
+(the Fetch `no-store` cache mode), and every request carries
+`Cache-Control: no-cache` and `Pragma: no-cache`. The switch decides each
+fetch when it is issued; a fetch already in flight finishes as it started.
+Turning the cache back on reuses whatever it held before.
+
+These clear it:
+
+| control | clears |
+|---|---|
+| `clearHttpCache()` from `ns:module` | every origin |
+| launch argument `--nativescript-clear-module-cache` | every origin, before the first fetch |
+
+A clear applies to the next fetch and to later launches, including when the
+app is killed right after it, and works the same whether the cache is on or
+off.
 
 ### App entries and bootstraps
 
@@ -1365,13 +1406,20 @@ deadline < boot backstop. The local entry's short yield is one second with
 full deadline, throws on expiry, and does slice the runloop, because the tooling
 driving it needs the rejection reason synchronously.
 
-Module fetches use an ephemeral `NSURLSession` (no persistent cookies or
-credentials) with an on-disk `NSURLCache` of its own, in
-`Library/Caches/ns-module-http-cache` (8 MB memory, 256 MB disk); the loader
-never reads, replaces or resizes the app's shared `NSURLCache`. Requests use
-the default protocol cache policy. The synchronous fallback issues its request
-on the same session and blocks for at most the request timeout plus five
-seconds per attempt.
+Module fetches use ephemeral `NSURLSession`s (no persistent cookies or
+credentials). With the cache on, each origin has a session with an on-disk
+`NSURLCache` of its own (8 MB memory, 256 MB disk) in
+`Library/Caches/ns-module-http-cache/origins/<origin>/<generation>`; with it
+off, fetches use one session whose `URLCache` is `nil` and requests use
+`NSURLRequestReloadIgnoringLocalCacheData`. The loader never reads, replaces
+or resizes the app's shared `NSURLCache`. Requests otherwise use the default
+protocol cache policy. A clear moves the origin's directory aside (into
+`ns-module-http-cache/trash`, emptied in the background) and the next fetch
+opens a new session on the next generation: `removeAllCachedResponses` is not
+used because a process killed right after it still found the entries at its
+next launch. The synchronous fallback issues its request through the same
+sessions and blocks for at most the request timeout plus five seconds per
+attempt.
 
 Type declarations for the `ns:` modules live in `types/` — one `.d.ts` per
 module, referenced from `types/index.d.ts`. The `node:` shims are deliberately

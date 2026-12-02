@@ -16,6 +16,9 @@ class TestRunnerTests: XCTestCase {
     // fetched exactly once — no retry, no synchronous-fallback round trip.
     // Only ever touched on the server's serial connection queue.
     private var requestCounts = [String: Int]()
+    // The cache-related request headers of the latest request per target,
+    // reported alongside its count.
+    private var lastRequestHeaders = [String: [String: String]]()
 
     override func setUpWithError() throws {
         continueAfterFailure = false
@@ -64,9 +67,13 @@ class TestRunnerTests: XCTestCase {
 
             // Serve tiny ESM modules for runtime HTTP loader tests.
             if method == "GET" {
+                let requestHeaders = (environ["HTTP_HEADERS"] as? [String: String]) ?? [:]
                 if path.hasPrefix("/esm/") && path != "/esm/request-stats.json" {
                     let target = query.isEmpty ? path : "\(path)?\(query)"
                     self.requestCounts[target] = (self.requestCounts[target] ?? 0) + 1
+                    self.lastRequestHeaders[target] = requestHeaders.filter {
+                        ["cache-control", "pragma", "if-none-match"].contains($0.key)
+                    }
                 }
 
                 if path == "/esm/request-stats.json" {
@@ -79,7 +86,13 @@ class TestRunnerTests: XCTestCase {
                         .removingPercentEncoding {
                         wanted = decoded
                     }
-                    let body = "{\"target\":\"\(wanted)\",\"count\":\(self.requestCounts[wanted] ?? 0)}"
+                    let seen = self.lastRequestHeaders[wanted] ?? [:]
+                    let headersJson = seen.keys.sorted().map {
+                        "\"\($0)\":\"\(jsStringLiteral(seen[$0] ?? ""))\""
+                    }.joined(separator: ",")
+                    let body = "{\"target\":\"\(jsStringLiteral(wanted))\"," +
+                               "\"count\":\(self.requestCounts[wanted] ?? 0)," +
+                               "\"headers\":{\(headersJson)}}"
                     startResponse("200 OK", [("Content-Type", "application/json; charset=utf-8")])
                     sendBody(body.data(using: .utf8) ?? Data())
                     return
@@ -246,6 +259,28 @@ class TestRunnerTests: XCTestCase {
                     startResponse("200 OK", [
                         ("Content-Type", "application/javascript; charset=utf-8"),
                         ("Cache-Control", "no-cache"),
+                    ])
+                    sendBody(body.data(using: .utf8) ?? Data())
+                    return
+                }
+
+                // ── HTTP-cache routes ──
+                // `/esm/cache/<name>.mjs` counts its evaluations per request
+                // target in globalThis.__nsCacheEvaluations. `cache` sets the
+                // Cache-Control: `immutable` (a year, immutable) or `no-cache`
+                // (the default).
+                if path.hasPrefix("/esm/cache/") {
+                    let target = query.isEmpty ? path : "\(path)?\(query)"
+                    let immutable = query.split(separator: "&").contains("cache=immutable")
+                    let body = """
+                    const evaluations = globalThis.__nsCacheEvaluations || (globalThis.__nsCacheEvaluations = {});
+                    evaluations["\(jsStringLiteral(target))"] = (evaluations["\(jsStringLiteral(target))"] || 0) + 1;
+                    export const target = "\(jsStringLiteral(target))";
+
+                    """
+                    startResponse("200 OK", [
+                        ("Content-Type", "application/javascript; charset=utf-8"),
+                        ("Cache-Control", immutable ? "max-age=31536000, immutable" : "no-cache"),
                     ])
                     sendBody(body.data(using: .utf8) ?? Data())
                     return
