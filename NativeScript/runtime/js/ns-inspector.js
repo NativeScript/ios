@@ -423,6 +423,9 @@ class Domain {
       return;
     }
     this.#enabledCount--;
+    // A later enable starts over; replies already waiting still go out when
+    // the pending sessionEnabled settles.
+    MapPrototypeDelete(this.#initializing, session);
     callHook(this.#options, "sessionDisabled", session);
     if (this.#enabledCount === 0) {
       callHook(this.#options, "disabled");
