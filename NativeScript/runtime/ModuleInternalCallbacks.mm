@@ -3126,22 +3126,9 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
   }
   const bool importerIsHttp = IsHttpRegistryKey(dynamicReferrerKey);
 
-  // A file importer's query/fragment never names part of a file, so it is
-  // dropped up front; an absolute http(s) specifier keeps it as identity. For
-  // an HTTP importer the seam resolves the specifier as a URL, query included.
-  const bool isHttpLike = !NormalizeHttpModuleUrl(normalizedSpec).empty();
-  if (!isHttpLike && !importerIsHttp) {
-    size_t qpos = normalizedSpec.find_first_of("?#");
-    if (qpos != std::string::npos) {
-      normalizedSpec = normalizedSpec.substr(0, qpos);
-    }
-  }
-  if (normalizedSpec != rawSpec) {
-    specifier = tns::ToV8String(isolate, normalizedSpec.c_str());
-    specStr = [NSString stringWithUTF8String:normalizedSpec.c_str()];
-    TNS_DEBUG(Esm, "[dyn-import][normalize] %s -> %s", rawSpec.c_str(), normalizedSpec.c_str());
-  }
-
+  // The specifier goes to the resolver as written, as a static import's does:
+  // the import map is matched against it query included, and the resolver
+  // drops a file specifier's query or fragment only to derive the path.
   ModuleResolution dynamicResolution;
   if (!normalizedSpec.empty()) {
     dynamicResolution = ResolveSpecifierToPath(normalizedSpec, dynamicReferrerKey);
@@ -3177,6 +3164,12 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
     // We retrieve the blob content from the global BLOB_STORE via URL.InternalAccessor.getData()
     // and compile/execute it as an ES module.
     if (!normalizedSpec.empty() && StartsWith(normalizedSpec, "blob:nativescript/")) {
+      // The blob store is keyed by the bare object URL. A file importer's own
+      // blob specifier reaches it without query or fragment; an HTTP
+      // importer's, and an import-map target, as written.
+      if (!importerIsHttp && normalizedSpec == rawSpec) {
+        normalizedSpec = normalizedSpec.substr(0, normalizedSpec.find_first_of("?#"));
+      }
       const std::string blobRegistryKey = CanonicalizeRegistryKey(normalizedSpec);
 
       TNS_DEBUG(Esm, "[dyn-import][blob] trying blob URL %s key=%s", normalizedSpec.c_str(),
@@ -3733,12 +3726,15 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
           size_t slash = refPath.find_last_of("/\\");
           std::string baseDir =
               slash == std::string::npos ? std::string() : refPath.substr(0, slash + 1);
+          // Dropped before the join: dot segments inside a query or fragment
+          // would otherwise collapse into the path.
+          const std::string relPath = normalizedSpec.substr(0, normalizedSpec.find_first_of("?#"));
           TNS_DEBUG(Esm, "[dyn-import][ref] url=%s base=%s spec=%s", refUrl.c_str(),
-                    baseDir.c_str(), normalizedSpec.c_str());
+                    baseDir.c_str(), relPath.c_str());
           // Join and standardize via NSString to collapse dot-segments
           @autoreleasepool {
             NSString* nsBase = [NSString stringWithUTF8String:baseDir.c_str()];
-            NSString* nsRel = [NSString stringWithUTF8String:normalizedSpec.c_str()];
+            NSString* nsRel = [NSString stringWithUTF8String:relPath.c_str()];
             if (nsBase && nsRel) {
               NSString* joined = [nsBase stringByAppendingPathComponent:nsRel];
               NSString* std = [joined stringByStandardizingPath];
@@ -3748,7 +3744,7 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
                 // Prefer absolute filesystem path; ResolveModuleCallback can handle it
                 adjustedSpecifier = tns::ToV8String(isolate, fsPath.c_str());
                 TNS_DEBUG(Esm, "[dyn-import][normalize-rel] %s + %s -> %s", baseDir.c_str(),
-                          normalizedSpec.c_str(), fsPath.c_str());
+                          relPath.c_str(), fsPath.c_str());
               }
             }
           }

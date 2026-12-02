@@ -1002,11 +1002,13 @@ names the specifier, the importer and what to use instead;
 `createRequire(<file path>)` is the explicit way for an HTTP module to reach
 CommonJS or ES modules on disk.
 
-From a file module, a static `import 'pkg?x'` looks `pkg?x` up in the import
-map, while `import('pkg?x')` drops the query and looks up `pkg`. An import-map
-target should not itself be a key of the map: a file module's `import()` may
-look a target up a second time (an HTTP module's follows one entry, as its
-static import does).
+From a file module, `import 'pkg?x'` and `import('pkg?x')` both look `pkg?x`
+up in the import map, exactly as written: an entry for `pkg` does not match it,
+while a `pkg/` prefix entry matches `pkg/x.js?v=1`. A query or fragment is
+dropped only when a file path is derived, so `./x.js?v=1` and `./x.js#f` load
+`x.js`. An import-map target should not itself be a key of the map: a file
+module's `import()` may look a target up a second time (an HTTP module's
+follows one entry, as its static import does).
 
 ### The `require()` specifier
 
