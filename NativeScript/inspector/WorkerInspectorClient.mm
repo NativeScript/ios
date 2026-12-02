@@ -1,5 +1,7 @@
 #include "WorkerInspectorClient.h"
 
+#include <chrono>
+
 #include "src/inspector/v8-inspector-impl.h"
 #include "src/inspector/v8-inspector-session-impl.h"
 #include "src/inspector/v8-runtime-agent-impl.h"
@@ -195,6 +197,12 @@ void WorkerInspectorClient::runMessageLoopOnPause(int contextGroupId) {
 }
 
 void WorkerInspectorClient::quitMessageLoopOnPause() { pauseTerminated_ = true; }
+
+double WorkerInspectorClient::currentTimeMS() {
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
 
 void WorkerInspectorClient::NotifyTerminating() {
   dying_ = true;
