@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 
 namespace v8_inspector {
 
@@ -12,14 +13,39 @@ namespace {
 
 std::atomic<uint64_t> gLastConnectionId{0};
 
+// A client this far behind that has also read nothing for this long is
+// assumed gone (e.g. a half-open socket whose peer vanished without a FIN):
+// every client receives broadcast events, so its unsent output would otherwise
+// grow without bound. Size alone does not tell: V8 produces a heap snapshot
+// much faster than a slow link takes it.
+constexpr size_t kMaxPendingWriteBytes = 256 * 1024 * 1024;
+constexpr uint64_t kWriteStallNs = 30 * NSEC_PER_SEC;
+
+// How often a write in progress reports back, so that one large message on a
+// slow link still counts as progress.
+constexpr size_t kWriteProgressBytes = 256 * 1024;
+
 struct Connection {
   uint64_t id;
   dispatch_queue_t queue;
   dispatch_io_t channel;
+  // Only changes on `queue`.
   std::atomic<bool> open{true};
+  std::atomic<size_t> pendingWriteBytes{0};
+  std::atomic<uint64_t> lastWriteProgressNs{0};
+  // Makes a send that starts the pending output and its timestamp one step
+  // for the stall check.
+  std::mutex pendingStartMutex;
+  std::atomic<bool> watchingForStall{false};
   std::function<void(uint64_t)> onDisconnected;
   std::function<void(uint64_t, const std::string&)> onMessage;
 };
+
+// The peer went away or we closed the channel ourselves (ECANCELED: an
+// operation was still queued at close time); routine, not worth a log line.
+bool IsDisconnectError(int error) {
+  return error == ECANCELED || error == ECONNRESET || error == EPIPE;
+}
 
 void CloseConnection(const std::shared_ptr<Connection>& connection) {
   if (!connection->open.exchange(false)) {
@@ -46,7 +72,7 @@ void ReadExactly(std::shared_ptr<Connection> connection, size_t length,
                        return;
                      }
                      if (error != 0 || dispatch_data_get_size(received) < length) {
-                       if (error != 0 && error != ECANCELED) {
+                       if (error != 0 && !IsDisconnectError(error)) {
                          NSLog(@"InspectorServer read error: %s", strerror(error));
                        }
                        CloseConnection(connection);
@@ -54,6 +80,33 @@ void ReadExactly(std::shared_ptr<Connection> connection, size_t length,
                      }
                      onComplete(received);
                    });
+}
+
+// Closes the connection once it is too far behind and stalled; checks for as
+// long as it is too far behind, since no other event need come.
+void WatchForStall(std::shared_ptr<Connection> connection, uint64_t delayNs) {
+  if (connection->watchingForStall.exchange(true)) {
+    return;
+  }
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayNs), connection->queue, ^{
+    connection->watchingForStall = false;
+    if (!connection->open.load() || connection->pendingWriteBytes <= kMaxPendingWriteBytes) {
+      return;
+    }
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t progress;
+    {
+      std::lock_guard<std::mutex> lock(connection->pendingStartMutex);
+      progress = connection->lastWriteProgressNs;
+    }
+    uint64_t stalled = now > progress ? now - progress : 0;
+    if (stalled >= kWriteStallNs) {
+      NSLog(@"InspectorServer: closing a client that stopped reading");
+      CloseConnection(connection);
+      return;
+    }
+    WatchForStall(connection, kWriteStallNs - stalled);
+  });
 }
 
 // Messages are a big-endian uint32 byte length followed by UTF-16LE text.
@@ -70,6 +123,11 @@ void ReadNextMessage(std::shared_ptr<Connection> connection) {
     ReadExactly(connection, length, ^(dispatch_data_t body) {
       NSString* payload = [[NSString alloc] initWithData:(NSData*)body
                                                 encoding:NSUTF16LittleEndianStringEncoding];
+      // A write error may have closed the connection after this read
+      // completed; onMessage must never follow onDisconnected.
+      if (!connection->open.load()) {
+        return;
+      }
       const char* utf8 = [payload UTF8String];
       if (utf8 != nullptr) {
         connection->onMessage(connection->id, utf8);
@@ -99,19 +157,42 @@ void Send(std::shared_ptr<Connection> connection, const std::string& message) {
                range:NSMakeRange(0, str.length)
       remainingRange:NULL];
 
-  dispatch_data_t data =
-      dispatch_data_create(buffer, length + sizeof(uint32_t), connection->queue, ^{
-        free(buffer);
-      });
+  size_t size = length + sizeof(uint32_t);
+  dispatch_data_t data = dispatch_data_create(buffer, size, connection->queue, ^{
+    free(buffer);
+  });
 
+  size_t pending;
+  {
+    std::lock_guard<std::mutex> lock(connection->pendingStartMutex);
+    pending = connection->pendingWriteBytes.fetch_add(size);
+    if (pending == 0) {
+      connection->lastWriteProgressNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    }
+  }
+  if (pending + size > kMaxPendingWriteBytes) {
+    // Checks now, and then when the stall would be long enough.
+    WatchForStall(connection, 0);
+  }
+
+  // Bytes of this message not yet written; only touched on the connection's
+  // queue.
+  __block size_t unwritten = size;
   dispatch_io_write(connection->channel, 0, data, connection->queue,
-                    ^(bool done, dispatch_data_t data, int error) {
-                      // ECANCELED: the write was still queued when the
-                      // connection closed.
-                      if (error == 0 || error == ECANCELED) {
+                    ^(bool done, dispatch_data_t remaining, int error) {
+                      // `remaining` is what is still to be written; on done,
+                      // nothing is left to count, written or not.
+                      size_t left =
+                          done || remaining == nullptr ? 0 : dispatch_data_get_size(remaining);
+                      connection->pendingWriteBytes.fetch_sub(unwritten - left);
+                      unwritten = left;
+                      connection->lastWriteProgressNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                      if (error == 0) {
                         return;
                       }
-                      NSLog(@"InspectorServer::Send error: %s", strerror(error));
+                      if (!IsDisconnectError(error)) {
+                        NSLog(@"InspectorServer::Send error: %s", strerror(error));
+                      }
                       CloseConnection(connection);
                     });
 }
@@ -144,10 +225,6 @@ in_port_t InspectorServer::Init(
     close(serverSocket);
     assert(false);
   }
-
-  // Only touched by the accept handler, which libdispatch never runs
-  // concurrently with itself.
-  __block std::weak_ptr<Connection> activeConnection;
 
   // Set up the dispatch source that will alert us to new incoming connections
   dispatch_queue_t q = dispatch_queue_create("server_queue", DISPATCH_QUEUE_CONCURRENT);
@@ -189,14 +266,13 @@ in_port_t InspectorServer::Init(
         close(clientSocket);
         continue;
       }
+      dispatch_io_set_high_water(connection->channel, kWriteProgressBytes);
+      // Otherwise a slow reader's progress may go unreported until a whole
+      // high-water chunk is through.
+      dispatch_io_set_low_water(connection->channel, 1);
 
-      // The accept handler is serial, so back-to-back accepts take over in
-      // order and the newest client stays active.
-      std::shared_ptr<Connection> previous = activeConnection.lock();
-      activeConnection = connection;
-      if (previous != nullptr) {
-        CloseConnection(previous);
-      }
+      // Reads start only after this returns, so the client's first message
+      // cannot overtake its own connect.
       onClientConnected(connection->id,
                         [connection](const std::string& message) { Send(connection, message); });
 
