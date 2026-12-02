@@ -539,13 +539,19 @@ bool HttpFetchModule(const std::string& url, ModuleFetchResult& result) {
 // session finishes the tasks it has in flight, and anything those tasks store
 // lands in the moved directory or, should a write recreate the old path, in a
 // generation older than the one the origin uses next. An origin always opens
-// its highest generation, and removes the others when it does.
+// its highest generation, and removes the others when it does. At most
+// kModuleCacheMaxOrigins origin directories outlive a launch.
 //
 // All of it is process-wide, guarded by one mutex: fetch threads, every
 // isolate's thread and the inspector's socket thread read and change it.
 
 static constexpr NSUInteger kModuleCacheMemoryCapacity = 8 * 1024 * 1024;
 static constexpr NSUInteger kModuleCacheDiskCapacity = 256 * 1024 * 1024;
+
+// Origins come and go with dev-server addresses (a new LAN IP or port is a new
+// origin), so the partitions kept on disk need a bound: launch keeps this many
+// of the most recently opened ones.
+static constexpr NSUInteger kModuleCacheMaxOrigins = 8;
 
 // Top-level app config key; `false` starts the process with the cache off.
 static constexpr const char* kModuleHttpCacheConfigKey = "moduleHttpCache";
@@ -648,6 +654,33 @@ static NSString* OriginDirectoryName(const std::string& origin) {
   return [NSString stringWithUTF8String:name.c_str()];
 }
 
+// Keeps the kModuleCacheMaxOrigins origin directories opened most recently
+// (PartitionLocked stamps each one's modification date) and trashes the rest;
+// one whose date cannot be read counts as the oldest. Only safe before any
+// partition is open.
+static void PruneOriginsLocked(ModuleHttpCacheState& state) {
+  NSArray<NSURL*>* origins =
+      [[NSFileManager defaultManager] contentsOfDirectoryAtURL:OriginsDirectory(state)
+                                    includingPropertiesForKeys:@[ NSURLContentModificationDateKey ]
+                                                       options:0
+                                                         error:nil];
+  if (origins.count <= kModuleCacheMaxOrigins) {
+    return;
+  }
+  auto openedAt = ^NSDate*(NSURL* url) {
+    NSDate* date = nil;
+    [url getResourceValue:&date forKey:NSURLContentModificationDateKey error:nil];
+    return date ?: [NSDate distantPast];
+  };
+  NSArray<NSURL*>* newestFirst =
+      [origins sortedArrayUsingComparator:^NSComparisonResult(NSURL* a, NSURL* b) {
+        return [openedAt(b) compare:openedAt(a)];
+      }];
+  for (NSUInteger i = kModuleCacheMaxOrigins; i < newestFirst.count; i++) {
+    MoveToTrash(state, newestFirst[i]);
+  }
+}
+
 static void InitializeModuleHttpCacheLocked(ModuleHttpCacheState& state) {
   if (state.initialized) {
     return;
@@ -683,6 +716,7 @@ static void InitializeModuleHttpCacheLocked(ModuleHttpCacheState& state) {
     }
     MoveToTrash(state, item);
   }
+  PruneOriginsLocked(state);
   PurgeTrashInBackground(state);
 
   NSURLSessionConfiguration* config = ModuleSessionConfiguration(nil);
@@ -730,6 +764,10 @@ static ModuleCachePartition& PartitionLocked(ModuleHttpCacheState& state,
 
   NSURL* directory = [originDirectory URLByAppendingPathComponent:generationName isDirectory:YES];
   [fm createDirectoryAtURL:directory withIntermediateDirectories:YES attributes:nil error:nil];
+  // When it was last opened, which is what PruneOriginsLocked keeps by.
+  [fm setAttributes:@{NSFileModificationDate : [NSDate date]}
+       ofItemAtPath:originDirectory.path
+              error:nil];
   NSURLCache* cache = [[NSURLCache alloc] initWithMemoryCapacity:kModuleCacheMemoryCapacity
                                                     diskCapacity:kModuleCacheDiskCapacity
                                                     directoryURL:directory];

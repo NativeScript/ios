@@ -1203,9 +1203,6 @@ isolate in the process, and serves every HTTP module fetch, the synchronous
 fallback included. It is separate from the cache the app's own networking
 uses, which the loader never touches.
 
-*Platform note (iOS):* the controls below are iOS behaviour for now; the
-Android runtime has no module HTTP cache.
-
 #### Turning the cache off and clearing it
 
 The cache is **on** unless one of these turns it off:
@@ -1433,19 +1430,23 @@ driving it needs the rejection reason synchronously.
 Module fetches use ephemeral `NSURLSession`s (no persistent cookies or
 credentials). With the cache on, each origin has a session with an on-disk
 `NSURLCache` of its own (8 MB memory, 256 MB disk) in
-`Library/Caches/ns-module-http-cache/origins/<origin>/<generation>`; with it
-off, fetches use one session whose `URLCache` is `nil` and requests use
-`NSURLRequestReloadIgnoringLocalCacheData`. The loader never reads, replaces
-or resizes the app's shared `NSURLCache`. Requests otherwise use the default
-protocol cache policy. A clear moves the origin's directory aside (into
-`ns-module-http-cache/trash`, emptied in the background) and the next fetch
-opens a new session on the next generation: `removeAllCachedResponses` is not
-used because a process killed right after it still found the entries at its
-next launch. `Clear-Site-Data` drops the partition of the response URL's
-origin and, when a redirect crossed origins, also the partition the response
-was fetched through, which is where the carrier was stored. The synchronous fallback issues its request through the same
-sessions and blocks for at most the request timeout plus five seconds per
-attempt.
+`Library/Caches/ns-module-http-cache/origins/<origin>/<generation>`. Opening
+an origin's cache stamps its directory's modification date, and each launch
+keeps the 8 most recently opened origin directories and discards the rest
+before the first fetch, since every new dev-server address or port is a new
+origin. With the cache off, fetches use one session whose `URLCache` is `nil`
+and requests use `NSURLRequestReloadIgnoringLocalCacheData`. The loader never
+reads, replaces or resizes the app's shared `NSURLCache`. Requests otherwise
+use the default protocol cache policy. A clear moves the origin's directory
+aside (into `ns-module-http-cache/trash`, emptied in the background) and the
+next fetch opens a new session on the next generation:
+`removeAllCachedResponses` is not used because a process killed right after
+it still found the entries at its next launch. `Clear-Site-Data` drops the
+partition of the response URL's origin and, when a redirect crossed origins,
+also the partition the response was fetched through, which is where the
+carrier was stored. The synchronous fallback issues its request through the
+same sessions and blocks for at most the request timeout plus five seconds
+per attempt.
 
 Type declarations for the `ns:` modules live in `types/` — one `.d.ts` per
 module, referenced from `types/index.d.ts`. The `node:` shims are deliberately
