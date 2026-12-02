@@ -999,9 +999,13 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
   }
 
   // A domain JS registers later is told about this frontend then.
-  if (command == "enable" && !jsDomain &&
+  if (!jsDomain && (command == "enable" || command == "disable") &&
       !V8InspectorSession::canDispatchMethod(Make8BitStringView(method))) {
-    this->rememberedEnables_[domain].insert(connectionId);
+    if (command == "enable") {
+      this->rememberedEnables_[domain].insert(connectionId);
+    } else {
+      this->rememberedEnables_[domain].erase(connectionId);
+    }
   }
 
   // if no handler handled the message successfully, fall-through to the default V8 implementation
@@ -1054,6 +1058,8 @@ bool JsV8InspectorClient::RegisterJsDomain(const std::string& name,
     enabled = std::move(remembered->second);
     this->rememberedEnables_.erase(remembered);
   }
+  // From here the JS domain keeps them; a later registration of the name
+  // gets them from UnregisterJsDomain.
   auto legacy = this->jsDomainEnablers_.find(name);
   if (legacy != this->jsDomainEnablers_.end()) {
     for (const auto& entry : legacy->second) {
@@ -1061,6 +1067,7 @@ bool JsV8InspectorClient::RegisterJsDomain(const std::string& name,
         enabled.insert(entry.first);
       }
     }
+    this->jsDomainEnablers_.erase(legacy);
   }
   for (uint64_t connectionId : enabled) {
     if (sessions_->Has(connectionId)) {

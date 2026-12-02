@@ -104,11 +104,11 @@ function report(error) {
 // frontend may leave or another may change the domain: callers record their
 // state before calling and check it again after.
 function callHook(owner, name, ...args) {
-  const hook = owner[name];
-  if (typeof hook !== "function") {
-    return undefined;
-  }
   try {
+    const hook = owner[name];
+    if (typeof hook !== "function") {
+      return undefined;
+    }
     return FunctionPrototypeApply(hook, owner, args);
   } catch (error) {
     report(error);
@@ -167,9 +167,8 @@ class Session {
     if (typeof objectGroup !== "string") {
       throw new TypeError("releaseObjectGroup expects a group name");
     }
-    if (!this.#closed) {
-      releaseObjectGroup(this.#connectionId, objectGroup);
-    }
+    this.#ensureOpen();
+    releaseObjectGroup(this.#connectionId, objectGroup);
   }
 
   addInspectedObject(get) {
@@ -209,8 +208,14 @@ function reply(session, id, result) {
   if (session.closed) {
     return;
   }
-  send(Session.connectionId(session),
-    JSONStringify({ id, result: result === undefined || result === null ? {} : result }));
+  let message;
+  try {
+    message = JSONStringify({ id, result: result === undefined || result === null ? {} : result });
+  } catch (error) {
+    replyError(session, id, error);
+    return;
+  }
+  send(Session.connectionId(session), message);
 }
 
 function replyError(session, id, error) {
@@ -247,6 +252,9 @@ class Domain {
   #enabled = new Set();
   #enabledCount = 0;
   #touched = new Set();
+  // Sessions whose sessionEnabled has not settled, with the replies to
+  // repeated enables that wait for it.
+  #initializing = new Map();
 
   constructor(name, options, alwaysEnabled) {
     this.#name = name;
@@ -297,6 +305,10 @@ class Domain {
     }
     this.#registered = false;
     MapPrototypeDelete(domains, this.#name);
+    // Its clients still get sessionClosed when they leave.
+    if (setValues(this.#touched).length !== 0) {
+      ArrayPrototypePush(retired, this);
+    }
     // A later registration of the name finds them enabled again.
     const enabled = setValues(this.#enabled);
     const stillEnabled = [];
@@ -320,6 +332,10 @@ class Domain {
 
   static close(domain, session) {
     domain.#close(session);
+  }
+
+  static isDone(domain) {
+    return setValues(domain.#touched).length === 0;
   }
 
   #dispatch(session, id, command, params) {
@@ -360,7 +376,12 @@ class Domain {
 
   #enable(session, params, done) {
     if (SetPrototypeHas(this.#enabled, session)) {
-      done();
+      const waiting = MapPrototypeGet(this.#initializing, session);
+      if (waiting !== undefined) {
+        ArrayPrototypePush(waiting, done);
+      } else {
+        done();
+      }
       return;
     }
     const first = this.#enabledCount === 0;
@@ -376,9 +397,21 @@ class Domain {
       return;
     }
     const result = callHook(this.#options, "sessionEnabled", session, params === undefined ? {} : params);
-    whenSettled(result, done, (error) => {
-      report(error);
+    if (!isThenable(result)) {
       done();
+      return;
+    }
+    const waiting = [done];
+    MapPrototypeSet(this.#initializing, session, waiting);
+    const settled = () => {
+      MapPrototypeDelete(this.#initializing, session);
+      for (let i = 0; i < waiting.length; i++) {
+        waiting[i]();
+      }
+    };
+    whenSettled(result, settled, (error) => {
+      report(error);
+      settled();
     });
   }
 
@@ -417,7 +450,7 @@ const router = ObjectFreeze({
     }
     Session.close(session);
     MapPrototypeDelete(sessions, connectionId);
-    // A copy: a hook may register or unregister domains.
+    // Copies: a hook may register or unregister domains.
     const names = ArrayPrototypeSlice(domainNames);
     for (let i = 0; i < names.length; i++) {
       const domain = MapPrototypeGet(domains, names[i]);
@@ -425,11 +458,22 @@ const router = ObjectFreeze({
         Domain.close(domain, session);
       }
     }
+    const retiredNow = ArrayPrototypeSlice(retired);
+    for (let i = 0; i < retiredNow.length; i++) {
+      Domain.close(retiredNow[i], session);
+    }
+    for (let i = retired.length - 1; i >= 0; i--) {
+      if (Domain.isDone(retired[i])) {
+        ArrayPrototypeSplice(retired, i, 1);
+      }
+    }
   },
 });
 
 // Registration order, for closing domains in a stable order.
 const domainNames = [];
+// Unregistered domains that some open session enabled or sent a command.
+const retired = [];
 
 function validateOptions(options) {
   if (options === undefined) {
@@ -440,7 +484,8 @@ function validateOptions(options) {
   }
   for (let i = 0; i < kHooks.length; i++) {
     const hook = kHooks[i];
-    if (options[hook] !== undefined && typeof options[hook] !== "function") {
+    const value = options[hook];
+    if (value !== undefined && typeof value !== "function") {
       throw new TypeError(`'${hook}' must be a function`);
     }
   }
