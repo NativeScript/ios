@@ -244,10 +244,21 @@ function replyError(session, id, error) {
   if (!isProtocolError) {
     report(error);
   }
+  let code = kServerError;
+  if (isProtocolError) {
+    try {
+      // `code` is writable, so it may no longer be an integer.
+      if (NumberIsInteger(error.code)) {
+        code = error.code;
+      }
+    } catch {
+      // Keep the default.
+    }
+  }
   const message = messageOf(error);
   send(Session.connectionId(session), JSONStringify({
     id,
-    error: { code: isProtocolError ? error.code : kServerError, message: message || "Internal error" },
+    error: { code, message: message || "Internal error" },
   }));
 }
 
