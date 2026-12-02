@@ -388,19 +388,8 @@ class Domain {
     SetPrototypeAdd(this.#enabled, session);
     this.#enabledCount++;
     SetPrototypeAdd(this.#touched, session);
-    if (first) {
-      callHook(this.#options, "enabled");
-    }
-    // The client may have left, or disabled it again, while `enabled` ran.
-    if (session.closed || !SetPrototypeHas(this.#enabled, session)) {
-      done();
-      return;
-    }
-    const result = callHook(this.#options, "sessionEnabled", session, params === undefined ? {} : params);
-    if (!isThenable(result)) {
-      done();
-      return;
-    }
+    // Before any hook runs: a hook can pause, and the pause loop can hand
+    // this client's next enable to us meanwhile.
     const waiting = [done];
     MapPrototypeSet(this.#initializing, session, waiting);
     const settled = () => {
@@ -412,6 +401,19 @@ class Domain {
         waiting[i]();
       }
     };
+    if (first) {
+      callHook(this.#options, "enabled");
+    }
+    // The client may have left, or disabled it again, while `enabled` ran.
+    if (session.closed || !SetPrototypeHas(this.#enabled, session)) {
+      settled();
+      return;
+    }
+    const result = callHook(this.#options, "sessionEnabled", session, params === undefined ? {} : params);
+    if (!isThenable(result)) {
+      settled();
+      return;
+    }
     whenSettled(result, settled, (error) => {
       report(error);
       settled();
