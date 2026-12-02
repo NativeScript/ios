@@ -518,8 +518,11 @@ void JsV8InspectorClient::onFrontendMessageReceived(uint64_t connectionId,
   // any session and while any isolate is paused. A main-session message then
   // goes on to the JS Network domain handler as usual, which answers it;
   // DispatchFrontendMessage answers it when there is none. Worker sessions
-  // have no JS domain handlers, so they are answered here.
-  if (method == "Network.setCacheDisabled" || method == "Network.clearBrowserCache") {
+  // have no JS domain handlers, so they are answered here. A sessionId that
+  // names no worker of this frontend changes nothing and is left to
+  // RouteToWorker's "Session not found".
+  if ((method == "Network.setCacheDisabled" || method == "Network.clearBrowserCache") &&
+      (sessionId.empty() || this->HasWorkerSession(connectionId, sessionId))) {
     const std::optional<bool> cacheDisabled = SetCacheDisabledParam(parsed);
     const bool valid = method == "Network.clearBrowserCache" || cacheDisabled.has_value();
     if (method == "Network.clearBrowserCache") {
@@ -723,6 +726,11 @@ void JsV8InspectorClient::HandleQueued(const InspectorQueue::Item& item) {
       this->DispatchFrontendMessage(item.connectionId, item.message);
       break;
   }
+}
+
+bool JsV8InspectorClient::HasWorkerSession(uint64_t connectionId, const std::string& sessionId) {
+  std::lock_guard<std::mutex> lock(this->workerTargetsMutex_);
+  return this->targetStates_.count(connectionId) != 0 && this->workerTargets_.count(sessionId) != 0;
 }
 
 void JsV8InspectorClient::RouteToWorker(uint64_t connectionId, const std::string& sessionId,

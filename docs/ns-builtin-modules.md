@@ -1250,6 +1250,12 @@ once per time it is actually fetched, not on every later import. A `304` that
 carries the header counts too: on the iOS 26.3 simulator, a revalidation
 answered by such a `304` cleared the origin's cache.
 
+Limitation: a module reached through a redirect from another origin is cached
+with the origin the import requested, not the one that served it. A
+`Clear-Site-Data` from the serving origin does not remove it;
+`clearHttpCache()`, `--nativescript-clear-module-cache` and
+`Network.clearBrowserCache` do.
+
 The two DevTools commands take effect as soon as they arrive, also while the
 app is paused in the debugger, and from a worker's session as well as the
 main one. On the main session they then still reach a `Network` domain
