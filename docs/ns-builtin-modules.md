@@ -1434,25 +1434,27 @@ full deadline, throws on expiry, and does slice the runloop, because the tooling
 driving it needs the rejection reason synchronously.
 
 Module fetches use ephemeral `NSURLSession`s (no persistent cookies or
-credentials). With the cache on, each origin has a session with an on-disk
-`NSURLCache` of its own (8 MB memory, 256 MB disk) in
-`Library/Caches/ns-module-http-cache/origins/<origin>/<generation>`. Opening
+credentials). With the cache on, each origin has an on-disk `NSURLCache` of
+its own (8 MB memory, 256 MB disk) in
+`Library/Caches/ns-module-http-cache/origins/<origin>/<generation>`, shared by
+two sessions configured alike: one for the graph walk and one, created on
+first use, for the synchronous fallback, so a blocking fallback fetch never
+waits for a connection held by the walk. Opening
 an origin's cache stamps its directory's modification date, and each launch
 keeps the 8 most recently opened origin directories and discards the rest
 before the first fetch, since every new dev-server address or port is a new
-origin. With the cache off, fetches use one session whose `URLCache` is `nil`
-and requests use `NSURLRequestReloadIgnoringLocalCacheData`. The loader never
-reads, replaces or resizes the app's shared `NSURLCache`. Requests otherwise
-use the default protocol cache policy. A clear moves the origin's directory
-aside (into `ns-module-http-cache/trash`, emptied in the background) and the
-next fetch opens a new session on the next generation:
+origin. With the cache off, each path uses a session whose `URLCache` is
+`nil`, and requests use `NSURLRequestReloadIgnoringLocalCacheData`. The
+loader never reads, replaces or resizes the app's shared `NSURLCache`.
+Requests otherwise use the default protocol cache policy. A clear moves the
+origin's directory aside (into `ns-module-http-cache/trash`, emptied in the
+background) and the next fetch opens new sessions on the next generation:
 `removeAllCachedResponses` is not used because a process killed right after
 it still found the entries at its next launch. `Clear-Site-Data` drops the
 partition of the response URL's origin and, when a redirect crossed origins,
 also the partition the response was fetched through, which is where the
-carrier was stored. The synchronous fallback issues its request through the
-same sessions and blocks for at most the request timeout plus five seconds
-per attempt.
+carrier was stored. The synchronous fallback blocks for at most the request
+timeout plus five seconds per attempt.
 
 Type declarations for the `ns:` modules live in `types/` — one `.d.ts` per
 module, referenced from `types/index.d.ts`. The `node:` shims are deliberately

@@ -262,7 +262,7 @@ std::string CanonicalizeNormalizedHttpUrlKey(const std::string& normalizedUrl) {
 //     concurrently off the JS thread before instantiation begins.
 //
 // Both issue their requests through StartModuleFetchTask, so they share one
-// session and its HTTP cache, BuildModuleFetchRequest shapes every request,
+// HTTP cache and its switch, BuildModuleFetchRequest shapes every request,
 // and ClassifyModuleResponse judges every response. Neither can drift into
 // its own idea of what a valid module response is.
 //
@@ -522,11 +522,16 @@ bool HttpFetchModule(const std::string& url, ModuleFetchResult& result) {
 // The module HTTP cache
 //
 // Module fetches use ephemeral sessions, so no cookies or credentials persist.
-// While the cache is enabled each origin gets a session of its own with an
-// on-disk NSURLCache in its own directory, so one origin's cache can be
-// dropped without touching another's; the app's shared NSURLCache is never
-// read, replaced or resized. While it is disabled every fetch goes through one
-// session without a cache.
+// While the cache is enabled each origin has an on-disk NSURLCache in its own
+// directory, so one origin's cache can be dropped without touching another's;
+// the app's shared NSURLCache is never read, replaced or resized. While it is
+// disabled fetches go through sessions without a cache.
+//
+// The graph walk and the synchronous fallback each have sessions of their
+// own, configured alike, so a blocking fallback fetch never waits for a
+// connection held by the walk's fetches to the same host. An origin's two
+// sessions share its one NSURLCache instance, so what either path stores the
+// other reads.
 //
 // Every session's delegate queue is its own background queue, never the main
 // queue, so a thread blocked waiting on one of its tasks does not hold up the
@@ -536,7 +541,7 @@ bool HttpFetchModule(const std::string& url, ModuleFetchResult& result) {
 //   origins/<percent-encoded origin>/<generation>/   one NSURLCache directory
 //   trash/                                           deleted in the background
 // A cache is dropped by moving its directory into trash, which is atomic; its
-// session finishes the tasks it has in flight, and anything those tasks store
+// sessions finish the tasks they have in flight, and anything those tasks store
 // lands in the moved directory or, should a write recreate the old path, in a
 // generation older than the one the origin uses next. An origin always opens
 // its highest generation, and removes the others when it does. At most
@@ -558,9 +563,23 @@ static constexpr const char* kModuleHttpCacheConfigKey = "moduleHttpCache";
 
 namespace {
 
+enum class ModuleFetchPath { kGraphWalk, kSynchronousFallback };
+
+// One session per path; the fallback's is created on first use, since most
+// processes never take the fallback.
+struct ModuleSessions {
+  NSURLSession* graphWalk = nil;            // retained
+  NSURLSession* synchronousFallback = nil;  // retained
+
+  NSURLSession*& For(ModuleFetchPath path) {
+    return path == ModuleFetchPath::kGraphWalk ? graphWalk : synchronousFallback;
+  }
+};
+
 struct ModuleCachePartition {
-  NSURLSession* session = nil;  // retained
-  NSURL* directory = nil;       // retained
+  NSURLCache* cache = nil;  // retained
+  ModuleSessions sessions;
+  NSURL* directory = nil;  // retained
   uint64_t generation = 0;
 };
 
@@ -573,8 +592,8 @@ struct ModuleHttpCacheState {
   // The generation each origin must open next, set when its cache is dropped
   // in this process.
   std::map<std::string, uint64_t> reservedGenerations;
-  NSURLSession* uncachedSession = nil;  // retained
-  NSURL* root = nil;                    // retained
+  ModuleSessions uncached;
+  NSURL* root = nil;  // retained
 };
 
 ModuleHttpCacheState& CacheState() {
@@ -596,6 +615,25 @@ static NSURLSessionConfiguration* ModuleSessionConfiguration(NSURLCache* cache) 
   config.timeoutIntervalForRequest = ModuleFetchTimeoutInterval();
   config.HTTPMaximumConnectionsPerHost = 32;
   return config;
+}
+
+// The session `path` uses with `cache` (nil: uncached), created on first use.
+static NSURLSession* SessionLocked(ModuleSessions& sessions, ModuleFetchPath path,
+                                   NSURLCache* cache) {
+  NSURLSession*& session = sessions.For(path);
+  if (session == nil) {
+    session = [[NSURLSession sessionWithConfiguration:ModuleSessionConfiguration(cache)] retain];
+  }
+  return session;
+}
+
+// The sessions finish what they have in flight without being used again.
+static void RetireSessions(ModuleSessions& sessions) {
+  for (NSURLSession* session : {sessions.graphWalk, sessions.synchronousFallback}) {
+    [session finishTasksAndInvalidate];
+    [session release];
+  }
+  sessions = ModuleSessions();
 }
 
 static NSURL* OriginsDirectory(ModuleHttpCacheState& state) {
@@ -718,9 +756,6 @@ static void InitializeModuleHttpCacheLocked(ModuleHttpCacheState& state) {
   }
   PruneOriginsLocked(state);
   PurgeTrashInBackground(state);
-
-  NSURLSessionConfiguration* config = ModuleSessionConfiguration(nil);
-  state.uncachedSession = [[NSURLSession sessionWithConfiguration:config] retain];
 }
 
 // The partition for `origin`, opened on first use in this process. Opening
@@ -768,22 +803,18 @@ static ModuleCachePartition& PartitionLocked(ModuleHttpCacheState& state,
   [fm setAttributes:@{NSFileModificationDate : [NSDate date]}
        ofItemAtPath:originDirectory.path
               error:nil];
-  NSURLCache* cache = [[NSURLCache alloc] initWithMemoryCapacity:kModuleCacheMemoryCapacity
-                                                    diskCapacity:kModuleCacheDiskCapacity
-                                                    directoryURL:directory];
-  NSURLSessionConfiguration* config = ModuleSessionConfiguration(cache);
-  [cache release];
-
   ModuleCachePartition& partition = state.partitions[origin];
-  partition.session = [[NSURLSession sessionWithConfiguration:config] retain];
+  partition.cache = [[NSURLCache alloc] initWithMemoryCapacity:kModuleCacheMemoryCapacity
+                                                  diskCapacity:kModuleCacheDiskCapacity
+                                                  directoryURL:directory];
   partition.directory = [directory retain];
   partition.generation = generation;
   return partition;
 }
 
 // Drops the cache of one open partition: its directory moves to trash, an
-// empty directory for the next generation takes its place, and the session
-// finishes what it has in flight without being used again.
+// empty directory for the next generation takes its place, and both sessions
+// are retired.
 static void DropPartitionLocked(ModuleHttpCacheState& state, const std::string& origin) {
   auto it = state.partitions.find(origin);
   if (it == state.partitions.end()) {
@@ -803,8 +834,8 @@ static void DropPartitionLocked(ModuleHttpCacheState& state, const std::string& 
                                             attributes:nil
                                                  error:nil];
 
-  [partition.session finishTasksAndInvalidate];
-  [partition.session release];
+  RetireSessions(partition.sessions);
+  [partition.cache release];
   [partition.directory release];
 }
 
@@ -953,8 +984,10 @@ static ModuleFetchOutcome ReadModuleFetchOutcome(NSData* data, NSURLResponse* re
 // cache switch is read now, so it decides this request alone. `handler` runs
 // exactly once, on the session's delegate queue, after the response's
 // Clear-Site-Data has taken effect, so nothing the loader requests from then on
-// can come from the cleared cache. Returns the resumed task, autoreleased.
-static NSURLSessionDataTask* StartModuleFetchTask(NSMutableURLRequest* request,
+// can come from the cleared cache. `path` picks which of the two paths' sessions
+// carries it. Returns the resumed task, autoreleased.
+static NSURLSessionDataTask* StartModuleFetchTask(ModuleFetchPath path,
+                                                  NSMutableURLRequest* request,
                                                   void (^handler)(NSData*, NSURLResponse*,
                                                                   NSError*)) {
   ModuleHttpCacheState& state = CacheState();
@@ -966,12 +999,13 @@ static NSURLSessionDataTask* StartModuleFetchTask(NSMutableURLRequest* request,
       enabled ? HttpUrlOrigin(request.URL.absoluteString.UTF8String ?: "") : std::string();
   NSURLSession* session = nil;
   if (!origin.empty()) {
-    session = PartitionLocked(state, origin).session;
+    ModuleCachePartition& partition = PartitionLocked(state, origin);
+    session = SessionLocked(partition.sessions, path, partition.cache);
   } else {
     [request setCachePolicy:NSURLRequestReloadIgnoringLocalCacheData];
     [request setValue:@"no-cache" forHTTPHeaderField:@"Cache-Control"];
     [request setValue:@"no-cache" forHTTPHeaderField:@"Pragma"];
-    session = state.uncachedSession;
+    session = SessionLocked(state.uncached, path, nil);
   }
   void (^delivered)(NSData*, NSURLResponse*, NSError*) =
       ^(NSData* data, NSURLResponse* response, NSError* error) {
@@ -991,8 +1025,8 @@ static NSURLSessionDataTask* StartModuleFetchTask(NSMutableURLRequest* request,
   return task;
 }
 
-// One blocking fetch attempt for the synchronous fallback, on the same session
-// and cache as the async path. The wait is bounded: `waitExpired` reports a
+// One blocking fetch attempt for the synchronous fallback, on the fallback's
+// own session over the same cache as the async path. The wait is bounded: `waitExpired` reports a
 // task that had not completed when it ran out, which is then cancelled.
 static bool PerformHttpFetchOnceSync(const std::string& url, std::string& out,
                                      std::string& contentType, int& status, bool& waitExpired) {
@@ -1016,8 +1050,9 @@ static bool PerformHttpFetchOnceSync(const std::string& url, std::string& out,
 
     const auto fetchStartUs = (uint64_t)(CFAbsoluteTimeGetCurrent() * 1000.0 * 1000.0);
 
-    NSURLSessionDataTask* task =
-        StartModuleFetchTask(request, ^(NSData* data, NSURLResponse* response, NSError* error) {
+    NSURLSessionDataTask* task = StartModuleFetchTask(
+        ModuleFetchPath::kSynchronousFallback, request,
+        ^(NSData* data, NSURLResponse* response, NSError* error) {
           try {
             state->outcome = ReadModuleFetchOutcome(data, response, error);
             if (error != nil) {
@@ -1128,78 +1163,81 @@ static void PerformModuleFetchAsyncAttempt(
 
     const std::string urlCopy = url;
     const uint64_t startUs = (uint64_t)(CFAbsoluteTimeGetCurrent() * 1000.0 * 1000.0);
-    StartModuleFetchTask(request, ^(NSData* data, NSURLResponse* response, NSError* error) {
-      // NSURLSession invokes this block, so a C++ exception leaving it is
-      // an std::terminate rather than a failure anyone can report. Nothing
-      // here runs JS — the compile is posted to the isolate's own thread —
-      // so an escape could only come from an allocation failure, but the
-      // containment is structural on purpose: the graph load must hear
-      // back exactly once or it waits out its entire deadline.
-      bool retrying = false;
-      ModuleFetchResult result;
-      try {
-        ModuleFetchOutcome outcome = ReadModuleFetchOutcome(data, response, error);
-        int status = outcome.status;
-        std::string contentType = std::move(outcome.contentType);
-        std::string body = std::move(outcome.body);
+    StartModuleFetchTask(
+        ModuleFetchPath::kGraphWalk, request,
+        ^(NSData* data, NSURLResponse* response, NSError* error) {
+          // NSURLSession invokes this block, so a C++ exception leaving it is
+          // an std::terminate rather than a failure anyone can report. Nothing
+          // here runs JS — the compile is posted to the isolate's own thread —
+          // so an escape could only come from an allocation failure, but the
+          // containment is structural on purpose: the graph load must hear
+          // back exactly once or it waits out its entire deadline.
+          bool retrying = false;
+          ModuleFetchResult result;
+          try {
+            ModuleFetchOutcome outcome = ReadModuleFetchOutcome(data, response, error);
+            int status = outcome.status;
+            std::string contentType = std::move(outcome.contentType);
+            std::string body = std::move(outcome.body);
 
-        // Transport error → one retry while the enclosing load's budget
-        // can still fit the delay — the same single-retry policy the
-        // sync path applies, without blocking any thread. The retry's
-        // own request clamps to whatever remains when it fires.
-        const bool retryFitsDeadline =
-            fetchDeadline <= 0 ||
-            fetchDeadline - CFAbsoluteTimeGetCurrent() > kModuleFetchRetryDelaySeconds;
-        if (error != nil && attempt == 0 && retryFitsDeadline) {
-          TNS_DEBUG(Esm, "[http-loader][fetch-async] retrying %s after transport error: %s",
-                    urlCopy.c_str(),
-                    (error.localizedDescription ?: @"<no description>").UTF8String);
-          dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                       (int64_t)(kModuleFetchRetryDelaySeconds * NSEC_PER_SEC)),
-                         dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                           PerformModuleFetchAsyncAttempt(urlCopy, 1, fetchDeadline,
-                                                          completionHeap);
-                         });
-          // Set only once the retry is actually queued: it now owns the
-          // completion, and this attempt must not settle it too.
-          retrying = true;
-        } else {
-          ClassifyModuleResponse(urlCopy, error == nil, status, contentType, body, result);
+            // Transport error → one retry while the enclosing load's budget
+            // can still fit the delay — the same single-retry policy the
+            // sync path applies, without blocking any thread. The retry's
+            // own request clamps to whatever remains when it fires.
+            const bool retryFitsDeadline =
+                fetchDeadline <= 0 ||
+                fetchDeadline - CFAbsoluteTimeGetCurrent() > kModuleFetchRetryDelaySeconds;
+            if (error != nil && attempt == 0 && retryFitsDeadline) {
+              TNS_DEBUG(Esm, "[http-loader][fetch-async] retrying %s after transport error: %s",
+                        urlCopy.c_str(),
+                        (error.localizedDescription ?: @"<no description>").UTF8String);
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                           (int64_t)(kModuleFetchRetryDelaySeconds * NSEC_PER_SEC)),
+                             dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                               PerformModuleFetchAsyncAttempt(urlCopy, 1, fetchDeadline,
+                                                              completionHeap);
+                             });
+              // Set only once the retry is actually queued: it now owns the
+              // completion, and this attempt must not settle it too.
+              retrying = true;
+            } else {
+              ClassifyModuleResponse(urlCopy, error == nil, status, contentType, body, result);
 
-          if (!result.ok) {
-            TNS_DEBUG(Esm, "[http-loader][fetch-async][reject] attempt=%d %s", attempt,
-                      result.failureReason.c_str());
-          } else if (tns::LogCategoryEnabled(tns::LogCategory::Fetch)) {
-            const uint64_t endUs = (uint64_t)(CFAbsoluteTimeGetCurrent() * 1000.0 * 1000.0);
-            const uint64_t ms = endUs > startUs ? (endUs - startUs) / 1000ull : 0ull;
-            TNS_DEBUG(Fetch, "[http-loader][fetch][async] %s bytes=%lu ms=%llu", urlCopy.c_str(),
-                      (unsigned long)result.body.size(), (unsigned long long)ms);
+              if (!result.ok) {
+                TNS_DEBUG(Esm, "[http-loader][fetch-async][reject] attempt=%d %s", attempt,
+                          result.failureReason.c_str());
+              } else if (tns::LogCategoryEnabled(tns::LogCategory::Fetch)) {
+                const uint64_t endUs = (uint64_t)(CFAbsoluteTimeGetCurrent() * 1000.0 * 1000.0);
+                const uint64_t ms = endUs > startUs ? (endUs - startUs) / 1000ull : 0ull;
+                TNS_DEBUG(Fetch, "[http-loader][fetch][async] %s bytes=%lu ms=%llu",
+                          urlCopy.c_str(), (unsigned long)result.body.size(),
+                          (unsigned long long)ms);
+              }
+            }
+          } catch (...) {
+            if (retrying) {
+              // The retry owns the completion and will settle it; nothing to
+              // report from here.
+              return;
+            }
+            result = ModuleFetchResult();
+            result.failureReason =
+                "HTTP import failed: " + urlCopy + " (internal error handling the response)";
           }
-        }
-      } catch (...) {
-        if (retrying) {
-          // The retry owns the completion and will settle it; nothing to
-          // report from here.
-          return;
-        }
-        result = ModuleFetchResult();
-        result.failureReason =
-            "HTTP import failed: " + urlCopy + " (internal error handling the response)";
-      }
 
-      if (retrying) {
-        return;
-      }
-      // Guarded for the same reason: the completion posts to the
-      // isolate's loop, and a throw on the way out would cross the
-      // ObjC boundary instead of failing the load.
-      try {
-        (*completionHeap)(std::move(result));
-      } catch (...) {
-        Log(@"NativeScript: module fetch completion threw for %s", urlCopy.c_str());
-      }
-      delete completionHeap;
-    });
+          if (retrying) {
+            return;
+          }
+          // Guarded for the same reason: the completion posts to the
+          // isolate's loop, and a throw on the way out would cross the
+          // ObjC boundary instead of failing the load.
+          try {
+            (*completionHeap)(std::move(result));
+          } catch (...) {
+            Log(@"NativeScript: module fetch completion threw for %s", urlCopy.c_str());
+          }
+          delete completionHeap;
+        });
   }
 }
 
