@@ -404,7 +404,10 @@ class Domain {
     const waiting = [done];
     MapPrototypeSet(this.#initializing, session, waiting);
     const settled = () => {
-      MapPrototypeDelete(this.#initializing, session);
+      // Not a newer one: the client may have disabled and enabled it again.
+      if (MapPrototypeGet(this.#initializing, session) === waiting) {
+        MapPrototypeDelete(this.#initializing, session);
+      }
       for (let i = 0; i < waiting.length; i++) {
         waiting[i]();
       }
