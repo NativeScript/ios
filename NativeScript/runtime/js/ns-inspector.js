@@ -248,8 +248,9 @@ function replyError(session, id, error) {
   if (isProtocolError) {
     try {
       // `code` is writable, so it may no longer be an integer.
-      if (NumberIsInteger(error.code)) {
-        code = error.code;
+      const candidate = error.code;
+      if (NumberIsInteger(candidate)) {
+        code = candidate;
       }
     } catch {
       // Keep the default.
@@ -275,7 +276,12 @@ function whenSettled(value, onResult, onError) {
     onResult(value);
     return;
   }
-  PromisePrototypeThen(PromiseResolve(value), onResult, onError);
+  try {
+    // Reads `constructor`, which may be a getter that throws.
+    PromisePrototypeThen(PromiseResolve(value), onResult, onError);
+  } catch (error) {
+    onError(error);
+  }
 }
 
 class Domain {
