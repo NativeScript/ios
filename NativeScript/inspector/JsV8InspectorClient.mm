@@ -942,7 +942,7 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
     }
 
     Local<Value> result;
-    std::string thrownMessage;
+    std::optional<std::string> thrownMessage;
     success = this->CallDomainHandlerFunction(context, domainMethodFunc, argObject, domainDebugger,
                                               result, thrownMessage);
     if (enabling) {
@@ -978,9 +978,9 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
 
     // The handler owns the command, so V8, which does not know the domain,
     // must not answer it instead.
-    if (!thrownMessage.empty()) {
+    if (thrownMessage.has_value()) {
       json error = {{"id", json_message["id"]},
-                    {"error", {{"code", -32000}, {"message", thrownMessage}}}};
+                    {"error", {{"code", -32000}, {"message", *thrownMessage}}}};
       this->SendRawToConnection(connectionId, error.dump());
       return;
     }
@@ -1442,7 +1442,7 @@ bool JsV8InspectorClient::CallDomainHandlerFunction(Local<Context> context,
                                                     const Local<Object>& arg,
                                                     Local<Object>& domainDebugger,
                                                     Local<Value>& result,
-                                                    std::string& thrownMessage) {
+                                                    std::optional<std::string>& thrownMessage) {
   if (domainMethodFunc.IsEmpty() || !domainMethodFunc->IsFunction()) {
     return false;
   }
@@ -1488,8 +1488,8 @@ bool JsV8InspectorClient::CallDomainHandlerFunction(Local<Context> context,
       } else if (exception->ToString(context).ToLocal(&message)) {
         thrownMessage = tns::ToString(isolate, message);
       }
-      if (thrownMessage.empty()) {
-        thrownMessage = "Internal error";
+      if (!thrownMessage.has_value()) {
+        thrownMessage = std::string();
       }
     }
 
