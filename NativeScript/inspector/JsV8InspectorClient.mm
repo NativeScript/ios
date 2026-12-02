@@ -931,11 +931,11 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
     bool hasHandler = !domainMethodFunc.IsEmpty() && domainMethodFunc->IsFunction();
 
     if (hasHandler && command == "disable") {
-      // Neither may a later registerDomain of the name find it enabled.
-      this->rememberedEnables_[domain].erase(connectionId);
       auto& enablers = this->jsDomainEnablers_[domain];
       enablers.erase(connectionId);
       if (!enablers.empty()) {
+        // Neither may a later registerDomain of the name find it enabled.
+        this->rememberedEnables_[domain].erase(connectionId);
         json response = {{"id", json_message["id"]}, {"result", json::object()}};
         this->SendRawToConnection(connectionId, response.dump());
         return;
@@ -981,6 +981,9 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
     }
 
     if (success) {
+      if (hasHandler && command == "disable") {
+        this->rememberedEnables_[domain].erase(connectionId);
+      }
       auto returnString =
           GetReturnMessageFromDomainHandlerResult(result, json_message["id"]);
 
