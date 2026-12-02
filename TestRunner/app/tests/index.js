@@ -170,6 +170,9 @@ require("./URLPattern");
 // HTTP ESM Loader tests
 require("./HttpEsmLoaderTests");
 
+// What import() settles with, per importer kind and specifier shape
+require("./DynamicImportTests");
+
 // Remote Module Security tests
 require("./RemoteModuleSecurityTests");
 
