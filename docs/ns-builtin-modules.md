@@ -995,8 +995,7 @@ lowercase host, no default port).
 An import-map entry is never refused — it is explicit configuration, so it may
 point an HTTP module at a `~/` path — though a relative or root-relative target
 still resolves against the importer's URL. A specifier with any other URL
-scheme (`data:`, `file:/x`) is never looked up on disk, and `import()` of a
-`blob:nativescript/…` URL loads from the blob store. A refused specifier fails
+scheme (`data:`, `file:/x`) is never looked up on disk. A refused specifier fails
 before anything is fetched or read from disk, with an `Error` whose message
 names the specifier, the importer and what to use instead;
 `createRequire(<file path>)` is the explicit way for an HTTP module to reach
@@ -1006,9 +1005,19 @@ From a file module, `import 'pkg?x'` and `import('pkg?x')` both look `pkg?x`
 up in the import map, exactly as written: an entry for `pkg` does not match it,
 while a `pkg/` prefix entry matches `pkg/x.js?v=1`. A query or fragment is
 dropped only when a file path is derived, so `./x.js?v=1` and `./x.js#f` load
-`x.js`. An import-map target should not itself be a key of the map: a file
-module's `import()` may look a target up a second time (an HTTP module's
-follows one entry, as its static import does).
+`x.js`.
+
+`import()` resolves its specifier once, by the same rules and against the same
+importer as a static import from the module that calls it, so the import map is
+applied once: an entry's target is never looked up in the map again, and a
+`./x` or `../x` that names no file is reported as written
+(`Cannot find module './x' (tried <path>)`), as a static import reports it.
+
+`import()` of a `blob:` URL loads from the blob store, from any importer. The
+store is looked up the way the File API resolves a blob URL: without the
+fragment and with the query, so `blobUrl + '#f'` loads the blob and
+`blobUrl + '?x'` rejects with `Blob not found`. A static import of a `blob:`
+URL does not resolve.
 
 ### The `require()` specifier
 
