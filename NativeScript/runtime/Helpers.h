@@ -461,9 +461,8 @@ static inline void TNS_WriteOsLogEntry(os_log_t log, os_log_type_t type, std::st
                    second.data());
 }
 
-static inline void TNS_WriteToOsLog(const char* message, os_log_type_t type = OS_LOG_TYPE_DEFAULT,
+static inline void TNS_WriteToOsLog(std::string_view text, os_log_type_t type = OS_LOG_TYPE_DEFAULT,
                                     std::string_view prefix = "", os_log_t log = OS_LOG_DEFAULT) {
-  std::string_view text(message);
   if (prefix.size() + text.size() <= kMaxLogChunkBytes) {
     TNS_WriteOsLogEntry(log, type, prefix, text);
   } else if (LogFormat() >= 1) {
