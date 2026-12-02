@@ -158,6 +158,10 @@ void WorkerInspectorClient::HandleIncoming(const InspectorQueue::Item& item) {
   sessions_->Connect(inspector_.get(), item.connectionId);
   sessions_->Dispatch(item.connectionId, item.method, item.message);
 
+  // Not while paused; see JsV8InspectorClient::DispatchFrontendMessage.
+  if (runningPauseLoop_) {
+    return;
+  }
   Isolate::Scope isolate_scope(isolate_);
   HandleScope handle_scope(isolate_);
   isolate_->PerformMicrotaskCheckpoint();

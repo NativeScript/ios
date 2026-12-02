@@ -994,8 +994,11 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
     this->StopHolding(connectionId, true);
   }
 
-  // TODO: check why this is needed (it should trigger automatically when script depth is 0)
-  isolate->PerformMicrotaskCheckpoint();
+  // Runs what the command queued. Not while paused, as in Chrome: it would
+  // also run the app's own promise callbacks in the middle of paused JS.
+  if (!runningPauseLoop_) {
+    isolate->PerformMicrotaskCheckpoint();
+  }
 }
 
 void JsV8InspectorClient::HandleLoadNetworkResource(uint64_t connectionId, int msgId,
