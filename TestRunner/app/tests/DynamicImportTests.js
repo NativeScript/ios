@@ -45,6 +45,10 @@ describe("import() resolution table", function () {
         if ("default" in ns && ns.default && typeof ns.default === "object" && "name" in ns.default) {
             return "default.name=" + ns.default.name;
         }
+        // ns:module's member list differs between Debug and Release.
+        if ("createRequire" in ns) {
+            return "createRequire=" + typeof ns.createRequire;
+        }
         return "keys=" + Object.keys(ns).sort().slice(0, 3).join(",");
     }
 
@@ -141,7 +145,7 @@ describe("import() resolution table", function () {
         ["esm", "file:///app/tests/esm/import-pin/leaf.mjs", "ok:leaf"],
         ["esm", function () { return "file://" + __dirname + "/esm/import-pin/leaf.mjs"; }, "rejected:Error:Cannot find module 'file://<app>/tests/esm/import-pin/leaf.mjs' (tried <app><app>/tests/esm/import-pin/leaf.mjs)"],
         ["esm", "./data.json", "ok:default.name=json"],
-        ["esm", "ns:module", "ok:keys=canonicalizeHttpUrlKey,configureLoader,createPumpingRequire"],
+        ["esm", "ns:module", "ok:createRequire=function"],
         ["esm", "node:url", "ok:keys=URL,URLSearchParams,default"],
         ["esm", "ns:import-pin-missing", "rejected:Error:No such built-in module: ns:import-pin-missing"],
         ["esm", function () { return blobUrl; }, "ok:blob"],
@@ -172,7 +176,7 @@ describe("import() resolution table", function () {
         ["cjs", "/tests/esm/import-pin/leaf.mjs", "ok:leaf"],
         ["cjs", "file:///app/tests/esm/import-pin/leaf.mjs", "ok:leaf"],
         ["cjs", "./data.json", "ok:default.name=json"],
-        ["cjs", "ns:module", "ok:keys=canonicalizeHttpUrlKey,configureLoader,createPumpingRequire"],
+        ["cjs", "ns:module", "ok:createRequire=function"],
         ["cjs", function () { return blobUrl; }, "ok:blob"],
         ["cjs", function () { return blobUrl + "?x"; }, "rejected:Error:Blob not found: <blob>?x"],
         ["cjs", function () { return blobUrl + "#f"; }, "ok:blob"],
@@ -187,7 +191,7 @@ describe("import() resolution table", function () {
         ["newFunction", "~/tests/esm/import-pin/leaf.mjs", "ok:leaf"],
         ["newFunction", "/tests/esm/import-pin/leaf.mjs", "ok:leaf"],
         ["newFunction", "file:///app/tests/esm/import-pin/leaf.mjs", "ok:leaf"],
-        ["newFunction", "ns:module", "ok:keys=canonicalizeHttpUrlKey,configureLoader,createPumpingRequire"],
+        ["newFunction", "ns:module", "ok:createRequire=function"],
         ["newFunction", function () { return blobUrl + "#f"; }, "ok:blob"],
 
         ["indirectEval", "./leaf.mjs", "rejected:Error:Cannot find module './leaf.mjs' (tried <app>/tests/leaf.mjs)"],
@@ -208,7 +212,7 @@ describe("import() resolution table", function () {
         ["http", "file:///app/tests/esm/import-pin/data.json", "ok:default.name=json"],
         ["http", "file:///app/tests/esm/import-pin/missing.mjs", "rejected:Error:Cannot find module 'file:///app/tests/esm/import-pin/missing.mjs' (tried <app>/app/tests/esm/import-pin/missing.mjs)"],
         ["http", "file:///app/tests/esm/import-pin/throws.mjs", "rejected:TypeError:import-pin evaluation error"],
-        ["http", "ns:module", "ok:keys=canonicalizeHttpUrlKey,configureLoader,createPumpingRequire"],
+        ["http", "ns:module", "ok:createRequire=function"],
         ["http", function () { return blobUrl; }, "ok:blob"],
         ["http", function () { return blobUrl + "?x"; }, "rejected:Error:Blob not found: <blob>?x"],
         ["http", function () { return blobUrl + "#f"; }, "ok:blob"],
