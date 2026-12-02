@@ -3021,4 +3021,98 @@ describe("invalid module specifiers", function () {
     });
 });
 
+// The loader's HTTP cache lives on disk and outlives the app process, so every
+// spec here keys its modules with a value unique to this run.
+describe("HTTP module cache", function () {
+    var nsModule = require("ns:module");
+    var originalTimeout;
+    var statsNonce = 0;
+
+    beforeEach(function () {
+        originalTimeout = jasmine.DEFAULT_TIMEOUT_INTERVAL;
+        jasmine.DEFAULT_TIMEOUT_INTERVAL = 30000;
+    });
+    afterEach(function () {
+        jasmine.DEFAULT_TIMEOUT_INTERVAL = originalTimeout;
+    });
+
+    function hostOrigin() {
+        try {
+            var reportUrl = NSProcessInfo.processInfo.environment.objectForKey("REPORT_BASEURL");
+            return reportUrl ? new URL(String(reportUrl)).origin : null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function uniqueKey(label) {
+        return label + "-" + Date.now() + "-" + Math.floor(Math.random() * 1e9);
+    }
+
+    function formatError(error) {
+        return String((error && error.message) || error);
+    }
+
+    // How many requests for `target` (path plus query) reached the server.
+    function requestCount(origin, target) {
+        statsNonce++;
+        return import(origin + "/esm/request-stats.json?target=" + encodeURIComponent(target) +
+                      "&n=" + statsNonce).then(function (m) {
+            return m.default.count;
+        });
+    }
+
+    function requestCounts(origin, targets) {
+        return Promise.all(targets.map(function (target) {
+            return requestCount(origin, target);
+        }));
+    }
+
+    describe("the synchronous fallback", function () {
+        // The entry's dependencies fail in the graph walk (503) and are then
+        // fetched by the resolver's synchronous fallback (200, immutable).
+        function fallbackGraph(origin, key) {
+            var query = "?k=" + key + "&cache=immutable";
+            return {
+                entry: origin + "/esm/fallback/entry.mjs" + query,
+                deps: ["dep-a.mjs", "dep-a2.mjs", "dep-b.mjs"].map(function (name) {
+                    return "/esm/fallback/" + name + query;
+                }),
+            };
+        }
+
+        it("stores what it fetches in the cache the graph walk reads", function (done) {
+            var origin = hostOrigin();
+            if (!origin) {
+                pending("REPORT_BASEURL not set; skipping host HTTP tests");
+                done();
+                return;
+            }
+            var graph = fallbackGraph(origin, uniqueKey("sync-shared"));
+            import(graph.entry).then(function (mod) {
+                expect([mod.a, mod.b]).toEqual(["a", "b"]);
+                return requestCounts(origin, graph.deps);
+            }).then(function (counts) {
+                // dep-a and dep-b: the walk's 503, then the fallback's 200.
+                // dep-a2: the fallback's request only.
+                expect(counts).toEqual([2, 1, 2]);
+                nsModule.invalidateModules([graph.entry].concat(graph.deps.map(function (dep) {
+                    return origin + dep;
+                })));
+                return import(graph.entry);
+            }).then(function (mod) {
+                expect([mod.a, mod.b]).toEqual(["a", "b"]);
+                return requestCounts(origin, graph.deps);
+            }).then(function (counts) {
+                // The walk found the fallback's responses in its cache.
+                expect(counts).toEqual([2, 1, 2]);
+                done();
+            }).catch(function (error) {
+                expect("rejected: " + formatError(error)).toBe("resolved");
+                done();
+            });
+        });
+    });
+});
+
 console.log("HTTP ESM Loader tests loaded");

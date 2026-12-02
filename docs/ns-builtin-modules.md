@@ -1365,14 +1365,13 @@ deadline < boot backstop. The local entry's short yield is one second with
 full deadline, throws on expiry, and does slice the runloop, because the tooling
 driving it needs the rejection reason synchronously.
 
-The async module fetch uses an ephemeral `NSURLSession` (no persistent cookies
-or credentials) with an on-disk `NSURLCache` of its own, in
+Module fetches use an ephemeral `NSURLSession` (no persistent cookies or
+credentials) with an on-disk `NSURLCache` of its own, in
 `Library/Caches/ns-module-http-cache` (8 MB memory, 256 MB disk); the loader
-never replaces or resizes the app's shared `NSURLCache`. Requests use the default
-protocol cache policy. The synchronous fallback (`NSURLConnection`) goes
-through the shared cache with the same policy. To make every module fetch go
-to the origin instead, set the session's `URLCache` to `nil` and give the
-request `NSURLRequestReloadIgnoringLocalAndRemoteCacheData`.
+never reads, replaces or resizes the app's shared `NSURLCache`. Requests use
+the default protocol cache policy. The synchronous fallback issues its request
+on the same session and blocks for at most the request timeout plus five
+seconds per attempt.
 
 Type declarations for the `ns:` modules live in `types/` — one `.d.ts` per
 module, referenced from `types/index.d.ts`. The `node:` shims are deliberately

@@ -8,8 +8,7 @@ typealias ModuleTestServerInput = (@escaping (Data) -> Void) -> Void
 /// Minimal loopback HTTP/1.1 server for the runtime test suite, built on
 /// Network.framework so request handling rides ordinary GCD instead of a
 /// vendored selector event loop. It exists to answer exactly two clients —
-/// the runtime's module loader (NSURLSession + the synchronous NSURLConnection
-/// fallback) and the Jasmine reporter — so the HTTP surface is deliberately
+/// the runtime's module loader and the Jasmine reporter — so the HTTP surface is deliberately
 /// small: one request per connection, full body buffered before dispatch,
 /// `Connection: close` on every response.
 ///

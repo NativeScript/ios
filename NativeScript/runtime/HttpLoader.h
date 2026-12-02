@@ -84,7 +84,9 @@ struct ModuleFetchResult {
 
 // Synchronous module fetch with one retry on transport error — the fallback
 // path for anything the async module-graph walk missed. Blocks the calling
-// thread. Returns `result.ok`.
+// thread, for at most a few seconds past the request timeout per attempt: a
+// response that has not arrived by then fails the fetch. Goes through the same
+// session and HTTP cache as FetchModuleBodyAsync. Returns `result.ok`.
 bool HttpFetchModule(const std::string& url, ModuleFetchResult& result);
 
 // Asynchronous single-URL module fetch — the I/O primitive behind the

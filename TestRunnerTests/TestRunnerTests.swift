@@ -251,6 +251,54 @@ class TestRunnerTests: XCTestCase {
                     return
                 }
 
+                // ── Synchronous-fallback routes ──
+                // `…/entry.mjs` statically imports `dep-a.mjs` and `dep-b.mjs`,
+                // and `dep-a.mjs` imports `dep-a2.mjs`. `dep-a.mjs` and
+                // `dep-b.mjs` answer their first request with 503 and later ones
+                // with the module, so the graph walk's fetch fails and the
+                // resolver's synchronous fallback fetches them. The walk never
+                // sees `dep-a2.mjs`, so the fallback fetches it too, first time
+                // round. `cache` sets the 200's Cache-Control.
+                if path.hasPrefix("/esm/fallback/") {
+                    var cacheControl = "no-cache"
+                    for pair in query.split(separator: "&") where pair.hasPrefix("cache=") {
+                        if pair.dropFirst("cache=".count) == "immutable" {
+                            cacheControl = "max-age=31536000, immutable"
+                        }
+                    }
+                    let name = path.dropFirst("/esm/fallback/".count)
+                    let target = query.isEmpty ? path : "\(path)?\(query)"
+                    if (name == "dep-a.mjs" || name == "dep-b.mjs") &&
+                        self.requestCounts[target] == 1 {
+                        startResponse("503 Service Unavailable", [
+                            ("Content-Type", "text/plain; charset=utf-8"),
+                            ("Cache-Control", "no-store"),
+                        ])
+                        sendBody(Data("try again".utf8))
+                        return
+                    }
+                    let q = query.isEmpty ? "" : "?\(query)"
+                    let body: String
+                    switch name {
+                    case "entry.mjs":
+                        body = "export { a } from \"./dep-a.mjs\(q)\";\n" +
+                               "export { b } from \"./dep-b.mjs\(q)\";\n"
+                    case "dep-a.mjs":
+                        body = "export { a2 } from \"./dep-a2.mjs\(q)\";\n" +
+                               "export const a = \"a\";\n"
+                    default:
+                        let id = name.replacingOccurrences(of: "dep-", with: "")
+                            .replacingOccurrences(of: ".mjs", with: "")
+                        body = "export const \(id) = \"\(id)\";\n"
+                    }
+                    startResponse("200 OK", [
+                        ("Content-Type", "application/javascript; charset=utf-8"),
+                        ("Cache-Control", cacheControl),
+                    ])
+                    sendBody(body.data(using: .utf8) ?? Data())
+                    return
+                }
+
                 if path == "/esm/syntax-error.mjs" {
                     // Deliberately unparseable: pins that the loader surfaces
                     // V8's real compile error instead of a generic failure.
