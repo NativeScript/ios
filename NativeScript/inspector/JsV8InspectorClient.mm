@@ -14,6 +14,7 @@
 
 #include "Caches.h"
 #include "Helpers.h"
+#include "HttpLoader.h"
 #include "InspectorServer.h"
 #include "JsV8InspectorClient.h"
 #include "ModuleUrl.h"
@@ -212,6 +213,18 @@ bool GetInt32(const json& value, long long& out) {
   }
   out = static_cast<long long>(number);
   return true;
+}
+
+// Network.setCacheDisabled's required boolean `cacheDisabled`, if present.
+std::optional<bool> SetCacheDisabledParam(const json& message) {
+  if (!message.is_object() || !message.contains("params") || !message["params"].is_object()) {
+    return std::nullopt;
+  }
+  const json& params = message["params"];
+  if (!params.contains("cacheDisabled") || !params["cacheDisabled"].is_boolean()) {
+    return std::nullopt;
+  }
+  return params["cacheDisabled"].get<bool>();
 }
 }  // namespace
 
@@ -419,6 +432,9 @@ void JsV8InspectorClient::onFrontendDisconnected(uint64_t connectionId) {
     }
   }
 
+  // Its Network.setCacheDisabled lasts only as long as the connection.
+  tns::SetModuleHttpCacheDisabledByInspector(connectionId, false);
+
   // Free the process-global trace controller for other frontends.
   {
     std::lock_guard<std::mutex> lock(this->tracingMutex_);
@@ -496,6 +512,33 @@ void JsV8InspectorClient::onFrontendMessageReceived(uint64_t connectionId,
       this->HandleIOClose(connectionId, static_cast<int>(msgId), handle, sessionId);
     }
     return;
+  }
+
+  // The module HTTP cache is process-wide, so these take effect here, from
+  // any session and while any isolate is paused. A main-session message then
+  // goes on to the JS Network domain handler as usual, which answers it;
+  // DispatchFrontendMessage answers it when there is none. Worker sessions
+  // have no JS domain handlers, so they are answered here. A sessionId that
+  // names no worker of this frontend changes nothing and is left to
+  // RouteToWorker's "Session not found".
+  if ((method == "Network.setCacheDisabled" || method == "Network.clearBrowserCache") &&
+      (sessionId.empty() || this->HasWorkerSession(connectionId, sessionId))) {
+    const std::optional<bool> cacheDisabled = SetCacheDisabledParam(parsed);
+    const bool valid = method == "Network.clearBrowserCache" || cacheDisabled.has_value();
+    if (method == "Network.clearBrowserCache") {
+      tns::ClearModuleHttpCache();
+    } else if (valid) {
+      tns::SetModuleHttpCacheDisabledByInspector(connectionId, *cacheDisabled);
+    }
+    if (!sessionId.empty()) {
+      if (msgId >= 0) {
+        json reply = valid ? json{{"id", msgId}, {"result", json::object()}}
+                           : json{{"id", msgId},
+                                  {"error", {{"code", -32602}, {"message", "Invalid parameters"}}}};
+        this->SendRawToConnection(connectionId, WithSessionId(reply, sessionId).dump());
+      }
+      return;
+    }
   }
 
   // The Tracing domain never touches the isolate, so it is answered here
@@ -683,6 +726,11 @@ void JsV8InspectorClient::HandleQueued(const InspectorQueue::Item& item) {
       this->DispatchFrontendMessage(item.connectionId, item.message);
       break;
   }
+}
+
+bool JsV8InspectorClient::HasWorkerSession(uint64_t connectionId, const std::string& sessionId) {
+  std::lock_guard<std::mutex> lock(this->workerTargetsMutex_);
+  return this->targetStates_.count(connectionId) != 0 && this->workerTargets_.count(sessionId) != 0;
 }
 
 void JsV8InspectorClient::RouteToWorker(uint64_t connectionId, const std::string& sessionId,
@@ -984,6 +1032,21 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
       this->SendRawToConnection(connectionId, error.dump());
       return;
     }
+  }
+
+  // Applied in onFrontendMessageReceived. V8 does not know the Network domain
+  // and would answer method-not-found.
+  if (method == "Network.setCacheDisabled" || method == "Network.clearBrowserCache") {
+    if (!json_message.contains("id")) {
+      return;
+    }
+    const bool valid =
+        method == "Network.clearBrowserCache" || SetCacheDisabledParam(json_message).has_value();
+    json reply = valid ? json{{"id", json_message["id"]}, {"result", json::object()}}
+                       : json{{"id", json_message["id"]},
+                              {"error", {{"code", -32602}, {"message", "Invalid parameters"}}}};
+    this->SendRawToConnection(connectionId, reply.dump());
+    return;
   }
 
   // if no handler handled the message successfully, fall-through to the default V8 implementation
