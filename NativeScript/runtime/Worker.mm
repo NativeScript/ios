@@ -405,10 +405,7 @@ void Worker::ConstructorCallback(const FunctionCallbackInfo<Value>& info) {
         }
         workerPath = resolved.href;
       } else if (!callerScript.empty()) {
-        const std::string filePrefix = "file://";
-        if (callerScript.rfind(filePrefix, 0) == 0) {
-          callerScript = callerScript.substr(filePrefix.size());
-        }
+        callerScript = FileModulePath(callerScript);
         // Script origins are relative to the app bundle root (BaseDir)
         if (!callerScript.empty() && callerScript[0] == '/' &&
             callerScript.rfind(RuntimeConfig.BaseDir, 0) != 0) {

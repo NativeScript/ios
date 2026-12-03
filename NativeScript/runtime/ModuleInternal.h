@@ -79,9 +79,12 @@ class ModuleInternal {
   // On compile failure the exception is left pending on the isolate (or a
   // NativeScriptException is thrown for setup failures) and the result is
   // empty. This is the resolver's file loader: the resolver must only ever
-  // hand V8 a compiled module — evaluation order belongs to V8.
+  // hand V8 a compiled module — evaluation order belongs to V8. `query` is
+  // the module key's query: it is part of the reported URL (script origin,
+  // import.meta.url), never of the file read or of the code cache's name.
   static v8::MaybeLocal<v8::Module> CompileFileEsModule(
-      v8::Isolate* isolate, const std::string& path);
+      v8::Isolate* isolate, const std::string& path,
+      const std::string& query = std::string());
   // The entry module's still-pending evaluation promise, or empty when
   // evaluation has settled (classic scripts settle synchronously and always
   // return empty). Callers use this after RunModule to observe a top-level

@@ -278,6 +278,12 @@ struct ModuleLoaderState {
   // stale ones lazily, so staleness is tolerated, never trusted.
   robin_hood::unordered_map<int, std::vector<std::string>> keysByModuleHash;
 
+  // The file each registered file module was read from, by registry key. A
+  // key is the path plus the query it was imported with, and a path may itself
+  // contain '?', so the split is recorded where it is known rather than parsed
+  // back out of the key.
+  robin_hood::unordered_map<std::string, std::string> filePathByKey;
+
   // require(esm) facades, keyed by the TARGET module's identity hash — same
   // bucket-plus-handle-compare shape as keysByModuleHash. Repeated require()
   // of one ES module must hand back the identical exports object, and a facade
@@ -441,7 +447,28 @@ void SetRegisteredModule(ModuleLoaderState& state, v8::Isolate* isolate, const s
   state.registry[key].Reset(isolate, mod);
   IndexRegisteredModule(state, key, mod);
 }
+
+void SetRegisteredFileModule(ModuleLoaderState& state, v8::Isolate* isolate, const std::string& key,
+                             const std::string& filePath, v8::Local<v8::Module> mod) {
+  SetRegisteredModule(state, isolate, key, mod);
+  state.filePathByKey[key] = filePath;
+}
 }  // namespace
+
+std::string ModuleFilePathForKey(v8::Isolate* isolate, const std::string& key) {
+  auto* state = isolate != nullptr ? ModuleLoaderStateFor(isolate) : nullptr;
+  if (state != nullptr) {
+    auto it = state->filePathByKey.find(key);
+    if (it != state->filePathByKey.end()) {
+      return it->second;
+    }
+  }
+  return FileModulePath(key);
+}
+
+static std::string FilePathForModuleKey(const std::string& key) {
+  return ModuleFilePathForKey(v8::Isolate::GetCurrent(), key);
+}
 
 v8::MaybeLocal<v8::Module> GetOrCreateRequireFacade(v8::Isolate* isolate,
                                                     v8::Local<v8::Context> context,
@@ -515,12 +542,15 @@ v8::MaybeLocal<v8::Module> GetOrCreateRequireFacade(v8::Isolate* isolate,
 }
 
 void IndexModuleForIsolate(v8::Isolate* isolate, const std::string& canonicalKey,
-                           v8::Local<v8::Module> mod) {
+                           v8::Local<v8::Module> mod, const std::string& filePath) {
   auto* state = ModuleLoaderStateFor(isolate);
   if (state == nullptr) {
     return;
   }
   IndexRegisteredModule(*state, canonicalKey, mod);
+  if (!filePath.empty()) {
+    state->filePathByKey[canonicalKey] = filePath;
+  }
 }
 
 // Turn a value JS handed us into a real v8::Promise.
@@ -782,7 +812,7 @@ static std::string CanonicalizeRegistryKey(const std::string& key) {
     registryKey = CanonicalizeNormalizedHttpUrlKey(httpUrl);
     classification = "http";
   } else if (StartsWith(key, "file://")) {
-    registryKey = NormalizePath(FileURLToPath(key));
+    registryKey = NormalizePath(FileURLToPath(key)) + ModuleQuery(key);
     classification = "file-url";
   } else if (StartsWith(key, "blob:")) {
     registryKey = key;
@@ -798,7 +828,17 @@ static std::string CanonicalizeRegistryKey(const std::string& key) {
       classification = "custom-scheme";
       traceEvenWithoutChange = true;
     } else {
-      registryKey = NormalizePath(key);
+      // Standardizing must not reach the query: its dot segments and
+      // slashes are not path syntax. A registered key is already canonical,
+      // and its path may itself contain '?'.
+      v8::Isolate* isolate = v8::Isolate::GetCurrent();
+      auto* state = isolate != nullptr ? ModuleLoaderStateFor(isolate) : nullptr;
+      if (state != nullptr && state->filePathByKey.count(key) != 0) {
+        registryKey = key;
+      } else {
+        const std::string path = FileModulePath(key);
+        registryKey = NormalizePath(path) + key.substr(path.size());
+      }
     }
   }
 
@@ -1145,15 +1185,18 @@ static std::string LookupInEntries(const ImportMapEntries& entries, const std::s
 //
 // A scope key matches as a plain prefix of `referrerKey`, the importing
 // module's canonical registry key: an absolute http(s) URL for a served
-// module, or a canonical absolute path for a file. That key is this runtime's
-// analogue of the web's resolved referrer URL, which is what scope prefixes
-// match there. Ending a scope key with '/' keeps it on a directory boundary,
-// exactly as on the web.
-static std::string LookupImportMap(const std::string& specifier, const std::string& referrerKey) {
+// module, or a canonical absolute path for a file — without the query a file
+// module's key may carry, so a scope matches every instance of one file alike.
+// That key is this runtime's analogue of the web's resolved referrer URL,
+// which is what scope prefixes match there. Ending a scope key with '/' keeps
+// it on a directory boundary, exactly as on the web.
+static std::string LookupImportMap(const std::string& specifier, const std::string& importerKey) {
   const LoaderVocabulary* vocabulary = VocabularyForCurrentIsolate();
   if (vocabulary == nullptr) {
     return "";
   }
+  const std::string importerPath = FilePathForModuleKey(importerKey);
+  const std::string& referrerKey = importerPath.empty() ? importerKey : importerPath;
   for (const auto& scope : vocabulary->importMap.scopes) {
     const std::string& prefix = scope.first;
     if (referrerKey.size() < prefix.size() || referrerKey.compare(0, prefix.size(), prefix) != 0) {
@@ -1566,11 +1609,16 @@ struct ModuleResolution {
     kBuiltin,     // ns:/node: — served from the builtin registry
     kHttp,        // absolute http(s) URL
     kFile,        // absolute filesystem path, confirmed to be a regular file
+    kBlob,        // blob: URL — only import() serves it, from the blob store
   };
 
   Kind kind = Kind::kUnresolved;
-  std::string url;        // kHttp
-  std::string path;       // kFile
+  std::string url;        // kHttp; kBlob without its fragment
+  std::string path;       // kFile: what is read, probed and code-cached
+  // kFile: the module's identity — the canonical path plus the specifier's
+  // query (ModuleQuery), so one file imported with two queries is two modules.
+  std::string key;
+  std::string query;      // kFile: the query `key` carries, '?' included
   std::string specifier;  // the specifier after import-map rewriting
   std::string attempted;  // kUnresolved: the last candidate tried
   // kUnresolved: non-empty when a rule forbids the specifier outright. It is
@@ -1718,6 +1766,21 @@ static ModuleResolution ResolveSpecifierToPath(
 
   result.specifier = spec;
 
+  // An import-map target may name a builtin; it is not looked up in the map
+  // again, as no target is.
+  if (mappedByImportMap && NsBuiltinModules::IsBuiltinScheme(spec)) {
+    result.kind = ModuleResolution::Kind::kBuiltin;
+    return result;
+  }
+
+  const std::string blobUrl = BlobStoreUrl(spec);
+  if (!blobUrl.empty()) {
+    result.kind = ModuleResolution::Kind::kBlob;
+    result.url = blobUrl;
+    result.attempted = blobUrl;
+    return result;
+  }
+
   // An HTTP importer resolves the way a browser does and reaches the
   // filesystem only explicitly: through an import-map entry (whatever its
   // target, handled below) or a file:// URL. Every other form is refused
@@ -1770,8 +1833,10 @@ static ModuleResolution ResolveSpecifierToPath(
 
   const bool specIsRelative = spec[0] == '.';
   const bool specIsRootAbs = spec[0] == '/';
-  size_t slash = referrerKey.find_last_of("/\\");
-  std::string baseDir = slash == std::string::npos ? "" : referrerKey.substr(0, slash + 1);
+  const std::string referrerPath = FilePathForModuleKey(referrerKey);
+  const std::string& referrerBase = referrerPath.empty() ? referrerKey : referrerPath;
+  size_t slash = referrerBase.find_last_of("/\\");
+  std::string baseDir = slash == std::string::npos ? "" : referrerBase.substr(0, slash + 1);
   if (referrerKey.empty() && specIsRelative) {
     TNS_DEBUG(Esm,
               "[resolver] no registered referrer for relative import '%s'; resolving "
@@ -1794,10 +1859,9 @@ static ModuleResolution ResolveSpecifierToPath(
   }
 
   // A query or fragment is URL syntax, never part of a file name, so
-  // `import './x.js?v=1'` names x.js. Stripped here rather than at the
-  // import() entry point, so a static import from a local referrer resolves
-  // the same way instead of probing for a file literally called 'x.js?v=1'.
-  // HTTP specifiers returned above keep their query: there it is identity.
+  // `import './x.js?v=1'` reads x.js. The query stays part of the module's
+  // identity, in its key; the fragment does not, as for an http(s) module.
+  const std::string query = ModuleQuery(spec);
   {
     size_t queryOrHash = spec.find_first_of("?#");
     if (queryOrHash != std::string::npos) {
@@ -1922,6 +1986,8 @@ static ModuleResolution ResolveSpecifierToPath(
   if (IsRegularFile(absPath)) {
     result.kind = ModuleResolution::Kind::kFile;
     result.path = absPath;
+    result.query = query;
+    result.key = absPath + query;
   }
   return result;
 }
@@ -1957,6 +2023,7 @@ static void AsyncGraphWalkModuleRequests(const std::shared_ptr<AsyncGraphLoad>& 
     // the synchronous anomaly guard.
     const ModuleResolution resolution = ResolveSpecifierToPath(*spec, moduleKey);
     if (resolution.kind == ModuleResolution::Kind::kBuiltin ||
+        resolution.kind == ModuleResolution::Kind::kBlob ||
         resolution.kind == ModuleResolution::Kind::kUnresolved) {
       continue;
     }
@@ -2113,20 +2180,23 @@ static void AsyncGraphOnFetchCompleted(const std::shared_ptr<AsyncGraphLoad>& lo
 // owns the error message for a module that will not compile. Leaving it
 // unregistered is exactly what makes those paths run and report.
 static void AsyncGraphCompileLocalModule(const std::shared_ptr<AsyncGraphLoad>& load,
-                                         v8::Local<v8::Context> context, const std::string& path,
-                                         const std::string& key) {
+                                         v8::Local<v8::Context> context,
+                                         const ModuleResolution& resolution) {
   v8::Isolate* isolate = load->isolate;
   auto* moduleState = ModuleLoaderStateFor(isolate);
   if (moduleState == nullptr) {
     return;
   }
+  const std::string& path = resolution.path;
+  const std::string& key = resolution.key;
 
   v8::Local<v8::Module> mod;
   {
     v8::TryCatch tcCompile(isolate);
     bool compiled = false;
     try {
-      compiled = tns::ModuleInternal::CompileFileEsModule(isolate, path).ToLocal(&mod);
+      compiled =
+          tns::ModuleInternal::CompileFileEsModule(isolate, path, resolution.query).ToLocal(&mod);
     } catch (NativeScriptException& ex) {
       TNS_DEBUG(Esm, "[graph][local-compile-fail] %s %s (left to the resolver)", path.c_str(),
                 ex.getMessage().c_str());
@@ -2139,7 +2209,7 @@ static void AsyncGraphCompileLocalModule(const std::shared_ptr<AsyncGraphLoad>& 
     }
   }
 
-  SetRegisteredModule(*moduleState, isolate, key, mod);
+  SetRegisteredFileModule(*moduleState, isolate, key, path, mod);
   load->compiledCount++;
   AsyncGraphWalkModuleRequests(load, context, mod, key);
 }
@@ -2149,11 +2219,10 @@ static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
                               const ModuleResolution& resolution) {
   const bool isHttp = resolution.kind == ModuleResolution::Kind::kHttp;
   const std::string& target = isHttp ? resolution.url : resolution.path;
-  // The keys CanonicalizeRegistryKey gives these targets, so the walk registers
-  // every module under the exact key the resolver will look up; a resolved
-  // URL is already spelled, so only its vocabulary is applied.
-  const std::string key =
-      isHttp ? CanonicalizeNormalizedHttpUrlKey(target) : CanonicalizeRegistryKey(target);
+  // The key the resolver looks the module up by, so the walk registers every
+  // module under it; a resolved URL is already spelled, so only its
+  // vocabulary is applied.
+  const std::string key = isHttp ? CanonicalizeNormalizedHttpUrlKey(target) : resolution.key;
   if (!load->visited.insert(key).second) {
     return;
   }
@@ -2191,7 +2260,7 @@ static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
     }
     v8::Local<v8::Context> context = load->context.Get(isolate);
     if (!context.IsEmpty()) {
-      AsyncGraphCompileLocalModule(load, context, target, key);
+      AsyncGraphCompileLocalModule(load, context, resolution);
     }
     return;
   }
@@ -2235,27 +2304,46 @@ static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
       });
 }
 
-// Classify a walk root. The root arrives already resolved — an absolute URL
-// from the HTTP loader, or a canonical path from LoadESModule — so it needs
-// only scheme dispatch, not the full specifier resolution.
-static ModuleResolution ResolutionForRoot(const std::string& root) {
+ModuleGraphRoot ModuleGraphRoot::FilePath(const std::string& path) {
+  ModuleGraphRoot root;
+  root.path = path;
+  root.key = NormalizePath(path);
+  return root;
+}
+
+ModuleGraphRoot ModuleGraphRoot::HttpUrl(const std::string& url) {
+  ModuleGraphRoot root;
+  root.http = true;
+  root.url = url;
+  return root;
+}
+
+// The walk's first edge, from what the caller holds. A file root that is not a
+// regular file, or an http(s) root the URL parser rejects, stays kUnresolved:
+// there is nothing to walk, and the caller's own load path reports why.
+static ModuleResolution ResolutionForRoot(const ModuleGraphRoot& root) {
   ModuleResolution resolution;
-  resolution.specifier = root;
-  const std::string httpUrl = NormalizeHttpModuleUrl(root);
-  if (!httpUrl.empty()) {
-    resolution.kind = ModuleResolution::Kind::kHttp;
-    resolution.url = httpUrl;
-  } else if (IsRegularFile(root)) {
-    resolution.kind = ModuleResolution::Kind::kFile;
-    resolution.path = root;
+  if (root.http) {
+    resolution.specifier = root.url;
+    const std::string httpUrl = NormalizeHttpModuleUrl(root.url);
+    if (!httpUrl.empty()) {
+      resolution.kind = ModuleResolution::Kind::kHttp;
+      resolution.url = httpUrl;
+    }
+  } else {
+    resolution.specifier = root.key;
+    if (IsRegularFile(root.path)) {
+      resolution.kind = ModuleResolution::Kind::kFile;
+      resolution.path = root.path;
+      resolution.key = root.key;
+      resolution.query = root.query;
+    }
   }
-  // Anything else stays kUnresolved: there is nothing to walk, and the
-  // caller's own load path reports why.
   return resolution;
 }
 
 void StartModuleGraphLoad(
-    v8::Isolate* isolate, v8::Local<v8::Context> context, const std::string& root,
+    v8::Isolate* isolate, v8::Local<v8::Context> context, const ModuleGraphRoot& root,
     double fetchDeadline,
     std::function<void(bool ok, const std::string& errorMessage, v8::Local<v8::Context> context)>
         onComplete) {
@@ -2263,9 +2351,11 @@ void StartModuleGraphLoad(
   auto load = std::make_shared<AsyncGraphLoad>();
   load->isolate = isolate;
   load->context.Reset(isolate, context);
-  load->rootKey = rootResolution.kind == ModuleResolution::Kind::kHttp
-                      ? CanonicalizeNormalizedHttpUrlKey(rootResolution.url)
-                      : CanonicalizeRegistryKey(root);
+  if (rootResolution.kind == ModuleResolution::Kind::kHttp) {
+    load->rootKey = CanonicalizeNormalizedHttpUrlKey(rootResolution.url);
+  } else {
+    load->rootKey = root.http ? CanonicalizeRegistryKey(root.url) : root.key;
+  }
   load->startUs = (uint64_t)(CFAbsoluteTimeGetCurrent() * 1000.0 * 1000.0);
   load->fetchDeadline = fetchDeadline;
   load->onComplete = std::move(onComplete);
@@ -2273,7 +2363,8 @@ void StartModuleGraphLoad(
   AsyncGraphLoad::g_asyncGraphLoadsInFlightCounter().fetch_add(1, std::memory_order_acq_rel);
   RegisterAsyncGraphLoad(isolate, load);
 
-  TNS_DEBUG(Esm, "[graph][start] root=%s key=%s", root.c_str(), load->rootKey.c_str());
+  TNS_DEBUG(Esm, "[graph][start] root=%s key=%s", rootResolution.specifier.c_str(),
+            load->rootKey.c_str());
 
   if (rootResolution.kind != ModuleResolution::Kind::kUnresolved) {
     AsyncGraphEnqueue(load, rootResolution);
@@ -2284,7 +2375,7 @@ void StartModuleGraphLoad(
 }
 
 bool RunModuleGraphLoadPumped(v8::Isolate* isolate, v8::Local<v8::Context> context,
-                              const std::string& root, double timeoutSeconds) {
+                              const ModuleGraphRoot& root, double timeoutSeconds) {
   if (timeoutSeconds <= 0.0) {
     timeoutSeconds = 60.0;
   }
@@ -2318,7 +2409,8 @@ bool RunModuleGraphLoadPumped(v8::Isolate* isolate, v8::Local<v8::Context> conte
     // takes JS this wait may never run.
     if (isolate->IsExecutionTerminating() ||
         (runtime != nullptr && runtime->IsTerminationRequested())) {
-      TNS_DEBUG(Esm, "[graph][pumped] execution terminating, abandoning wait for %s", root.c_str());
+      TNS_DEBUG(Esm, "[graph][pumped] execution terminating, abandoning wait for %s",
+                (root.http ? root.url : root.key).c_str());
       return false;
     }
     if (*done) {
@@ -2339,7 +2431,7 @@ bool RunModuleGraphLoadPumped(v8::Isolate* isolate, v8::Local<v8::Context> conte
   }
   if (!*done) {
     TNS_DEBUG(Esm, "[graph][pumped][timeout] root=%s after %.1fs (sync loader takes over)",
-              root.c_str(), timeoutSeconds);
+              (root.http ? root.url : root.key).c_str(), timeoutSeconds);
   }
   return *done;
 }
@@ -2391,6 +2483,7 @@ void RemoveModuleFromRegistry(v8::Isolate* isolate, const std::string& canonical
     UnindexRegisteredModule(*moduleState, isolate, registryKey);
     it->second.Reset();
     registry.erase(it);
+    moduleState->filePathByKey.erase(registryKey);
   } else if (tns::LogCategoryEnabled(tns::LogCategory::Esm)) {
     TNS_DEBUG(Esm, "[resolver][remove:miss] key not found, proceed to clear fallbacks (%s)",
               registryKey.c_str());
@@ -2417,7 +2510,8 @@ std::vector<std::string> GetLoadedModuleUrls() {
 
   for (const auto& entry : registry) {
     const std::string& key = entry.first;
-    if (key.empty()) continue;
+    // A file module's key is a path, whatever its query contains.
+    if (key.empty() || !FileModulePath(key).empty()) continue;
     if (StartsWith(key, "blob:") || key.find("://") != std::string::npos) {
       urls.push_back(key);
     }
@@ -2776,10 +2870,67 @@ static v8::MaybeLocal<v8::Module> CompileJsonTextAsEsModule(v8::Isolate* isolate
 static v8::MaybeLocal<v8::Module> CompileJsonAsEsModule(v8::Isolate* isolate,
                                                         v8::Local<v8::Context> context,
                                                         const std::string& absPath,
-                                                        const std::string& registryAbsPath) {
+                                                        const std::string& registryKey) {
   const std::string jsonText = tns::ReadText(absPath);
-  const std::string url = ReportedModuleUrl(absPath);
-  return CompileJsonTextAsEsModule(isolate, context, jsonText, registryAbsPath, url);
+  const std::string url = ReportedModuleUrl(registryKey);
+  return CompileJsonTextAsEsModule(isolate, context, jsonText, registryKey, url);
+}
+
+// The file module `resolution` names: its live registry entry, or the file
+// compiled and registered now. Never instantiates or evaluates — a static
+// import's resolver must not, and import() does both itself. On failure an
+// exception is pending on the isolate.
+static v8::MaybeLocal<v8::Module> LoadResolvedFileModule(v8::Isolate* isolate,
+                                                         v8::Local<v8::Context> context,
+                                                         const ModuleResolution& resolution) {
+  auto* moduleState = ModuleLoaderStateFor(isolate);
+  if (moduleState == nullptr) {
+    return v8::MaybeLocal<v8::Module>();
+  }
+  auto& registry = moduleState->registry;
+  const std::string& absPath = resolution.path;
+  const std::string& registryKey = resolution.key;
+
+  // JSON imports (import data from './foo.json' with { type: 'json' }).
+  if (absPath.size() >= 5 && absPath.compare(absPath.size() - 5, 5, ".json") == 0) {
+    return CompileJsonAsEsModule(isolate, context, absPath, registryKey);
+  }
+
+  // Reuse any live, non-errored registry entry. The resolver never evaluates,
+  // so an unfinished entry (kUninstantiated / kInstantiating / kEvaluating)
+  // simply rejoins the graph V8 is currently linking — that is how import
+  // cycles terminate, the same way Node/Blink break them with the module-map
+  // self-insert.
+  auto it = registry.find(registryKey);
+  if (it != registry.end()) {
+    v8::Local<v8::Module> existing = it->second.Get(isolate);
+    if (!existing.IsEmpty() && existing->GetStatus() != v8::Module::kErrored) {
+      TNS_DEBUG(Esm, "[resolver] cache hit %s (status=%s)", registryKey.c_str(),
+                ModuleStatusToString(existing->GetStatus()));
+      return v8::MaybeLocal<v8::Module>(existing);
+    }
+    RemoveModuleFromRegistry(isolate, registryKey);
+  }
+
+  // Compile + register only. V8 is instantiating a static importer and
+  // continues the graph walk by resolving this module's own requests next;
+  // evaluating here would run dependencies in resolver order instead of the
+  // spec's evaluation order.
+  TNS_DEBUG(Esm, "[resolver] → compile-register %s", registryKey.c_str());
+  try {
+    v8::Local<v8::Module> mod;
+    if (!tns::ModuleInternal::CompileFileEsModule(isolate, absPath, resolution.query)
+             .ToLocal(&mod)) {
+      // The compile exception is pending on the isolate; V8 fails the
+      // importer's instantiation with it.
+      return v8::MaybeLocal<v8::Module>();
+    }
+    SetRegisteredFileModule(*moduleState, isolate, registryKey, absPath, mod);
+    return v8::MaybeLocal<v8::Module>(mod);
+  } catch (NativeScriptException& ex) {
+    ex.ReThrowToV8(isolate);
+    return v8::MaybeLocal<v8::Module>();
+  }
 }
 
 // Callback invoked by V8 to resolve `import X from 'specifier';`
@@ -2792,7 +2943,6 @@ v8::MaybeLocal<v8::Module> ResolveModuleCallback(v8::Local<v8::Context> context,
   if (moduleState == nullptr) {
     return v8::MaybeLocal<v8::Module>();
   }
-  auto& registry = moduleState->registry;
 
   const std::optional<std::string> spec = ModuleSpecifierUtf8(isolate, specifier);
   if (!spec.has_value()) {
@@ -2810,19 +2960,21 @@ v8::MaybeLocal<v8::Module> ResolveModuleCallback(v8::Local<v8::Context> context,
 
   switch (resolution.kind) {
     case ModuleResolution::Kind::kBuiltin: {
+      const std::string& name = resolution.specifier;
       v8::Local<v8::Module> builtin;
-      if (NsBuiltinModules::GetModule(context, rawSpec).ToLocal(&builtin)) {
+      if (NsBuiltinModules::GetModule(context, name).ToLocal(&builtin)) {
         return v8::MaybeLocal<v8::Module>(builtin);
       }
-      if (!NsBuiltinModules::IsRegistered(rawSpec)) {
+      if (!NsBuiltinModules::IsRegistered(name)) {
         isolate->ThrowException(v8::Exception::Error(
-            tns::ToV8String(isolate, NsBuiltinModules::NotFoundMessage(rawSpec))));
+            tns::ToV8String(isolate, NsBuiltinModules::NotFoundMessage(name))));
       }
       return v8::MaybeLocal<v8::Module>();
     }
     case ModuleResolution::Kind::kHttp:
       // Security: HttpFetchModule gates remote module access centrally.
       return LoadHttpModuleForUrl(isolate, context, resolution.url);
+    case ModuleResolution::Kind::kBlob:
     case ModuleResolution::Kind::kUnresolved: {
       // Surfaced as an exception rather than left to ReadModule(), which would
       // abort the process trying to open a directory.
@@ -2833,49 +2985,7 @@ v8::MaybeLocal<v8::Module> ResolveModuleCallback(v8::Local<v8::Context> context,
     case ModuleResolution::Kind::kFile:
       break;
   }
-
-  const std::string& absPath = resolution.path;
-  const std::string registryAbsPath = CanonicalizeRegistryKey(absPath);
-
-  // JSON imports (import data from './foo.json' with { type: 'json' }).
-  if (absPath.size() >= 5 && absPath.compare(absPath.size() - 5, 5, ".json") == 0) {
-    return CompileJsonAsEsModule(isolate, context, absPath, registryAbsPath);
-  }
-
-  // Reuse any live, non-errored registry entry. The resolver never evaluates,
-  // so an unfinished entry (kUninstantiated / kInstantiating / kEvaluating)
-  // simply rejoins the graph V8 is currently linking — that is how import
-  // cycles terminate, the same way Node/Blink break them with the module-map
-  // self-insert.
-  auto it = registry.find(registryAbsPath);
-  if (it != registry.end()) {
-    v8::Local<v8::Module> existing = it->second.Get(isolate);
-    if (!existing.IsEmpty() && existing->GetStatus() != v8::Module::kErrored) {
-      TNS_DEBUG(Esm, "[resolver] cache hit %s (status=%s)", absPath.c_str(),
-                ModuleStatusToString(existing->GetStatus()));
-      return v8::MaybeLocal<v8::Module>(existing);
-    }
-    RemoveModuleFromRegistry(isolate, absPath);
-  }
-
-  // Compile + register only — never instantiate or evaluate here. V8 is
-  // instantiating the importer and continues the graph walk by resolving this
-  // module's own requests next; evaluating inside the resolver would run
-  // dependencies in resolver order instead of the spec's evaluation order.
-  TNS_DEBUG(Esm, "[resolver] → compile-register %s", absPath.c_str());
-  try {
-    v8::Local<v8::Module> mod;
-    if (!tns::ModuleInternal::CompileFileEsModule(isolate, absPath).ToLocal(&mod)) {
-      // The compile exception is pending on the isolate; V8 fails the
-      // importer's instantiation with it.
-      return v8::MaybeLocal<v8::Module>();
-    }
-    SetRegisteredModule(*moduleState, isolate, registryAbsPath, mod);
-    return v8::MaybeLocal<v8::Module>(mod);
-  } catch (NativeScriptException& ex) {
-    ex.ReThrowToV8(isolate);
-    return v8::MaybeLocal<v8::Module>();
-  }
+  return LoadResolvedFileModule(isolate, context, resolution);
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -3019,6 +3129,38 @@ static void FinishHttpDynamicImport(v8::Isolate* isolate, v8::Local<v8::Context>
   RejectHttpDynamicWaiters(isolate, context, key, loadFailureReason);
 }
 
+// The importer key an import() resolves against, from the resource name V8
+// hands the host: the registry key a static import from the same module
+// resolves against, so relative specifiers and import-map scopes match alike.
+// A module's origin is its identity and never goes through the import map.
+static std::string DynamicImportReferrerKey(v8::Isolate* isolate,
+                                            v8::Local<v8::Value> resource_name) {
+  if (resource_name.IsEmpty() || !resource_name->IsString()) {
+    return std::string();
+  }
+  v8::String::Utf8Value resourceUtf8(isolate, resource_name);
+  if (*resourceUtf8 == nullptr) {
+    return std::string();
+  }
+  const std::string resourceName(*resourceUtf8);
+  if (!NormalizeHttpModuleUrl(resourceName).empty()) {
+    return CanonicalizeRegistryKey(resourceName);
+  }
+  const ModuleResolution referrer =
+      ResolveSpecifierToPath(resourceName, std::string(), ImportMapLookup::kSkip);
+  switch (referrer.kind) {
+    case ModuleResolution::Kind::kFile:
+      return referrer.key;
+    case ModuleResolution::Kind::kHttp:
+    case ModuleResolution::Kind::kBlob:
+      return CanonicalizeRegistryKey(referrer.url);
+    case ModuleResolution::Kind::kBuiltin:
+    case ModuleResolution::Kind::kUnresolved:
+      break;
+  }
+  return CanonicalizeRegistryKey(resourceName);
+}
+
 // ────────────────────────────────────────────────────────────────────────────
 // Dynamic import() host callback
 v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
@@ -3046,8 +3188,7 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
         .FromMaybe(false);
     return nulScope.Escape(nulResolver->GetPromise());
   }
-  std::string rawSpec = *specUtf8;
-  NSString* specStr = tns::ToNSString(rawSpec);
+  const std::string& rawSpec = *specUtf8;
   if (tns::LogCategoryEnabled(tns::LogCategory::Esm)) {
     TNS_DEBUG(Esm, "[dyn-import] → %s", rawSpec.c_str());
     // Also log the referrer resource when available to correlate origin of dynamic imports
@@ -3059,124 +3200,73 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
       }
     }
   }
-  // Builtin modules never reach the loader below; the namespace comes straight
-  // from the realm's synthetic module.
-  if (NsBuiltinModules::IsBuiltinScheme(rawSpec)) {
-    v8::EscapableHandleScope builtinScope(isolate);
-    v8::Local<v8::Promise::Resolver> builtinResolver;
-    if (!v8::Promise::Resolver::New(context).ToLocal(&builtinResolver)) {
-      return v8::MaybeLocal<v8::Promise>();
-    }
-    v8::TryCatch tc(isolate);
-    v8::Local<v8::Module> builtin;
-    if (NsBuiltinModules::GetModule(context, rawSpec).ToLocal(&builtin)) {
-      builtinResolver->Resolve(context, builtin->GetModuleNamespace()).FromMaybe(false);
-    } else {
-      v8::Local<v8::Value> error = tc.HasCaught()
-                                       ? tc.Exception()
-                                       : v8::Exception::Error(tns::ToV8String(
-                                             isolate, NsBuiltinModules::NotFoundMessage(rawSpec)));
-      // Reject must not run with the exception still pending on the isolate.
-      tc.Reset();
-      builtinResolver->Reject(context, error).FromMaybe(false);
-    }
-    return builtinScope.Escape(builtinResolver->GetPromise());
-  }
-
-  std::string normalizedSpec = rawSpec;
   v8::EscapableHandleScope scope(isolate);
-
-  // Create a Promise resolver we'll resolve/reject synchronously for now.
   v8::Local<v8::Promise::Resolver> resolver;
   if (!v8::Promise::Resolver::New(context).ToLocal(&resolver)) {
-    // Failed to create resolver, return empty promise
     return v8::MaybeLocal<v8::Promise>();
   }
+  auto rejectWithMessage = [&](const std::string& message) {
+    resolver->Reject(context, v8::Exception::Error(tns::ToV8String(isolate, message)))
+        .FromMaybe(false);
+    return scope.Escape(resolver->GetPromise());
+  };
 
-  // ── Resolution for dynamic import() ───────────────────────────
-  // Resolved once, here, through the same seam the static resolver and the
-  // graph walk use, and reused for the discovery pre-pass further down. The
-  // referrer key comes from the host-supplied resource name, canonicalized the
-  // way the registry keys it, so a scope matches an import() exactly as it
-  // matches a static import from the same module. Resolving a second time for
-  // the pre-pass applied the import map twice and, having no referrer to hand,
-  // resolved that second pass with every scope dropped.
-  std::string dynamicReferrerKey;
-  if (!resource_name.IsEmpty() && resource_name->IsString()) {
-    v8::String::Utf8Value resourceUtf8(isolate, resource_name);
-    if (*resourceUtf8) {
-      // A module's origin is its identity and never goes through the import
-      // map. A local origin (`file:///app/…`) still has to become the absolute
-      // app path the registry keys by, or no scope would match it.
-      const std::string resourceName(*resourceUtf8);
-      if (!NormalizeHttpModuleUrl(resourceName).empty()) {
-        dynamicReferrerKey = CanonicalizeRegistryKey(resourceName);
+  if (rawSpec.empty()) {
+    return rejectWithMessage("Module resolution failed for dynamic import: <empty>");
+  }
+
+  // The one resolution of this import(): the call a static import from the
+  // importing module makes, with the same importer key. Everything below loads
+  // what it names and never resolves the specifier again.
+  const ModuleResolution resolution =
+      ResolveSpecifierToPath(rawSpec, DynamicImportReferrerKey(isolate, resource_name));
+  if (!resolution.blocked.empty()) {
+    return rejectWithMessage(UnresolvedModuleMessage(resolution));
+  }
+  if (resolution.specifier != rawSpec) {
+    TNS_DEBUG(Esm, "[dyn-import][import-map] rewrite: %s -> %s", rawSpec.c_str(),
+              resolution.specifier.c_str());
+  }
+
+  switch (resolution.kind) {
+    case ModuleResolution::Kind::kBuiltin: {
+      const std::string& name = resolution.specifier;
+      v8::TryCatch tc(isolate);
+      v8::Local<v8::Module> builtin;
+      if (NsBuiltinModules::GetModule(context, name).ToLocal(&builtin)) {
+        resolver->Resolve(context, builtin->GetModuleNamespace()).FromMaybe(false);
       } else {
-        const ModuleResolution referrer =
-            ResolveSpecifierToPath(resourceName, std::string(), ImportMapLookup::kSkip);
-        if (referrer.kind == ModuleResolution::Kind::kFile) {
-          dynamicReferrerKey = CanonicalizeRegistryKey(referrer.path);
-        } else if (referrer.kind == ModuleResolution::Kind::kHttp) {
-          dynamicReferrerKey = CanonicalizeRegistryKey(referrer.url);
-        } else {
-          dynamicReferrerKey = CanonicalizeRegistryKey(resourceName);
-        }
+        v8::Local<v8::Value> error = tc.HasCaught()
+                                         ? tc.Exception()
+                                         : v8::Exception::Error(tns::ToV8String(
+                                               isolate, NsBuiltinModules::NotFoundMessage(name)));
+        // Reject must not run with the exception still pending on the isolate.
+        tc.Reset();
+        resolver->Reject(context, error).FromMaybe(false);
       }
-    }
-  }
-  const bool importerIsHttp = IsHttpRegistryKey(dynamicReferrerKey);
-
-  // A file importer's query/fragment never names part of a file, so it is
-  // dropped up front; an absolute http(s) specifier keeps it as identity. For
-  // an HTTP importer the seam resolves the specifier as a URL, query included.
-  const bool isHttpLike = !NormalizeHttpModuleUrl(normalizedSpec).empty();
-  if (!isHttpLike && !importerIsHttp) {
-    size_t qpos = normalizedSpec.find_first_of("?#");
-    if (qpos != std::string::npos) {
-      normalizedSpec = normalizedSpec.substr(0, qpos);
-    }
-  }
-  if (normalizedSpec != rawSpec) {
-    specifier = tns::ToV8String(isolate, normalizedSpec.c_str());
-    specStr = [NSString stringWithUTF8String:normalizedSpec.c_str()];
-    TNS_DEBUG(Esm, "[dyn-import][normalize] %s -> %s", rawSpec.c_str(), normalizedSpec.c_str());
-  }
-
-  ModuleResolution dynamicResolution;
-  if (!normalizedSpec.empty()) {
-    dynamicResolution = ResolveSpecifierToPath(normalizedSpec, dynamicReferrerKey);
-    if (!dynamicResolution.blocked.empty()) {
-      resolver
-          ->Reject(context, v8::Exception::Error(tns::ToV8String(
-                                isolate, UnresolvedModuleMessage(dynamicResolution))))
-          .FromMaybe(false);
       return scope.Escape(resolver->GetPromise());
     }
-    if (!dynamicResolution.specifier.empty() && dynamicResolution.specifier != normalizedSpec) {
-      normalizedSpec = dynamicResolution.specifier;
-      specifier = tns::ToV8String(isolate, normalizedSpec.c_str());
-      specStr = [NSString stringWithUTF8String:normalizedSpec.c_str()];
-      TNS_DEBUG(Esm, "[dyn-import][import-map] rewrite: %s -> %s", rawSpec.c_str(),
-                normalizedSpec.c_str());
-    }
-    // Whatever resolves to an http(s) URL continues as the URL the resolver
-    // spelled, through the HTTP path.
-    if (dynamicResolution.kind == ModuleResolution::Kind::kHttp &&
-        dynamicResolution.url != normalizedSpec) {
-      normalizedSpec = dynamicResolution.url;
-      specifier = tns::ToV8String(isolate, normalizedSpec.c_str());
-      specStr = [NSString stringWithUTF8String:normalizedSpec.c_str()];
-      TNS_DEBUG(Esm, "[dyn-import][http-rel] %s -> %s", rawSpec.c_str(), normalizedSpec.c_str());
-    }
+    case ModuleResolution::Kind::kUnresolved:
+      return rejectWithMessage(UnresolvedModuleMessage(resolution));
+    case ModuleResolution::Kind::kHttp:
+    case ModuleResolution::Kind::kBlob:
+    case ModuleResolution::Kind::kFile:
+      break;
   }
 
-  // Re-use the static resolver to locate / compile the module.
+  // An http(s) or blob: module is keyed and fetched by its URL; a file module
+  // is named in import()'s own failure messages by the specifier after
+  // import-map rewriting.
+  const std::string normalizedSpec =
+      resolution.kind == ModuleResolution::Kind::kFile ? resolution.specifier : resolution.url;
+  NSString* specStr = tns::ToNSString(normalizedSpec);
+
   try {
     // ── Blob URL support (e.g., blob:nativescript/<uuid>) ──
     // Also useful for HMR updates where we can load a blob URL
     // We retrieve the blob content from the global BLOB_STORE via URL.InternalAccessor.getData()
     // and compile/execute it as an ES module.
-    if (!normalizedSpec.empty() && StartsWith(normalizedSpec, "blob:nativescript/")) {
+    if (resolution.kind == ModuleResolution::Kind::kBlob) {
       const std::string blobRegistryKey = CanonicalizeRegistryKey(normalizedSpec);
 
       TNS_DEBUG(Esm, "[dyn-import][blob] trying blob URL %s key=%s", normalizedSpec.c_str(),
@@ -3516,7 +3606,7 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
 
     // If spec is an HTTP(S) URL, try HTTP fetch+compile directly
     // Security: HttpFetchModule gates remote module access centrally.
-    if (dynamicResolution.kind == ModuleResolution::Kind::kHttp) {
+    if (resolution.kind == ModuleResolution::Kind::kHttp) {
       TNS_DEBUG(Esm, "[dyn-import][http-loader] trying URL %s", normalizedSpec.c_str());
       std::string key = CanonicalizeNormalizedHttpUrlKey(normalizedSpec);
       // Volatile pattern check: if the URL matches any configured volatile
@@ -3688,7 +3778,7 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
       // immediately — no synchronous fetch, no runloop pump.
       const std::string requestUrl = normalizedSpec;
       StartModuleGraphLoad(
-          isolate, context, requestUrl, /*fetchDeadline=*/0,
+          isolate, context, ModuleGraphRoot::HttpUrl(requestUrl), /*fetchDeadline=*/0,
           [key, requestUrl, isolate](bool ok, const std::string& errorMessage,
                                      v8::Local<v8::Context> completionContext) {
             // JS thread; isolate entered and context scoped by the pipeline.
@@ -3704,95 +3794,28 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
       return scope.Escape(resolver->GetPromise());
     }
 
-    // The tail below re-resolves with no referrer and joins relative
-    // specifiers onto the referrer as a path, which would let an HTTP
-    // importer's specifier reach '<app>/<spec>' on disk or path-join an http
-    // URL. Only explicit file:// URLs may continue into it.
-    if (importerIsHttp && dynamicResolution.kind == ModuleResolution::Kind::kUnresolved &&
-        !StartsWith(normalizedSpec, "file://")) {
-      resolver
-          ->Reject(context, v8::Exception::Error(tns::ToV8String(
-                                isolate, UnresolvedModuleMessage(dynamicResolution))))
-          .FromMaybe(false);
-      return scope.Escape(resolver->GetPromise());
-    }
+    // A file module. Discovery pre-pass, the same one the static path runs: a
+    // local graph can reach HTTP edges, and without the walk those meet the
+    // resolver cold and fetch serially, one blocking round trip each. A graph
+    // with no HTTP edges settles inside the call, so a local-only dynamic
+    // import neither waits nor touches the runloop.
+    ModuleGraphRoot root;
+    root.path = resolution.path;
+    root.key = resolution.key;
+    root.query = resolution.query;
+    RunModuleGraphLoadPumped(isolate, context, root, tns::kModuleEvaluateDeadlineSeconds);
 
-    // Attempt to resolve relative specs against the referrer's resource URL if available.
-    // This reduces reliance on app-root fallback and ensures ../ segments are collapsed.
-    v8::Local<v8::Module> refMod;
-    v8::Local<v8::String> adjustedSpecifier = specifier;
-    if (!normalizedSpec.empty() &&
-        (normalizedSpec.rfind("./", 0) == 0 || normalizedSpec.rfind("../", 0) == 0)) {
-      // Try to extract a base directory from resource_name, which is a file:// URL
-      v8::Local<v8::Value> resName = resource_name;
-      if (!resName.IsEmpty() && resName->IsString()) {
-        v8::String::Utf8Value rn(isolate, resName);
-        std::string refUrl = *rn ? *rn : std::string();
-        if (!refUrl.empty()) {
-          std::string refPath = FileURLToPath(refUrl);
-          size_t slash = refPath.find_last_of("/\\");
-          std::string baseDir =
-              slash == std::string::npos ? std::string() : refPath.substr(0, slash + 1);
-          TNS_DEBUG(Esm, "[dyn-import][ref] url=%s base=%s spec=%s", refUrl.c_str(),
-                    baseDir.c_str(), normalizedSpec.c_str());
-          // Join and standardize via NSString to collapse dot-segments
-          @autoreleasepool {
-            NSString* nsBase = [NSString stringWithUTF8String:baseDir.c_str()];
-            NSString* nsRel = [NSString stringWithUTF8String:normalizedSpec.c_str()];
-            if (nsBase && nsRel) {
-              NSString* joined = [nsBase stringByAppendingPathComponent:nsRel];
-              NSString* std = [joined stringByStandardizingPath];
-              if (std) {
-                std::string fsPath = std.UTF8String;
-                // Convert back to a path relative to app when applicable
-                // Prefer absolute filesystem path; ResolveModuleCallback can handle it
-                adjustedSpecifier = tns::ToV8String(isolate, fsPath.c_str());
-                TNS_DEBUG(Esm, "[dyn-import][normalize-rel] %s + %s -> %s", baseDir.c_str(),
-                          normalizedSpec.c_str(), fsPath.c_str());
-              }
-            }
-          }
-        }
-      } else {
-        TNS_DEBUG(Esm,
-                  "[dyn-import][ref] missing resource name; cannot normalize relative spec against "
-                  "referrer");
-      }
-    }
-
-    // Discovery pre-pass, the same one the static path runs: a local graph can
-    // reach HTTP edges, and without the walk those meet the resolver cold and
-    // fetch serially, one blocking round trip each. A graph with no HTTP edges
-    // settles inside the call, so a local-only dynamic import is unchanged —
-    // it neither waits nor touches the runloop.
-    if (dynamicResolution.kind == ModuleResolution::Kind::kFile) {
-      RunModuleGraphLoadPumped(isolate, context, dynamicResolution.path,
-                               tns::kModuleEvaluateDeadlineSeconds);
-    }
-
-    v8::TryCatch resolveTc(isolate);
-    v8::MaybeLocal<v8::Module> maybeModule =
-        ResolveModuleCallback(context, adjustedSpecifier, import_assertions, refMod);
-    if (tns::LogCategoryEnabled(tns::LogCategory::Esm)) {
-      // Log the adjusted specifier we sent to the resolver
-      v8::String::Utf8Value adj(isolate, adjustedSpecifier);
-      const char* cAdj = (*adj) ? *adj : "<invalid>";
-      TNS_DEBUG(Esm, "[dyn-import][resolver-call] raw=%s normalized=%s adjusted=%s",
-                rawSpec.c_str(), normalizedSpec.c_str(), cAdj);
-    }
+    // The walk leaves JSON, and any module it could not compile, for this
+    // step, which also replaces an errored registry entry. A compile failure
+    // is what the promise rejects with.
+    v8::TryCatch loadTc(isolate);
+    v8::MaybeLocal<v8::Module> maybeModule = LoadResolvedFileModule(isolate, context, resolution);
     if (maybeModule.IsEmpty()) {
-      if (resolveTc.HasCaught()) {
-        // Reject the promise with the thrown exception so callers don't hang
-        resolver->Reject(context, resolveTc.Exception()).FromMaybe(false);
-        return scope.Escape(resolver->GetPromise());
-      } else {
-        // No exception thrown (debug path); reject with a helpful error
-        std::string msg = "Module resolution failed for dynamic import: ";
-        msg += normalizedSpec.empty() ? "<empty>" : normalizedSpec;
-        resolver->Reject(context, v8::Exception::Error(tns::ToV8String(isolate, msg.c_str())))
-            .FromMaybe(false);
+      if (loadTc.HasCaught()) {
+        resolver->Reject(context, loadTc.Exception()).FromMaybe(false);
         return scope.Escape(resolver->GetPromise());
       }
+      return rejectWithMessage("Module resolution failed for dynamic import: " + normalizedSpec);
     }
 
     v8::Local<v8::Module> module = maybeModule.ToLocalChecked();

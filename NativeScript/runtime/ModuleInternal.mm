@@ -1009,7 +1009,8 @@ Local<Script> ModuleInternal::LoadClassicScript(Isolate* isolate, const std::str
   return script;
 }
 
-MaybeLocal<Module> ModuleInternal::CompileFileEsModule(Isolate* isolate, const std::string& path) {
+MaybeLocal<Module> ModuleInternal::CompileFileEsModule(Isolate* isolate, const std::string& path,
+                                                       const std::string& query) {
   std::string canonicalPath = NormalizePath(path);
 
   struct stat st;
@@ -1017,7 +1018,7 @@ MaybeLocal<Module> ModuleInternal::CompileFileEsModule(Isolate* isolate, const s
     throw NativeScriptException("Cannot find module " + canonicalPath);
   }
 
-  const std::string url = ReportedModuleUrl(canonicalPath);
+  const std::string url = ReportedModuleUrl(canonicalPath + query);
 
   Local<v8::String> sourceText = ModuleInternal::WrapModuleContent(isolate, canonicalPath);
   auto* cacheData = ModuleInternal::LoadScriptCache(canonicalPath, ScriptCacheKind::kEsModule);
@@ -1541,7 +1542,8 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
     // boot handoff for static HTTP entries). Afterwards the load below is a
     // registry hit and instantiation resolves as pure lookup. On timeout or
     // partial coverage the legacy synchronous path still owns correctness.
-    RunModuleGraphLoadPumped(isolate, context, requestPath, kModuleEvaluateDeadlineSeconds);
+    RunModuleGraphLoadPumped(isolate, context, ModuleGraphRoot::HttpUrl(requestPath),
+                             kModuleEvaluateDeadlineSeconds);
     ThrowIfLoadInterruptedByTermination(isolate, canonicalPath);
     MaybeLocal<Module> maybeMod = LoadHttpModuleForUrl(isolate, context, requestPath);
     if (!maybeMod.ToLocal(&module)) {
@@ -1565,7 +1567,8 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
     // settle window: a strict require refuses an async EVALUATION, not an
     // async fetch, so it legitimately waits here and then evaluates
     // synchronously.
-    RunModuleGraphLoadPumped(isolate, context, canonicalPath, kModuleEvaluateDeadlineSeconds);
+    RunModuleGraphLoadPumped(isolate, context, ModuleGraphRoot::FilePath(canonicalPath),
+                             kModuleEvaluateDeadlineSeconds);
     ThrowIfLoadInterruptedByTermination(isolate, canonicalPath);
     auto walkedIt = registry.find(canonicalPath);
     if (walkedIt != registry.end()) {
@@ -1617,7 +1620,7 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
                 requestPath.c_str(), canonicalPath.c_str(), it != registry.end() ? "yes" : "no");
     }
     registry[canonicalPath].Reset(isolate, module);
-    IndexModuleForIsolate(isolate, canonicalPath, module);
+    IndexModuleForIsolate(isolate, canonicalPath, module, canonicalPath);
   }
 
   // 5) Instantiate (link) with its own TryCatch

@@ -125,6 +125,24 @@ std::string NormalizeHttpModuleUrl(const std::string& input) {
   return IsHttpRegistryKey(input) ? input : std::string();
 }
 
+std::string BlobStoreUrl(const std::string& input) {
+  // Fast reject only, as in NormalizeHttpModuleUrl.
+  size_t first = 0;
+  while (first < input.size() &&
+         static_cast<unsigned char>(input[first]) <= 0x20) {
+    first++;
+  }
+  if (first == input.size() || (input[first] != 'b' && input[first] != 'B')) {
+    return std::string();
+  }
+  auto url = ada::parse<ada::url_aggregator>(input, nullptr);
+  if (!url || url->get_protocol() != "blob:") {
+    return std::string();
+  }
+  url->set_hash("");
+  return std::string(url->get_href());
+}
+
 bool HasUrlScheme(const std::string& s) {
   const size_t colon = s.find(':');
   if (colon == 0 || colon == std::string::npos) {
@@ -159,8 +177,10 @@ std::string ReportedModuleUrl(const std::string& keyOrPath) {
   if (HasUrlScheme(keyOrPath)) {
     return keyOrPath;
   }
-  // Every occurrence, as tns::ReplaceAll removes it everywhere else.
-  std::string path = keyOrPath;
+  // Every occurrence, as tns::ReplaceAll removes it everywhere else; a
+  // file module key's query is not part of its path and is kept whole.
+  std::string path = FileModulePath(keyOrPath);
+  const std::string query = keyOrPath.substr(path.size());
   const std::string& baseDir = RuntimeConfig.BaseDir;
   if (!baseDir.empty()) {
     for (size_t pos = path.find(baseDir); pos != std::string::npos;
@@ -168,7 +188,48 @@ std::string ReportedModuleUrl(const std::string& keyOrPath) {
       path.erase(pos, baseDir.size());
     }
   }
-  return "file://" + path;
+  return "file://" + path + query;
+}
+
+std::string ModuleQuery(const std::string& specifier) {
+  if (specifier.find('?') == std::string::npos) {
+    return std::string();
+  }
+  static const auto base = ada::parse<ada::url_aggregator>("file:///", nullptr);
+  auto url = ada::parse<ada::url_aggregator>(specifier, &base.value());
+  if (url) {
+    if (!url->has_search()) {
+      return std::string();
+    }
+    const std::string_view search = url->get_search();
+    return search.empty() ? std::string("?") : std::string(search);
+  }
+  // A specifier the parser rejects (`//host:port/x.mjs?v=1` against a file
+  // base) can still name a file; its query must not be lost, or two queries
+  // would share one instance.
+  const size_t query = specifier.find('?');
+  const size_t fragment = specifier.find('#');
+  if (fragment != std::string::npos && fragment < query) {
+    return std::string();
+  }
+  return specifier.substr(
+      query, fragment == std::string::npos ? fragment : fragment - query);
+}
+
+std::string FileModulePath(const std::string& keyOrUrl) {
+  // The inverse of ReportedModuleUrl's spelling, which writes the path
+  // verbatim (not percent-encoded, so a '#' is part of it) after `file://`
+  // and appends only a key's query.
+  if (StartsWith(keyOrUrl, "file://")) {
+    const std::string rest =
+        keyOrUrl.substr(std::char_traits<char>::length("file://"));
+    return rest.substr(0, rest.find('?'));
+  }
+  if (keyOrUrl.empty() || HasUrlScheme(keyOrUrl) ||
+      IsHttpRegistryKey(keyOrUrl)) {
+    return std::string();
+  }
+  return keyOrUrl.substr(0, keyOrUrl.find('?'));
 }
 
 }  // namespace tns
