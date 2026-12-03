@@ -86,6 +86,14 @@ class Caches {
     // so we return a dummy cache
     return std::make_shared<Caches>(isolate);
   }
+  // The gate id of the Caches `isolate` holds, or -1 once they are removed.
+  // Cheaper than Get(): no shared_ptr copy, and no stand-in Caches.
+  inline static int GateIdOf(v8::Isolate* isolate) {
+    auto cache = isolate->GetData(0);
+    return cache != nullptr
+               ? (*reinterpret_cast<std::shared_ptr<Caches>*>(cache))->gateId_
+               : -1;
+  }
   static void Remove(v8::Isolate* isolate);
 
   // Per-isolate storage for subsystem state, so a subsystem can declare its
@@ -108,6 +116,23 @@ class Caches {
       return nullptr;
     }
     return cache->GetOrCreateState<T>();
+  }
+
+  // The existing state, even after InvalidateIsolate, for a subsystem that
+  // must finish work its state still holds. Never creates, so a state made on
+  // the isolate's thread can be read from any thread holding the Locker.
+  template <typename T>
+  static T* ExistingStateFor(v8::Isolate* isolate) {
+    auto raw = isolate->GetData(0);
+    if (raw == nullptr) {
+      return nullptr;
+    }
+    Caches* cache = reinterpret_cast<std::shared_ptr<Caches>*>(raw)->get();
+    size_t index = StateSlotIndexFor<T>();
+    if (index >= cache->stateSlots_.size()) {
+      return nullptr;
+    }
+    return static_cast<T*>(cache->stateSlots_[index].get());
   }
 
   inline int getIsolateId() { return isolateId_; }

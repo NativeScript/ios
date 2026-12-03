@@ -6,7 +6,8 @@ declare module "ns:module" {
    * resolved on demand.
    *
    * A key ending in `/` maps a whole subtree and its target must end in `/`
-   * too; longest match wins. The map is validated in full before it is
+   * too; longest match wins. A module loaded over `http(s)` can use a bare
+   * specifier only through this map. The map is validated in full before it is
    * installed — an invalid map throws a `TypeError` out of
    * {@link configureLoader} and leaves the previously installed map in place.
    */
@@ -61,7 +62,12 @@ declare module "ns:module" {
   export interface LoaderConfig {
     /** Replaces the whole map. */
     importMap?: ImportMap;
-    /** URL substrings identifying modules that are always re-fetched, never cached. */
+    /**
+     * URL substrings identifying modules that are re-requested on every import
+     * instead of being reused from the module registry. The request still goes
+     * through the loader's HTTP cache, so the server's caching headers decide
+     * whether it reaches the network.
+     */
     volatilePatterns?: string[];
     canonicalization?: CanonicalizationConfig;
   }
@@ -79,9 +85,10 @@ declare module "ns:module" {
   export function configureLoader(config: LoaderConfig): void;
 
   /**
-   * Evicts the given URLs (canonicalized) from the module registry and marks
-   * them bust-next-fetch, so the next network fetch bypasses every HTTP
-   * cache layer.
+   * Evicts the given URLs (canonicalized) from the module registry, so the
+   * next import of each requests it again. That request goes through the
+   * loader's HTTP cache: the server's caching headers decide whether it
+   * reaches the network.
    *
    * Throws `TypeError` if `urls` is not an array or holds a non-string, naming
    * the offending index.
@@ -157,9 +164,10 @@ declare module "ns:module" {
     options?: PumpingRequireOptions,
   ): (specifier: string) => any;
 
-  // Debug builds additionally carry `canonicalizeHttpUrlKey(url)`, a pure
-  // test diagnostic; release builds omit the member entirely. It is
-  // deliberately not declared here: it is not public API, and declaring it
-  // unconditionally would misrepresent release builds, where feature checks
-  // must observe it as absent.
+  // Debug builds additionally carry `canonicalizeHttpUrlKey(url)` and
+  // `remoteUrlMatchesAllowlist(url, entries)`, pure test diagnostics; release
+  // builds omit both members entirely. They are deliberately not declared
+  // here: they are not public API, and declaring them unconditionally would
+  // misrepresent release builds, where feature checks must observe them as
+  // absent.
 }

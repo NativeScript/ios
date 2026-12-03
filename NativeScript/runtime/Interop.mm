@@ -17,9 +17,9 @@
 #include "Reference.h"
 #include "Runtime.h"
 #include "RuntimeConfig.h"
-#include "SymbolIterator.h"
 #include "SymbolLoader.h"
 #include "UnmanagedType.h"
+#include "WrapperLifetime.h"
 #include "robin_hood.h"
 
 using namespace v8;
@@ -45,6 +45,10 @@ Interop::JSBlock::JSBlockDescriptor Interop::JSBlock::kJSBlockDescriptor = {
             // resetting it never touches the finalizer drain's bookkeeping,
             // and a foreign-thread Locker into the block's own isolate is
             // legitimate now that extended class names are worker-scoped.
+            // A thread holding another isolate's Locker is the exception: it
+            // gets here when that isolate was handed this block, and it
+            // deadlocks if this isolate is waiting for that Locker in turn.
+            // Blocks shared between isolates carry that risk.
             //
             // Validity is not the test here: the slot stays reachable after
             // the isolate is invalidated, by JS still running under the Locker
@@ -87,6 +91,27 @@ Interop::JSBlock::JSBlockDescriptor Interop::JSBlock::kJSBlockDescriptor = {
 // saturated refcount latches the block alive.
 static constexpr int32_t kBlockDeallocating = 0x0001;
 static constexpr int32_t kBlockRefcountMask = 0xfffe;
+
+bool Interop::IsJSBlock(const void* block) {
+  return static_cast<const JSBlock*>(block)->descriptor == &JSBlock::kJSBlockDescriptor;
+}
+
+Local<Value> Interop::JSBlockCallback(Isolate* isolate, const void* block) {
+  const JSBlock* jsBlock = static_cast<const JSBlock*>(block);
+  // Dispose frees the callback wrapper after it releases the Locker, so only
+  // a block not yet disposing is read; one that starts disposing now waits
+  // for the caller's Locker before it touches the wrapper.
+  if (!IsJSBlock(block) ||
+      (__atomic_load_n(&jsBlock->flags, __ATOMIC_ACQUIRE) & kBlockDeallocating) != 0) {
+    return Local<Value>();
+  }
+  MethodCallbackWrapper* wrapper = static_cast<MethodCallbackWrapper*>(jsBlock->userData);
+  if (wrapper == nullptr || wrapper->isolateWrapper_.Isolate() != isolate ||
+      wrapper->callback_ == nullptr || wrapper->callback_->IsEmpty()) {
+    return Local<Value>();
+  }
+  return wrapper->callback_->Get(isolate);
+}
 
 // libclosure's increment ignores the deallocating bit, so Block_copy would hand
 // out a block whose dispose is already waiting for the isolate's Locker and
@@ -168,6 +193,50 @@ Local<Value> Interop::CallFunction(ObjCMethodCall& methodCall) {
   return Interop::CallFunctionInternal(methodCall);
 }
 
+bool Interop::ConsumesReceiver(SEL selector, bool isInitializer) {
+  return isInitializer || selector == @selector(awakeAfterUsingCoder:);
+}
+
+// -[NSKeyedUnarchiverDelegate unarchiver:didDecodeObject:] is the only SDK
+// method with an NS_RELEASES_ARGUMENT parameter; it also returns retained.
+static int ConsumedArgumentIndex(SEL selector) {
+  return selector == @selector(unarchiver:didDecodeObject:) ? 1 : -1;
+}
+
+bool Interop::ConsumesArgument(SEL selector, int index) {
+  return index >= 0 && index == ConsumedArgumentIndex(selector);
+}
+
+int Interop::ConsumedObjectArgumentIndex(SEL selector, const TypeEncoding* typeEncoding,
+                                         int paramsCount) {
+  int index = ConsumedArgumentIndex(selector);
+  if (index < 0 || index >= paramsCount) {
+    return -1;
+  }
+  for (int i = 0; i <= index; i++) {
+    typeEncoding = typeEncoding->next();
+  }
+  return IsObjectEncoding(typeEncoding) ? index : -1;
+}
+
+bool Interop::IsObjectEncoding(const TypeEncoding* typeEncoding) {
+  BinaryTypeEncodingType type = typeEncoding->type;
+  return type == BinaryTypeEncodingType::IdEncoding ||
+         type == BinaryTypeEncodingType::InterfaceDeclarationReference ||
+         type == BinaryTypeEncodingType::InstanceTypeEncoding;
+}
+
+bool Interop::ReturnsRetained(SEL selector) { return ConsumesArgument(selector, 1); }
+
+// Balanced only while every owned result other than a consumed receiver
+// reaches here at +1, JS-implemented methods included: MethodCallback retains
+// what a JS implementation answers at +0, and for initializers anything but
+// the receiver. AllocatedForCall does not check that the result is the
+// receiver, so narrowing that retain makes this over-release.
+bool Interop::ReleasesCachedOwnedReturn(bool ownsReturnedObject, OwnedReturnReceiver receiver) {
+  return ownsReturnedObject && receiver != OwnedReturnReceiver::Consumed;
+}
+
 id Interop::CallInitializer(Local<Context> context, const MethodMeta* methodMeta, id target,
                             Class clazz, V8Args& args) {
   const TypeEncoding* typeEncoding = methodMeta->encodings()->first();
@@ -183,7 +252,13 @@ id Interop::CallInitializer(Local<Context> context, const MethodMeta* methodMeta
 
   Interop::SetValue(call.ArgumentBuffer(0), target);
   Interop::SetValue(call.ArgumentBuffer(1), selector);
-  Interop::SetFFIParams(context, typeEncoding, &call, argsCount, initialParameterIndex, args);
+  try {
+    Interop::SetFFIParams(context, typeEncoding, &call, argsCount, initialParameterIndex, args);
+  } catch (...) {
+    // `target` was allocated for this initializer, which would have consumed it.
+    [target release];
+    throw;
+  }
 
   ffi_call(parametrizedCall->Cif, FFI_FN(functionPointer), call.ResultBuffer(), call.ArgsArray());
 
@@ -335,7 +410,6 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
   Local<Value> original = arg;
   arg = tns::UnwrapProxyOrThrow(isolate, arg);
   Local<Value> source = tns::ProxyReadSource(original, arg);
-  ExecuteWriteValueDebugValidationsIfInDebug(context, typeEncoding, dest, arg);
   ValueCache argHelper(arg);
   if (arg.IsEmpty() || arg->IsNullOrUndefined()) {
     ffi_type* ffiType = FFICall::GetArgumentType(typeEncoding, true);
@@ -362,25 +436,16 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
     Interop::SetValue(dest, sel_registerName(str.c_str()));
   } else if (typeEncoding->type == BinaryTypeEncodingType::CStringEncoding) {
     if (arg->IsString()) {
-      const char* value = nullptr;
-      Local<v8::String> strArg = arg.As<v8::String>();
-      if (strArg->IsExternalOneByte()) {
-        const v8::String::ExternalOneByteStringResource* resource =
-            strArg->GetExternalOneByteStringResource();
-        value = resource->data();
-      } else {
-        v8::String::Utf8Value utf8Value(isolate, arg);
-        value = strdup(*utf8Value);
-        // The external string only ties the strdup'd buffer's lifetime to the
-        // GC; it is never read as a string, and its one-byte (Latin-1) content
-        // matches the UTF-8 buffer only for ASCII. Length is the buffer's byte
-        // count, excluding the NUL.
-        OneByteStringResource* resource =
-            new OneByteStringResource(value, (size_t)utf8Value.length());
-        bool success = v8::String::NewExternalOneByte(isolate, resource).ToLocal(&arg);
-        tns::Assert(success, isolate);
-      }
-      Interop::SetValue(dest, value);
+      // Always copy: an external one-byte string's resource (e.g. one made by
+      // node_api_create_external_string_latin1) holds Latin-1 with no NUL
+      // terminator, so its data can't be handed to native code as a C string.
+      OneByteStringResource* resource =
+          OneByteStringResource::NewUtf8Copy(isolate, arg.As<v8::String>());
+      // The external string only ties the copy's lifetime to the GC; it is
+      // never read as a string.
+      bool success = v8::String::NewExternalOneByte(isolate, resource).ToLocal(&arg);
+      tns::Assert(success, isolate);
+      Interop::SetValue(dest, resource->data());
     } else {
       BaseDataWrapper* wrapper = tns::GetValue(isolate, arg);
       if (wrapper == nullptr) {
@@ -619,7 +684,8 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
       // the JSBlock dispose helper owns the ffi closure and the callback wrapper
       // and only runs once the last reference goes away.
       if (wrapper->OwnsBlock()) {
-        // A native block; the wrapper's own Block_copy keeps it alive.
+        // A native block, or another isolate's JS block; the wrapper's own
+        // Block_copy keeps it alive.
         blockPtr = CFAutorelease(Block_copy(wrapper->Block()));
       } else if (TryRetainJSBlock(static_cast<JSBlock*>(wrapper->Block()))) {
         // Reading the block is safe even when its last release raced ahead:
@@ -772,6 +838,7 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
         Interop::SetValue(dest, data);
       } else if (wrapper->Type() == WrapperType::ObjCObject) {
         ObjCDataWrapper* objCDataWrapper = static_cast<ObjCDataWrapper*>(wrapper);
+        WrapperLifetime::Escape(objCDataWrapper);
         id data = objCDataWrapper->Data();
         Interop::SetValue(dest, data);
       } else if (wrapper->Type() == WrapperType::ObjCClass) {
@@ -782,6 +849,19 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
         tns::Assert(false, isolate);
       }
 
+      return;
+    }
+
+    // A wrapper whose native object was released must never reach native code
+    // as a DictionaryAdapter standing in for it.
+    tns::ReleasedReason releasedReason = tns::GetReleasedReason(obj);
+    if (releasedReason != tns::ReleasedReason::kNone) {
+      if (tns::GetReleasedObjectPolicy() == tns::ReleasedObjectPolicy::kThrow) {
+        tns::ThrowReleasedObject(isolate, releasedReason, "native argument");
+      }
+      tns::ReportReleasedObject(isolate, obj, releasedReason, "native argument", false);
+      id none = nil;
+      Interop::SetValue(dest, none);
       return;
     }
 
@@ -856,6 +936,7 @@ id Interop::ToObject(Local<Context> context, v8::Local<v8::Value> arg) {
       switch (wrapper->Type()) {
         case WrapperType::ObjCObject: {
           ObjCDataWrapper* wr = static_cast<ObjCDataWrapper*>(wrapper);
+          WrapperLifetime::Escape(wr);
           return wr->Data();
           break;
         }
@@ -875,6 +956,13 @@ id Interop::ToObject(Local<Context> context, v8::Local<v8::Value> arg) {
           break;
       }
     } else {
+      // nil is not a legal collection element, and this runs inside adapter
+      // callbacks where nothing can be thrown.
+      tns::ReleasedReason releasedReason = tns::GetReleasedReason(arg);
+      if (releasedReason != tns::ReleasedReason::kNone) {
+        tns::ReportReleasedObject(isolate, arg, releasedReason, "collection element", false);
+        return [NSNull null];
+      }
       DictionaryAdapter* adapter = [[DictionaryAdapter alloc] initWithJSObject:source.As<Object>()
                                                                        isolate:isolate];
       // CFAutorelease(adapter);
@@ -1038,8 +1126,11 @@ Local<Value> Interop::GetResultByType(Local<Context> context, BaseDataWrapper* t
 Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* typeEncoding,
                                 BaseCall* call, bool marshalToPrimitive, Local<Object> parentStruct,
                                 bool isStructMember, bool ownsReturnedObject, bool returnsUnmanaged,
-                                bool isInitializer) {
+                                bool isInitializer, OwnedReturnReceiver ownedReturnReceiver) {
   Isolate* isolate = v8::Isolate::GetCurrent();
+  // Dropped only once the runtime holds whatever reference it keeps.
+  bool releasesOwnedReturn =
+      ReleasesCachedOwnedReturn(ownsReturnedObject || isInitializer, ownedReturnReceiver);
 
   if (returnsUnmanaged) {
     uint8_t* data = call->GetResult<uint8_t*>();
@@ -1179,8 +1270,18 @@ Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* type
 
     if (block->descriptor == &JSBlock::kJSBlockDescriptor) {
       MethodCallbackWrapper* wrapper = static_cast<MethodCallbackWrapper*>(block->userData);
-      Local<v8::Function> callback = wrapper->callback_->Get(isolate).As<v8::Function>();
-      return callback;
+      // Another isolate's block is wrapped below like any native block:
+      // calling it runs the function in the isolate that made it.
+      if (wrapper->isolateWrapper_.BelongsTo(isolate)) {
+        Local<v8::Function> callback = wrapper->callback_->Get(isolate).As<v8::Function>();
+        // The last reference runs the dispose helper right here, under the
+        // Locker this thread holds, which frees `wrapper`; `callback` is a
+        // handle of its own and stays usable.
+        if (releasesOwnedReturn) {
+          Block_release(block);
+        }
+        return callback;
+      }
     }
 
     // Take ownership of the returned block. Block_copy (not CFRetain) is the
@@ -1191,6 +1292,9 @@ Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* type
     // just bumps the refcount when it is already a heap/global block); the
     // matching Block_release runs in ObjectManager::DisposeValue.
     JSBlock* ownedBlock = reinterpret_cast<JSBlock*>(Block_copy(block));
+    if (releasesOwnedReturn) {
+      Block_release(block);
+    }
     BlockWrapper* blockWrapper = new BlockWrapper(ownedBlock, typeEncoding, true);
     Local<External> ext = External::New(isolate, blockWrapper, v8::kExternalPointerTypeTagDefault);
     Local<v8::Function> callback;
@@ -1199,31 +1303,35 @@ Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* type
         v8::Function::New(
             context,
             [](const FunctionCallbackInfo<Value>& info) {
-              Local<External> ext = info.Data().As<External>();
-              BlockWrapper* wrapper =
-                  static_cast<BlockWrapper*>(ext->Value(v8::kExternalPointerTypeTagDefault));
-
-              JSBlock* block = static_cast<JSBlock*>(wrapper->Block());
-
-              const TypeEncoding* typeEncoding = wrapper->Encodings();
-              int argsCount = typeEncoding->details.block.signature.count;
-              const TypeEncoding* enc = typeEncoding->details.block.signature.first();
-
-              ParametrizedCall* parametrizedCall = ParametrizedCall::Get(enc, 1, argsCount);
-              FFICall call(parametrizedCall);
-
-              V8FunctionCallbackArgs args(info);
               Isolate* isolate = info.GetIsolate();
-              Local<Context> context = isolate->GetCurrentContext();
-              Interop::SetValue(call.ArgumentBuffer(0), block);
-              Interop::SetFFIParams(context, enc, &call, argsCount, 1, args);
+              try {
+                Local<External> ext = info.Data().As<External>();
+                BlockWrapper* wrapper =
+                    static_cast<BlockWrapper*>(ext->Value(v8::kExternalPointerTypeTagDefault));
 
-              ffi_call(parametrizedCall->Cif, FFI_FN(block->invoke), call.ResultBuffer(),
-                       call.ArgsArray());
+                JSBlock* block = static_cast<JSBlock*>(wrapper->Block());
 
-              Local<Value> result = Interop::GetResult(context, enc, &call, true);
+                const TypeEncoding* typeEncoding = wrapper->Encodings();
+                int argsCount = typeEncoding->details.block.signature.count;
+                const TypeEncoding* enc = typeEncoding->details.block.signature.first();
 
-              info.GetReturnValue().Set(result);
+                ParametrizedCall* parametrizedCall = ParametrizedCall::Get(enc, 1, argsCount);
+                FFICall call(parametrizedCall);
+
+                V8FunctionCallbackArgs args(info);
+                Local<Context> context = isolate->GetCurrentContext();
+                Interop::SetValue(call.ArgumentBuffer(0), block);
+                Interop::SetFFIParams(context, enc, &call, argsCount, 1, args);
+
+                ffi_call(parametrizedCall->Cif, FFI_FN(block->invoke), call.ResultBuffer(),
+                         call.ArgsArray());
+
+                Local<Value> result = Interop::GetResult(context, enc, &call, true);
+
+                info.GetReturnValue().Set(result);
+              } catch (NativeScriptException& ex) {
+                ex.ReThrowToV8(isolate);
+              }
             },
             ext)
             .ToLocal(&callback);
@@ -1263,10 +1371,14 @@ Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* type
               const TypeEncoding* typeEncoding = wrapper->ParametersEncoding();
 
               Local<Context> context = isolate->GetCurrentContext();
-              CMethodCall methodCall(context, functionPointer, typeEncoding, args, false, false);
-              Local<Value> result = Interop::CallFunction(methodCall);
+              try {
+                CMethodCall methodCall(context, functionPointer, typeEncoding, args, false, false);
+                Local<Value> result = Interop::CallFunction(methodCall);
 
-              info.GetReturnValue().Set(result);
+                info.GetReturnValue().Set(result);
+              } catch (NativeScriptException& ex) {
+                ex.ReThrowToV8(isolate);
+              }
             },
             ext)
             .ToLocal(&func);
@@ -1324,23 +1436,34 @@ Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* type
       return Null(isolate);
     }
 
+    auto releaseSurplusOwnedReturn = [&]() {
+      if (releasesOwnedReturn) {
+        [result release];
+      }
+    };
+
     if (marshalToPrimitive && result == [NSNull null]) {
+      releaseSurplusOwnedReturn();
       return Null(isolate);
     }
 
     if ([result isKindOfClass:[@YES class]]) {
-      return v8::Boolean::New(isolate, [result boolValue]);
+      Local<Value> boolean = v8::Boolean::New(isolate, [result boolValue]);
+      releaseSurplusOwnedReturn();
+      return boolean;
     }
 
     if (marshalToPrimitive && [result isKindOfClass:[NSDate class]]) {
       double time = [result timeIntervalSince1970] * 1000.0;
       Local<Value> date;
       if (Date::New(context, time).ToLocal(&date)) {
+        releaseSurplusOwnedReturn();
         return date;
       }
 
       std::ostringstream errorStream;
       errorStream << "Unable to convert " << [result description] << " to a Date object";
+      releaseSurplusOwnedReturn();
       std::string errorMessage = errorStream.str();
       Local<Value> error = Exception::Error(tns::ToV8String(isolate, errorMessage));
       isolate->ThrowException(error);
@@ -1358,7 +1481,9 @@ Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* type
 
       if (marshalToPrimitive) {
         // Convert NSString instances to javascript strings for all instance method calls
-        return tns::ToV8String(isolate, result);
+        Local<Value> string = tns::ToV8String(isolate, result);
+        releaseSurplusOwnedReturn();
+        return string;
       }
     }
 
@@ -1366,13 +1491,16 @@ Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* type
         ![result isKindOfClass:[NSDecimalNumber class]]) {
       // Convert NSNumber instances to javascript numbers for all instance method calls
       double value = [result doubleValue];
+      releaseSurplusOwnedReturn();
       return Number::New(isolate, value);
     }
 
     auto cache = Caches::Get(isolate);
     auto poInstance = ArgConverter::FindCachedInstance(isolate, cache, result);
     if (poInstance != nullptr) {
-      return poInstance->Get(isolate);
+      Local<Value> cached = poInstance->Get(isolate);
+      releaseSurplusOwnedReturn();
+      return cached;
     }
 
     // For NSProxy we will try to read the metadata from
@@ -1382,16 +1510,10 @@ Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* type
 
     ObjCDataWrapper* wrapper = new ObjCDataWrapper(result, te);
     std::vector<std::string> additionalProtocols = Interop::GetAdditionalProtocols(typeEncoding);
-    Local<Value> jsResult =
-        ArgConverter::ConvertArgument(context, wrapper, false, additionalProtocols);
+    Local<Value> jsResult = ArgConverter::ConvertArgument(context, wrapper, additionalProtocols);
 
     if (ownsReturnedObject || isInitializer) {
       [result release];
-    }
-
-    if ([result isKindOfClass:[NSArray class]]) {
-      // attach Symbol.iterator to the instance
-      SymbolIterator::Set(context, jsResult);
     }
 
     tns::DeleteWrapperIfUnused(isolate, jsResult, wrapper);
@@ -1804,7 +1926,9 @@ Local<Value> Interop::CallFunctionInternal(MethodCall& methodCall) {
     SEL selector = methodCall.selector_;
     if (isInstanceMethod) {
       SEL swizzledMethodSelector = Interop::GetSwizzledMethodSelector(selector);
-      if ([methodCall.target_ respondsToSelector:swizzledMethodSelector]) {
+      // Not -respondsToSelector:, which a JS class may implement by calling
+      // its base implementation through this very path.
+      if (class_respondsToSelector(object_getClass(methodCall.target_), swizzledMethodSelector)) {
         selector = swizzledMethodSelector;
       }
 
@@ -1826,8 +1950,24 @@ Local<Value> Interop::CallFunctionInternal(MethodCall& methodCall) {
       methodCall.typeEncoding_->type == BinaryTypeEncodingType::InstanceTypeEncoding;
   bool marshalToPrimitive = methodCall.isPrimitiveFunction_ || !isInstanceReturnType;
 
-  Interop::SetFFIParams(methodCall.context_, methodCall.typeEncoding_, &call, argsCount,
-                        initialParameterIndex, methodCall.args_);
+  try {
+    Interop::SetFFIParams(methodCall.context_, methodCall.typeEncoding_, &call, argsCount,
+                          initialParameterIndex, methodCall.args_);
+  } catch (...) {
+    // The initializer that would have consumed it never runs.
+    if (methodCall.receiverAllocatedForCall_) {
+      [methodCall.target_ release];
+    }
+    throw;
+  }
+
+  if (initialParameterIndex > 1) {
+    int consumed = ConsumedObjectArgumentIndex(methodCall.selector_, methodCall.typeEncoding_,
+                                               argsCount - initialParameterIndex);
+    if (consumed >= 0) {
+      [*static_cast<id*>(call.ArgumentBuffer(initialParameterIndex + consumed)) retain];
+    }
+  }
 
   void* errorRef = nullptr;
   if (methodCall.provideErrorOutParameter_) {
@@ -1876,8 +2016,8 @@ Local<Value> Interop::CallFunctionInternal(MethodCall& methodCall) {
     }
 
     ObjCDataWrapper* wrapper = new ObjCDataWrapper((id)e);
-    Local<Value> nativeWrapper =
-        ArgConverter::CreateJsWrapper(context, wrapper, Local<Object>(), true);
+    Local<Value> nativeWrapper = ArgConverter::CreateJsWrapper(context, wrapper, Local<Object>());
+    tns::DeleteWrapperIfUnused(isolate, nativeWrapper, wrapper);
     jsErrObj->Set(context, tns::ToV8String(isolate, "nativeException"), nativeWrapper)
         .FromMaybe(false);
 
@@ -1920,8 +2060,8 @@ Local<Value> Interop::CallFunctionInternal(MethodCall& methodCall) {
 
       // Wrap the native NSError instance into a JS object and attach as nativeException
       ObjCDataWrapper* wrapper = new ObjCDataWrapper(error);
-      Local<Value> nativeWrapper =
-          ArgConverter::CreateJsWrapper(context, wrapper, Local<Object>(), true);
+      Local<Value> nativeWrapper = ArgConverter::CreateJsWrapper(context, wrapper, Local<Object>());
+      tns::DeleteWrapperIfUnused(isolate, nativeWrapper, wrapper);
       jsErrObj->Set(context, tns::ToV8String(isolate, "nativeException"), nativeWrapper)
           .FromMaybe(false);
 
@@ -1936,10 +2076,21 @@ Local<Value> Interop::CallFunctionInternal(MethodCall& methodCall) {
     }
   }
 
+  OwnedReturnReceiver receiver = OwnedReturnReceiver::None;
+  if (isInstanceMethod) {
+    if (!ConsumesReceiver(methodCall.selector_, methodCall.isInitializer_)) {
+      receiver = OwnedReturnReceiver::Kept;
+    } else if (methodCall.receiverAllocatedForCall_) {
+      receiver = OwnedReturnReceiver::AllocatedForCall;
+    } else {
+      receiver = OwnedReturnReceiver::Consumed;
+    }
+  }
+
   Local<Value> result =
       Interop::GetResult(methodCall.context_, methodCall.typeEncoding_, &call, marshalToPrimitive,
                          Local<Object>(), false, methodCall.ownsReturnedObject_,
-                         methodCall.returnsUnmanaged_, methodCall.isInitializer_);
+                         methodCall.returnsUnmanaged_, methodCall.isInitializer_, receiver);
 
   // Owned returns, initializers and class factory methods hand out objects JS
   // most likely holds the last reference to. Instance getters do not: their
@@ -1951,79 +2102,6 @@ Local<Value> Interop::CallFunctionInternal(MethodCall& methodCall) {
   }
 
   return result;
-}
-
-// MARK: - Debug Messages for the runtime
-
-void ExecuteWriteValueValidationsAndStopExecutionAndLogStackTrace(Local<Context> context,
-                                                                  const TypeEncoding* typeEncoding,
-                                                                  void* dest, Local<Value> arg) {
-  Isolate* isolate = v8::Isolate::GetCurrent();
-  std::string destName = typeEncoding->details.interfaceDeclarationReference.name.valuePtr();
-  Local<Value> originArg = arg;
-  if (typeEncoding->type == BinaryTypeEncodingType::InterfaceDeclarationReference) {
-    if (originArg->IsObject()) {
-      Local<Object> originObj = originArg.As<Object>();
-      if ((originObj->IsArrayBuffer() || originObj->IsArrayBufferView() ||
-           originObj->IsSharedArrayBuffer()) &&
-          destName != "NSArray") {
-        tns::StopExecutionAndLogStackTrace(isolate);
-      }
-    }
-    if (destName == "NSString" && tns::IsNumber(originArg)) {
-      tns::StopExecutionAndLogStackTrace(isolate);
-    }
-    if (destName == "NSString" && tns::IsBool(originArg)) {
-      tns::StopExecutionAndLogStackTrace(isolate);
-    }
-    if (destName == "NSString" && tns::IsArrayOrArrayLike(isolate, originArg)) {
-      tns::StopExecutionAndLogStackTrace(isolate);
-    }
-  }
-}
-
-bool IsTypeEncondingHandldedByDebugMessages(const TypeEncoding* typeEncoding) {
-  if (typeEncoding->type != BinaryTypeEncodingType::InterfaceDeclarationReference &&
-      typeEncoding->type != BinaryTypeEncodingType::StructDeclarationReference &&
-      typeEncoding->type != BinaryTypeEncodingType::IdEncoding) {
-    return true;
-  } else {
-    return false;
-  }
-}
-
-void LogWriteValueTraceMessage(Local<Context> context, const TypeEncoding* typeEncoding, void* dest,
-                               Local<Value> arg) {
-  Isolate* isolate = v8::Isolate::GetCurrent();
-  std::string destName = typeEncoding->details.interfaceDeclarationReference.name.valuePtr();
-  std::string originName = tns::ToString(isolate, arg);
-  if (originName == "") {
-    // empty string
-    originName = "\"\"";
-  }
-  // NOTE: stringWithFormat is slow, perhaps use different c string concatenation?
-  NSString* message = [NSString stringWithFormat:@"Interop::WriteValue: from {%s} to {%s}",
-                                                 originName.c_str(), destName.c_str()];
-  Log(@"%@", message);
-}
-
-void Interop::ExecuteWriteValueDebugValidationsIfInDebug(Local<Context> context,
-                                                         const TypeEncoding* typeEncoding,
-                                                         void* dest, Local<Value> arg) {
-#ifdef DEBUG
-  id value = Runtime::GetAppConfigValue("logRuntimeDetail");
-  bool logRuntimeDetail = value ? [value boolValue] : false;
-  if (logRuntimeDetail) {
-    if (arg.IsEmpty() || arg->IsNullOrUndefined()) {
-      return;
-    }
-    if (IsTypeEncondingHandldedByDebugMessages(typeEncoding)) {
-      return;
-    }
-    LogWriteValueTraceMessage(context, typeEncoding, dest, arg);
-    ExecuteWriteValueValidationsAndStopExecutionAndLogStackTrace(context, typeEncoding, dest, arg);
-  }
-#endif
 }
 
 }  // namespace tns

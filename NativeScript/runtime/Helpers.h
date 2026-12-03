@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -173,6 +174,26 @@ inline std::string ToString(v8::Isolate* isolate, const NSString* value) {
   return tns::ToString(isolate, tns::ToV8String(isolate, value));
 }
 
+// The exact UTF-8 bytes of `value`, sized by length so an embedded U+0000 is
+// kept (a C-string conversion stops there); nullopt for nil or for a string
+// with a lone surrogate, which has no UTF-8 spelling (-UTF8String returns NULL).
+inline std::optional<std::string> ToExactUtf8(const NSString* value) {
+  if (value == nil) {
+    return std::nullopt;
+  }
+  CFStringRef str = (__bridge CFStringRef)value;
+  const CFRange range = CFRangeMake(0, CFStringGetLength(str));
+  CFIndex byteCount = 0;
+  if (CFStringGetBytes(str, range, kCFStringEncodingUTF8, 0, false, nullptr, 0, &byteCount) !=
+      range.length) {
+    return std::nullopt;
+  }
+  std::string bytes(static_cast<size_t>(byteCount), '\0');
+  CFStringGetBytes(str, range, kCFStringEncodingUTF8, 0, false,
+                   reinterpret_cast<UInt8*>(bytes.data()), byteCount, nullptr);
+  return bytes;
+}
+
 inline NSString* ToNSString(const std::string& v) {
   return [[[NSString alloc] initWithBytes:v.c_str() length:v.length()
                                  encoding:NSUTF8StringEncoding] S_AUTORELEASE];
@@ -292,8 +313,32 @@ v8::Local<v8::Context> GetCreationContextOrCurrent(v8::Isolate* isolate,
 
 // Set/Get/DeleteValue all resolve through proxies: wrapper state is keyed by
 // the Proxy target, so a proxied wrapper yields its target's wrapper.
+// GetValue alone also follows a `this.super` alias to its receiver
+// (SuperAliasReceiver), so code that writes back to an object it read with
+// GetValue must first resolve an alias, or it overwrites the alias's receiver
+// field instead of the wrapper it read.
 void SetValue(v8::Isolate* isolate, const v8::Local<v8::Object>& obj, BaseDataWrapper* value);
 BaseDataWrapper* GetValue(v8::Isolate* isolate, const v8::Local<v8::Value>& val);
+
+// A tagged pointer carries its value in the pointer itself: it is never
+// retained, released or deallocated, and its retain count means nothing. Only
+// x86_64 macOS and Mac Catalyst tag the low bit; every iOS target, the x86_64
+// simulator included, tags the high bit.
+inline bool IsTaggedPointer(id obj) {
+  // Through void*: clang rejects bit tests on ObjC object pointers.
+  uintptr_t bits = reinterpret_cast<uintptr_t>(static_cast<const void*>(obj));
+#if defined(__x86_64__) && (TARGET_OS_OSX || TARGET_OS_MACCATALYST)
+  return (bits & 1) != 0;
+#else
+  return (bits >> 63) != 0;
+#endif
+}
+
+// The receiver a `this.super` alias (ClassBuilder::SuperAccessorGetterCallback)
+// stands for, or empty when obj is not one. An alias keeps its receiver in
+// internal field 0 and the string "super" in internal field 1; it owns no
+// wrapper, so GetValue reads the receiver's at every use.
+v8::Local<v8::Object> SuperAliasReceiver(const v8::Local<v8::Object>& obj);
 
 // What happens when JS touches a wrapper whose native counterpart has already
 // been released (its internal field was neutered by DisposeValue) — a state a
@@ -318,6 +363,50 @@ void SetReleasedObjectPolicy(ReleasedObjectPolicy policy);
 // field unchecked must go through this.
 BaseDataWrapper* GetValueOrReport(v8::Isolate* isolate, const v8::Local<v8::Value>& val,
                                   const char* operation);
+
+// Why an ObjC object's wrapper no longer has its native object. Internal field
+// 0, where the External would otherwise sit, holds a per-isolate Symbol for the
+// reason: GetValue only reads Externals, so every existing caller sees "no
+// wrapper". Reasons are recognised by identity, never by value, because other
+// templates keep raw aligned pointers in field 0, which read back as arbitrary
+// Smis.
+enum class ReleasedReason : int32_t {
+  kNone = 0,
+  // The wrapper's finalizer released it while JS could still reach the
+  // wrapper (only possible through a graph a resurrected wrapper keeps alive).
+  kCollected = 1,
+  // __releaseNativeCounterpart.
+  kExplicit = 2,
+  // Runtime teardown.
+  kTeardown = 3,
+  // A receiver lent to JS while its object ran -dealloc.
+  kDeallocated = 4,
+};
+// Creates the isolate's markers, so marking never allocates in a finalizer.
+void InitReleasedMarkers(v8::Isolate* isolate);
+void MarkReleased(v8::Isolate* isolate, const v8::Local<v8::Object>& obj, ReleasedReason reason);
+// Follows Proxies and `this.super` aliases to the wrapper they stand for.
+ReleasedReason GetReleasedReason(const v8::Local<v8::Value>& val);
+const char* ReleasedReasonMessage(ReleasedReason reason);
+// Counts the access and throws the ReferenceError as a NativeScriptException,
+// for paths that must not reach native code once the error is raised.
+[[noreturn]] void ThrowReleasedObject(v8::Isolate* isolate, ReleasedReason reason,
+                                      const std::string& operation);
+
+// Applies ReleasedObjectPolicy to a released ObjC wrapper reaching native code
+// in place of its object. Throws a ReferenceError under kThrow when `canThrow`;
+// otherwise schedules the `releasednativeaccess` event (deduplicated per
+// object). The caller then passes nil (or NSNull where nil is not allowed).
+// Returns false when it threw.
+bool ReportReleasedObject(v8::Isolate* isolate, const v8::Local<v8::Value>& val,
+                          ReleasedReason reason, const char* operation, bool canThrow);
+
+// Whether the runtime warns when JS state on a wrapper is lost while its native
+// object lives on. Process-wide; defaults to the app's debug flag, overridden by
+// the "wrapperLifetime": { "warnings": bool } app config or ns:runtime's
+// `wrapperLifetimeWarnings` key.
+bool WrapperLifetimeWarningsEnabled();
+void SetWrapperLifetimeWarnings(bool enabled);
 void DeleteValue(v8::Isolate* isolate, const v8::Local<v8::Value>& val);
 bool DeleteWrapperIfUnused(v8::Isolate* isolate, const v8::Local<v8::Value>& obj,
                            BaseDataWrapper* value);
@@ -556,10 +645,11 @@ std::string GetSmartStackTrace(v8::Isolate* isolate, v8::TryCatch* tryCatch = nu
 
 bool LiveSync(v8::Isolate* isolate);
 
+// Legacy: new code uses NS_CHECK / NS_DCHECK / NS_UNREACHABLE (Checks.h), or
+// throws for a condition JS can reach.
 void Assert(bool condition, v8::Isolate* isolate = nullptr,
-            std::string const& reason = std::string());
-
-void StopExecutionAndLogStackTrace(v8::Isolate* isolate);
+            std::string const& reason = std::string(), const char* file = __builtin_FILE(),
+            int line = __builtin_LINE());
 
 // Helpers from Node
 inline v8::Local<v8::String> OneByteString(v8::Isolate* isolate, const char* data, int length) {

@@ -20,6 +20,11 @@ class WorkerInspectorClient;
 
 namespace tns {
 
+// Whether the calling thread is the one `isolate`'s runtime runs on (its event
+// loop's thread). JS can also run on other threads, any that take the
+// isolate's Locker. Several runtimes may share a thread. Defined in Runtime.mm.
+bool OnRuntimeThreadOf(v8::Isolate* isolate);
+
 class PrimitiveDataWrapper;
 struct ObjectWeakCallbackState;
 class EventLoop;
@@ -394,9 +399,11 @@ class UnmanagedTypeWrapper : public BaseDataWrapper {
 class ObjCDataWrapper : public BaseDataWrapper {
  public:
   ObjCDataWrapper(id data, const TypeEncoding* typeEncoding = nullptr)
-      : data_(data),
+      : bornOnRuntimeThread_(OnRuntimeThreadOf(v8::Isolate::TryGetCurrent())),
+        data_(data),
         typeEncoding_(typeEncoding),
         klass_(object_getClass(data)) {}
+  ~ObjCDataWrapper();
 
   const WrapperType Type() { return WrapperType::ObjCObject; }
 
@@ -409,6 +416,11 @@ class ObjCDataWrapper : public BaseDataWrapper {
   bool IsAdapterClaim() { return this->adapterClaim_; }
   void MarkAdapterClaim() { this->adapterClaim_ = true; }
 
+  // Whether the object first reached JS on its runtime's thread, the stand-in
+  // for "belongs to that thread": its native release must happen there too.
+  bool BornOnRuntimeThread() { return this->bornOnRuntimeThread_; }
+  void SetBornOnRuntimeThread() { this->bornOnRuntimeThread_ = true; }
+
   const TypeEncoding* TypeEncoding() { return this->typeEncoding_; }
 
   // The class Data() had when this wrapper was built. Data() alone cannot tell
@@ -416,8 +428,31 @@ class ObjCDataWrapper : public BaseDataWrapper {
   // anything keyed on the raw pointer needs this to detect a recycled slot.
   Class Klass() { return this->klass_; }
 
+  // Set for a wrapper whose handle ObjectManager::ReconcileOwnership keeps
+  // strong while native code also retains the object, and weak once the
+  // Instances entry is its only owner. The handle's finalizer state, needed to
+  // re-arm it after a strong period.
+  ObjectWeakCallbackState* OwnershipState() { return this->ownershipState_; }
+  void SetOwnershipState(ObjectWeakCallbackState* state) { this->ownershipState_ = state; }
+
+  // Registration state of a wrapper adopted by WrapperLifetime; null otherwise.
+  // A wrapper has at most one of OwnershipState and LifetimeState.
+  ObjectWeakCallbackState* LifetimeState() { return this->lifetimeState_; }
+  void SetLifetimeState(ObjectWeakCallbackState* state) {
+    this->lifetimeState_ = state;
+  }
+
+  // A wrapper that holds no reference to its object (one made for an object
+  // already deallocating), so nothing may release on its behalf.
+  bool IsBorrowed() { return this->borrowed_; }
+  void MarkBorrowed() { this->borrowed_ = true; }
+
  private:
   bool adapterClaim_ = false;
+  bool borrowed_ = false;
+  bool bornOnRuntimeThread_;
+  ObjectWeakCallbackState* ownershipState_ = nullptr;
+  ObjectWeakCallbackState* lifetimeState_ = nullptr;
   id data_;
   const tns::TypeEncoding* typeEncoding_;
   Class klass_;
@@ -488,7 +523,10 @@ class AnonymousFunctionWrapper : public BaseDataWrapper {
 class BlockWrapper : public BaseDataWrapper {
  public:
   BlockWrapper(void* block, const TypeEncoding* typeEncoding, bool ownsBlock)
-      : block_(block), typeEncoding_(typeEncoding), ownsBlock_(ownsBlock) {}
+      : block_(block),
+        typeEncoding_(typeEncoding),
+        ownsBlock_(ownsBlock),
+        bornOnRuntimeThread_(OnRuntimeThreadOf(v8::Isolate::TryGetCurrent())) {}
 
   const WrapperType Type() { return WrapperType::Block; }
 
@@ -498,10 +536,14 @@ class BlockWrapper : public BaseDataWrapper {
 
   bool OwnsBlock() { return this->ownsBlock_; }
 
+  // See ObjCDataWrapper::BornOnRuntimeThread.
+  bool BornOnRuntimeThread() { return this->bornOnRuntimeThread_; }
+
  private:
   void* block_;
   const TypeEncoding* typeEncoding_;
   bool ownsBlock_;
+  bool bornOnRuntimeThread_;
 };
 
 class FunctionReferenceTypeWrapper : public BaseDataWrapper {

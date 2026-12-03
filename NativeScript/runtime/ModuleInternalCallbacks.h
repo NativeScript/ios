@@ -44,7 +44,8 @@ struct LoaderVocabulary {
   // Distinguishes "no vocabulary supplied" (mechanical canonicalization only)
   // from "supplied, and empty" — an empty vocabulary is explicit policy.
   bool canonicalizationConfigured = false;
-  // URL substrings whose modules are always re-fetched, never cached.
+  // URL substrings whose modules are re-requested on every import instead of
+  // being reused from the registry.
   std::vector<std::string> volatilePatterns;
 };
 
@@ -115,6 +116,8 @@ v8::MaybeLocal<v8::Module> GetOrCreateRequireFacade(
 
 // Authoritative HTTP URL loader for dev-served ESM. This compiles and
 // registers the module under its canonical URL key without evaluating it.
+// `requestedUrl` must be spelled by NormalizeHttpModuleUrl: it is fetched as is
+// and its key derives from it without spelling it again.
 v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(
     v8::Isolate* isolate, v8::Local<v8::Context> context,
     const std::string& requestedUrl);
@@ -143,6 +146,12 @@ v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(
 // Compilation runs no user code, so pre-compiling the closure cannot change
 // evaluation order: V8 still evaluates in spec order from the root.
 //
+// `fetchDeadline` bounds the walk's HTTP fetches as an absolute CFAbsoluteTime
+// (double; 0 = unbounded): each attempt clamps its request timeout to the
+// time remaining and transport-error retries stop once no budget is left.
+// Callers that pump for the load pass their own wait deadline so a fetch can
+// never outlive the wait; callers that simply queue work pass 0.
+//
 // `onComplete(ok, errorMessage, context)` runs exactly once on the isolate's
 // JS thread with the isolate entered and `context` (the context captured at
 // start) already scoped. `ok` is false only when an HTTP ROOT fetch/compile
@@ -152,7 +161,7 @@ v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(
 // modes and steals no error text.
 void StartModuleGraphLoad(
     v8::Isolate* isolate, v8::Local<v8::Context> context,
-    const std::string& root,
+    const std::string& root, double fetchDeadline,
     std::function<void(bool ok, const std::string& errorMessage,
                        v8::Local<v8::Context> context)>
         onComplete);
@@ -206,8 +215,8 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
 // calling isolate only.
 bool SetImportMap(const std::string& json, std::string* error);
 
-// Set URL patterns that should bypass module cache (e.g. "?v=", "/hot/") on
-// the calling isolate.
+// Set URL patterns that should bypass the module registry (e.g. "?v=", "/hot/")
+// on the calling isolate.
 void SetVolatilePatterns(const std::vector<std::string>& patterns);
 
 // ─────────────────────────────────────────────────────────────
@@ -230,6 +239,8 @@ void SetVolatilePatterns(const std::vector<std::string>& patterns);
 //                                      filename/URL and splits the two
 //                                      exported flavors)
 //   - canonicalizeHttpUrlKey(url)     (debug builds only; test diagnostic)
+//   - remoteUrlMatchesAllowlist(url, entries)
+//                                     (debug builds only; test diagnostic)
 //
 // Worker teardown across HMR cycles is userland: the dev client intercepts
 // the global `Worker` constructor and terminates tracked instances

@@ -1,4 +1,5 @@
 #include "Runtime.h"
+#include "DataWrapper.h"
 #include <chrono>
 #include <string>
 #include "ArgConverter.h"
@@ -31,16 +32,22 @@
 
 #include "IsolateWrapper.h"
 
+#include <TargetConditionals.h>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
+#if TARGET_OS_MACCATALYST
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include "HttpLoader.h"
 #include "ModuleBinding.hpp"
 #include "ModuleInternalCallbacks.h"
-#include "napi/NapiEnv.h"
+#include "ModuleUrl.h"
 #include "URLImpl.h"
 #include "URLPatternImpl.h"
 #include "URLSearchParamsImpl.h"
+#include "napi/NapiEnv.h"
 
 using namespace v8;
 using namespace std;
@@ -70,31 +77,7 @@ static void InitializeImportMetaObject(Local<Context> context, Local<Module> mod
 
   std::string modulePath = tns::LookupModuleKeyForModule(isolate, module);
 
-  auto hasUrlScheme = [](const std::string& s) -> bool {
-    if (s.empty()) return false;
-    size_t colonPos = s.find(':');
-    if (colonPos == 0 || colonPos == std::string::npos) return false;
-    size_t slashPos = s.find('/');
-    if (slashPos != std::string::npos && slashPos < colonPos) return false;
-    for (size_t i = 0; i < colonPos; i++) {
-      char c = s[i];
-      const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-                      c == '+' || c == '-' || c == '.';
-      if (!ok) return false;
-    }
-    return true;
-  };
-
-  // Compute import.meta.url.
-  std::string moduleUrl;
-  if (modulePath.empty()) {
-    moduleUrl = "file:///app/";
-  } else if (hasUrlScheme(modulePath)) {
-    moduleUrl = modulePath;
-  } else {
-    std::string base = tns::ReplaceAll(modulePath, RuntimeConfig.BaseDir, "");
-    moduleUrl = "file://" + base;
-  }
+  const std::string moduleUrl = tns::ReportedModuleUrl(modulePath);
 
   Local<String> url =
       String::NewFromUtf8(isolate, moduleUrl.c_str(), NewStringType::kNormal).ToLocalChecked();
@@ -105,40 +88,17 @@ static void InitializeImportMetaObject(Local<Context> context, Local<Module> mod
           url)
       .Check();
 
-  // Compute import.meta.dirname.
-  //
-  // Spec (Node.js): `import.meta.dirname` is the OS-path of the
-  // directory containing the module — equivalent to `path.dirname(
-  // fileURLToPath(import.meta.url))`. It only makes sense for modules
-  // backed by the local filesystem.
-  //
-  // For URL-backed modules (HTTP, blob, etc.) there is no
-  // filesystem directory. We return the URL with the final segment
-  // stripped — a best-effort answer that's stable across cycles and
-  // useful for log lines / source maps. Consumers that genuinely need
-  // a filesystem path should already be guarding on `meta.url`'s
-  // scheme before using `meta.dirname`.
+  // As in Node, import.meta.dirname exists only for a module loaded from the
+  // filesystem: path.dirname(fileURLToPath(import.meta.url)), taken from the
+  // same base-stripped path the url reports. A module whose key carries a URL
+  // scheme (http(s), blob:, builtins) has no directory and gets no property.
+  if (tns::HasUrlScheme(modulePath)) {
+    return;
+  }
   std::string dirname;
   if (modulePath.empty()) {
     dirname = "/app";
-  } else if (hasUrlScheme(modulePath)) {
-    size_t schemeEnd = modulePath.find("://");
-    size_t pathStart =
-        (schemeEnd == std::string::npos) ? std::string::npos : modulePath.find('/', schemeEnd + 3);
-    size_t lastSlash = modulePath.find_last_of('/');
-    if (pathStart != std::string::npos && lastSlash != std::string::npos && lastSlash > pathStart) {
-      dirname = modulePath.substr(0, lastSlash);
-    } else {
-      // No path beyond the host (`http://host`) or scheme without `//`
-      // (`node:fs`, `blob:abc`). Keep the identity intact.
-      dirname = modulePath;
-    }
   } else {
-    // Derived from the same base-stripped path `import.meta.url` reports, so
-    // the documented equivalence holds: dirname is
-    // `path.dirname(fileURLToPath(import.meta.url))`. Taking it from the raw
-    // path instead reported a container-absolute directory for a module whose
-    // url said `file:///app/…`.
     const std::string appRelative = tns::ReplaceAll(modulePath, RuntimeConfig.BaseDir, "");
     size_t lastSlash = appRelative.find_last_of("/\\");
     if (lastSlash != std::string::npos && lastSlash > 0) {
@@ -217,6 +177,42 @@ void Runtime::Initialize() {
   ExternalMemory::StartMemoryPressureMonitoring();
 }
 
+#if TARGET_OS_MACCATALYST
+// Mac Catalyst ships V8 with its JIT tiers, but a hardened-runtime process may
+// only map JIT memory with com.apple.security.cs.allow-jit (or
+// allow-unsigned-executable-memory). V8 does not fall back on its own: without
+// --jitless it dies at its first code-space allocation, so ask the kernel the
+// same question V8 will.
+static bool CanMapJitMemory() {
+  const size_t size = static_cast<size_t>(getpagesize());
+  void* memory = mmap(nullptr, size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                      MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+  if (memory == MAP_FAILED) {
+    return false;
+  }
+  munmap(memory, size);
+  return true;
+}
+
+// `"ios": { "jit": false }` in the app's package.json forces the interpreter;
+// otherwise the JIT runs whenever the process may map JIT memory.
+static bool ShouldEnableJit() {
+  id iosConfig = Runtime::GetAppConfigValue("ios");
+  id jitValue = [iosConfig isKindOfClass:[NSDictionary class]] ? iosConfig[@"jit"] : nil;
+  if ([jitValue isKindOfClass:[NSNumber class]] && ![jitValue boolValue]) {
+    return false;
+  }
+  if (CanMapJitMemory()) {
+    return true;
+  }
+  if (jitValue != nil) {
+    Log(@"NativeScript: \"ios.jit\" is set, but this process may not map JIT memory (missing "
+        @"the com.apple.security.cs.allow-jit entitlement?). Running without the JIT.");
+  }
+  return false;
+}
+#endif
+
 Runtime::Runtime(const RuntimeOptions& options) : workerId_(options.workerId) {
   currentRuntime_ = this;
   workerCache_ = Caches::Workers;
@@ -228,10 +224,14 @@ Runtime::Runtime(const RuntimeOptions& options) : workerId_(options.workerId) {
     //     : platform::NewDefaultPlatform();
 
     // Flags must be set before V8::Initialize(), which freezes them; changing a
-    // flag afterwards aborts the process. Don't pass --jitless either:
-    // v8_enable_lite_mode already implies it and makes the flag read-only,
-    // which is likewise fatal to set.
+    // flag afterwards aborts the process. iOS V8 is built in lite mode, which
+    // already implies --jitless; only Mac Catalyst decides at launch.
     std::string flags = RuntimeConfig.IsDebug ? "--expose_gc" : "--expose_gc --no-lazy";
+#if TARGET_OS_MACCATALYST
+    if (!ShouldEnableJit()) {
+      flags += " --jitless";
+    }
+#endif
     V8::SetFlagsFromString(flags.c_str(), flags.size());
 
     // wrap the default platform so foreground tasks ride each runtime
@@ -265,6 +265,7 @@ Runtime::Runtime(const RuntimeOptions& options) : workerId_(options.workerId) {
 #endif
   Isolate* isolate = Isolate::New(create_params);
   runtimeLoop_ = CFRunLoopGetCurrent();
+  runtimeThread_ = pthread_self();
   // v8 already asked for this isolate's task runner during Isolate::New, so
   // the registry may hold an unbound loop - or a stopped one, when a worker
   // isolate reuses a disposed isolate's address. Refresh, then attach to this
@@ -387,6 +388,14 @@ Runtime::~Runtime() {
   currentRuntime_ = nullptr;
 }
 
+bool OnRuntimeThreadOf(v8::Isolate* isolate) {
+  if (isolate == nullptr) {
+    return false;
+  }
+  Runtime* runtime = Runtime::GetRuntime(isolate);
+  return runtime != nullptr && runtime->IsOnRuntimeThread();
+}
+
 Runtime* Runtime::GetRuntime(v8::Isolate* isolate) {
   return static_cast<Runtime*>(isolate->GetData(Constants::RUNTIME_SLOT));
 }
@@ -455,9 +464,11 @@ void Runtime::Init() {
   Local<Context> context = Context::New(isolate, nullptr, globalTemplate);
   context->Enter();
 
-  // Drain tracked unhandled promise rejections once per runloop turn, just
-  // before the loop sleeps. The info pointer is the isolate; the callback
-  // re-validates liveness because the isolate may be torn down between turns.
+  // The event loop drains tracked unhandled promise rejections after each of
+  // its tasks; this observer catches rejections from JS entered any other way
+  // (native callbacks, NSTimer blocks) once per runloop turn, just before the
+  // loop sleeps. The info pointer is the isolate; the callback re-validates
+  // liveness because the isolate may be torn down between turns.
   CFRunLoopObserverContext observerContext = {0, isolate, nullptr, nullptr, nullptr};
   rejectionObserver_ =
       CFRunLoopObserverCreate(kCFAllocatorDefault, kCFRunLoopBeforeWaiting, /*repeats*/ true,
@@ -753,20 +764,7 @@ void Runtime::DrainRejectionsObserver(CFRunLoopObserverRef observer, CFRunLoopAc
   if (!Runtime::IsAlive(isolate)) {
     return;
   }
-  auto cache = Caches::Get(isolate);
-  // HasPending is an atomic read: OnReject can run on any thread holding the
-  // v8::Locker, so pending_ itself must only be touched under the lock below.
-  if (!cache->IsValid() || cache->PromiseRejections == nullptr ||
-      !cache->PromiseRejections->HasPending()) {
-    return;
-  }
-
-  v8::Locker locker(isolate);
-  Isolate::Scope isolate_scope(isolate);
-  HandleScope handle_scope(isolate);
-  Local<Context> context = cache->GetContext();
-  Context::Scope context_scope(context);
-  cache->PromiseRejections->Drain(context);
+  PromiseRejectionTracker::DrainIfPending(isolate);
 }
 
 bool Runtime::IsAlive(const Isolate* isolate) {
@@ -810,12 +808,12 @@ napi_env Runtime::GetNapiEnvIfAlive(const Runtime* runtime) {
   SpinLock lock(isolatesMutex_);
   for (Isolate* isolate : Runtime::isolates_) {
     Runtime* candidate = GetRuntime(isolate);
-    // The home-loop comparison closes the allocator-reuse (ABA) hole: a stale
-    // thread-local can only exist on the dead runtime's home thread, and a
-    // recycled same-address Runtime homed on this thread would have
+    // The home-thread comparison closes the allocator-reuse (ABA) hole: a
+    // stale thread-local can only exist on the dead runtime's home thread, and
+    // a recycled same-address Runtime homed on this thread would have
     // overwritten that thread-local — so an address match with a foreign home
-    // loop can only be a recycled pointer.
-    if (candidate == runtime && candidate->RuntimeLoop() == CFRunLoopGetCurrent()) {
+    // thread can only be a recycled pointer.
+    if (candidate == runtime && candidate->IsOnRuntimeThread()) {
       return candidate->GetNapiEnv();
     }
   }

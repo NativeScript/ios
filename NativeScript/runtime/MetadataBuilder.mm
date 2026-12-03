@@ -1,5 +1,6 @@
 #include "MetadataBuilder.h"
 #include <Foundation/Foundation.h>
+#include <algorithm>
 #include "ArgConverter.h"
 #include "Caches.h"
 #include "Constants.h"
@@ -11,9 +12,12 @@
 #include "ObjectManager.h"
 #include "Runtime.h"
 #include "RuntimeConfig.h"
+#include "SymbolIterator.h"
 #include "SymbolLoader.h"
 #include "Tasks.h"
 #include "Worker.h"
+#include "WrapperLifetime.h"
+#include "WrapperLifetimeCanary.h"
 
 using namespace v8;
 
@@ -54,6 +58,12 @@ bool ResolveProxyReceiver(Isolate* isolate, Local<Object>& receiver, const char*
                       (wrapper->Type() == WrapperType::ObjCObject ||
                        wrapper->Type() == WrapperType::ObjCAllocObject);
     if (!isClass && !isInstance) {
+      if (tns::GetReleasedReason(target) != tns::ReleasedReason::kNone) {
+        // A released wrapper: the call reports it the same way as on the
+        // target directly.
+        receiver = target.As<Object>();
+        return true;
+      }
       reason = "on a Proxy whose target is not a native object";
     }
   }
@@ -68,6 +78,26 @@ bool ResolveProxyReceiver(Isolate* isolate, Local<Object>& receiver, const char*
   return true;
 }
 
+// The receiver an instance member dispatches on. A native class constructor
+// makes it a class-side call: the result is empty and `klass` becomes that
+// class. Any other receiver is returned as is, and ArgConverter::Invoke rejects
+// one that is not a native object.
+Local<Object> InstanceMemberReceiver(Isolate* isolate, Local<Object> receiver, Class& klass) {
+  if (receiver->InternalFieldCount() > 0 || !receiver->IsFunction()) {
+    return receiver;
+  }
+  BaseDataWrapper* wrapper = tns::GetValue(isolate, receiver);
+  if (wrapper == nullptr || wrapper->Type() != WrapperType::ObjCClass) {
+    return receiver;
+  }
+  klass = static_cast<ObjCClassWrapper*>(wrapper)->Klass();
+  return Local<Object>();
+}
+
+void ThrowTypeError(Isolate* isolate, const std::string& message) {
+  isolate->ThrowException(Exception::TypeError(tns::ToV8String(isolate, message)));
+}
+
 // Internal field layout: see StructWrapper. The parent<->view cycle is plain
 // JS, so the collector can reclaim it.
 constexpr int kStructParentField = StructWrapper::kParentField;
@@ -77,6 +107,313 @@ constexpr int kStructFirstViewField = StructWrapper::kFirstViewField;
 // field that is not a struct) above them.
 constexpr int kStructViewSlotShift = 16;
 constexpr int32_t kStructFieldIndexMask = (1 << kStructViewSlotShift) - 1;
+}  // namespace
+
+// One native property setter a native class's prototype was built with
+// (NativeSetters). Lives as long as the isolate; `item` is emptied for good
+// once JS changes the name on that prototype.
+struct NativeSetter {
+  Global<v8::Name> name;
+  MetadataBuilder::CacheItem<PropertyMeta>* item;
+};
+
+// The native property setters a native class's prototype was built with, for
+// FindNativeSetter. JS can replace one only by defining the name on that
+// prototype, which its definer sees, and a name the prototype's own handlers
+// see defined or assigned is forgotten for good. A deleted accessor needs no
+// such care: the prototype then no longer has the property.
+struct NativeSetters {
+  // In the order RegisterInstanceProperties installed them: a later accessor
+  // of a name replaces the earlier one on the prototype.
+  std::vector<std::pair<std::string, MetadataBuilder::CacheItem<PropertyMeta>*>> installed;
+  // By the name's identity hash. Names reaching an interceptor are internalized,
+  // so a lookup compares identities. Filled once by Index: entries never move
+  // afterwards, as FindNativeSetter hands out pointers to them.
+  robin_hood::unordered_map<int, std::vector<NativeSetter>> byHash;
+
+  NativeSetter* Find(Local<v8::Name> name) {
+    auto it = byHash.find(name->GetIdentityHash());
+    if (it == byHash.end()) {
+      return nullptr;
+    }
+    for (NativeSetter& entry : it->second) {
+      if (entry.name == name) {
+        return &entry;
+      }
+    }
+    return nullptr;
+  }
+
+  // Moves `installed` into `byHash`, keeping the last accessor of each name.
+  void Index(Isolate* isolate) {
+    for (const auto& [jsName, item] : installed) {
+      Local<v8::Name> name =
+          v8::String::NewFromUtf8(isolate, jsName.c_str(), NewStringType::kInternalized)
+              .ToLocalChecked();
+      MetadataBuilder::CacheItem<PropertyMeta>* setter = item->meta_->hasSetter() ? item : nullptr;
+      if (NativeSetter* entry = Find(name)) {
+        entry->item = setter;
+      } else if (setter != nullptr) {
+        byHash[name->GetIdentityHash()].push_back({Global<v8::Name>(isolate, name), setter});
+      }
+    }
+    installed.clear();
+    installed.shrink_to_fit();
+  }
+
+  void Forget(Isolate* isolate, Local<v8::Name> name) {
+    auto it = byHash.find(name->GetIdentityHash());
+    if (it == byHash.end()) {
+      return;
+    }
+    for (NativeSetter& entry : it->second) {
+      if (entry.name.Get(isolate)->StrictEquals(name)) {
+        entry.item = nullptr;
+      }
+    }
+  }
+};
+
+namespace {
+
+// Per-isolate: each native class prototype carries its NativeSetters under a
+// private key.
+struct NativeSetterState {
+  Global<Private> key;
+  std::vector<std::unique_ptr<NativeSetters>> prototypes;
+};
+
+void PublishNativeSetters(Isolate* isolate, Local<Context> context, Local<Object> prototype,
+                          std::unique_ptr<NativeSetters> setters) {
+  NativeSetterState* state = Caches::StateFor<NativeSetterState>(isolate);
+  if (state == nullptr) {
+    return;
+  }
+  if (state->key.IsEmpty()) {
+    state->key.Reset(isolate, Private::New(isolate, tns::ToV8String(isolate, "nativeSetters")));
+  }
+  setters->Index(isolate);
+  bool marked = false;
+  if (!prototype
+           ->SetPrivate(context, state->key.Get(isolate),
+                        External::New(isolate, setters.get(), v8::kExternalPointerTypeTagDefault))
+           .To(&marked) ||
+      !marked) {
+    return;
+  }
+  state->prototypes.push_back(std::move(setters));
+}
+
+NativeSetters* NativeSettersOf(Isolate* isolate, Local<Context> context, Local<Object> prototype) {
+  NativeSetterState* state = Caches::ExistingStateFor<NativeSetterState>(isolate);
+  if (state == nullptr || state->key.IsEmpty()) {
+    return nullptr;
+  }
+  Local<Value> marker;
+  if (!prototype->GetPrivate(context, state->key.Get(isolate)).ToLocal(&marker) ||
+      !marker->IsExternal()) {
+    return nullptr;
+  }
+  return static_cast<NativeSetters*>(
+      marker.As<External>()->Value(v8::kExternalPointerTypeTagDefault));
+}
+
+// From a native class prototype's own handlers, which see JS define or assign
+// `property` on that prototype.
+void ForgetNativeSetter(Isolate* isolate, Local<Object> prototype, Local<v8::Name> property) {
+  if (GetWrapperLifetimeMode() != WrapperLifetimeMode::kCanary) {
+    return;
+  }
+  if (NativeSetters* setters = NativeSettersOf(isolate, isolate->GetCurrentContext(), prototype)) {
+    setters->Forget(isolate, property);
+  }
+}
+
+// The property the native member guard is defining on an object whose
+// handlers already saw the write: a native class prototype's handlers must
+// not swizzle twice, nor take a guard's accessor pair for a native property's.
+// Only that object and name: JS the definition runs, such as a Proxy's
+// defineProperty trap, can assign other members, which must still swizzle.
+class DefiningGuardedMember {
+ public:
+  DefiningGuardedMember(Isolate* isolate, Local<Object> object, Local<v8::Name> name)
+      : isolate_(isolate), object_(object), name_(name), previous_(current_) {
+    current_ = this;
+  }
+  ~DefiningGuardedMember() { current_ = previous_; }
+
+  // The innermost definition is `property` on `holder` itself.
+  static bool Defines(Isolate* isolate, Local<Object> holder, Local<v8::Name> property) {
+    const DefiningGuardedMember* defining = current_;
+    return defining != nullptr && defining->isolate_ == isolate && defining->object_ == holder &&
+           defining->name_->StrictEquals(property);
+  }
+
+ private:
+  static thread_local const DefiningGuardedMember* current_;
+  Isolate* isolate_;
+  Local<Object> object_;
+  Local<v8::Name> name_;
+  const DefiningGuardedMember* previous_;
+};
+
+thread_local const DefiningGuardedMember* DefiningGuardedMember::current_ = nullptr;
+
+struct NativeMemberGuardState {
+  // (function (f) { return function () { return f; }; }): the getter is a JS
+  // closure, since an API getter sends `super.m` loads to the slow path.
+  Global<v8::Function> getterFactory;
+  // Marks the getters MetadataBuilder::GuardNativeCalledMethods installs.
+  Global<Private> nativeCalledGetter;
+};
+
+NativeMemberGuardState* GuardState(Isolate* isolate, Local<Context> context) {
+  NativeMemberGuardState* state = Caches::StateFor<NativeMemberGuardState>(isolate);
+  if (state == nullptr || !state->getterFactory.IsEmpty()) {
+    return state;
+  }
+  Local<Script> script;
+  Local<Value> factory;
+  if (!Script::Compile(context, tns::ToV8String(isolate, "(function (f) { return function () { "
+                                                         "return f; }; })"))
+           .ToLocal(&script) ||
+      !script->Run(context).ToLocal(&factory) || !factory->IsFunction()) {
+    return nullptr;
+  }
+  state->getterFactory.Reset(isolate, factory.As<v8::Function>());
+  state->nativeCalledGetter.Reset(isolate, Private::New(isolate));
+  return state;
+}
+
+std::string DescribeMemberName(Isolate* isolate, Local<v8::Name> name) {
+  if (name->IsSymbol()) {
+    Local<Value> description = name.As<Symbol>()->Description(isolate);
+    return "[" + (description->IsString() ? tns::ToString(isolate, description) : "") + "]";
+  }
+  return tns::ToString(isolate, name);
+}
+
+// A wrapper of a native object, a released one included, or a Proxy or
+// `this.super` alias of one.
+bool IsNativeObject(Isolate* isolate, Local<Object> receiver) {
+  BaseDataWrapper* wrapper = tns::GetValue(isolate, receiver);
+  return wrapper != nullptr ? wrapper->Type() == WrapperType::ObjCObject ||
+                                  wrapper->Type() == WrapperType::ObjCAllocObject
+                            : tns::GetReleasedReason(receiver) != ReleasedReason::kNone;
+}
+
+// `reason` says why native code never sees the assignment.
+void ThrowShadowing(Isolate* isolate, Local<Object> receiver, Local<v8::Name> name,
+                    const char* reason) {
+  // The JS class name: the native one can be a private class cluster member.
+  std::string className;
+  Local<Value> target = tns::UnwrapProxy(receiver);
+  if (!target.IsEmpty() && target->IsObject()) {
+    className = tns::ToString(isolate, target.As<Object>()->GetConstructorName());
+  }
+  std::string message =
+      "Cannot assign '" + DescribeMemberName(isolate, name) + "' on an instance of " + className +
+      ": " + reason + " (wrapperLifetime mode \"" +
+      WrapperLifetimeModeName(GetWrapperLifetimeMode()) +
+      "\", debug builds). Override the method on a class instead (extend() or a subclass), "
+      "define a JS-only property with Object.defineProperty, or set \"wrapperLifetime\": { "
+      "\"allowShadowingNativeMembers\": true } in the app config.";
+  isolate->ThrowException(Exception::TypeError(tns::ToV8String(isolate, message)));
+}
+
+// The guard's setter: `info.Data()` is the member's name. An own property on a
+// native object never reaches native code, which calls the class's
+// implementation, so assigning a native method's name there throws. Any other
+// receiver, such as a class prototype (whose handlers have swizzled already)
+// or an object inheriting from a native one, gets the own data property an
+// ordinary assignment would create.
+void NativeMemberGuardSetter(const FunctionCallbackInfo<Value>& info) {
+  Isolate* isolate = info.GetIsolate();
+  Local<v8::Name> name = info.Data().As<v8::Name>();
+  Local<Object> receiver = info.This();
+  if (IsNativeObject(isolate, receiver)) {
+    ThrowShadowing(isolate, receiver, name,
+                   "it would shadow the native method for JS callers only, since native code "
+                   "never calls JS own properties of a native object");
+    return;
+  }
+  DefiningGuardedMember defining(isolate, receiver, name);
+  (void)receiver->CreateDataProperty(isolate->GetCurrentContext(), name,
+                                     info.Length() > 0 ? info[0] : v8::Undefined(isolate));
+}
+
+// The setter of a JS-extended class's method native code calls
+// (GuardNativeCalledMethods): `info.Data()` is the method's name. Native code
+// calls the function the class captured when it was built, never an
+// instance's own property, so assigning the name on a native object throws.
+// Any other receiver, such as a subclass's prototype or an object inheriting
+// from an instance, gets the own data property an ordinary assignment would
+// create.
+void NativeCalledMethodSetter(const FunctionCallbackInfo<Value>& info) {
+  Isolate* isolate = info.GetIsolate();
+  Local<v8::Name> name = info.Data().As<v8::Name>();
+  Local<Object> receiver = info.This();
+  if (IsNativeObject(isolate, receiver)) {
+    ThrowShadowing(isolate, receiver, name,
+                   "native code calls the class's implementation of this method, so it would "
+                   "never see the instance's own property, which would change the method for JS "
+                   "callers only");
+    return;
+  }
+  DefiningGuardedMember defining(isolate, receiver, name);
+  (void)receiver->CreateDataProperty(isolate->GetCurrentContext(), name,
+                                     info.Length() > 0 ? info[0] : v8::Undefined(isolate));
+}
+
+// Turns `prototype`'s own writable, configurable, function-valued data
+// property `name` into an accessor pair whose getter returns that same
+// function and whose setter is `setter`, with `name` as its data. Keeps the
+// property's enumerability; configurable, so an assignment the setter allows
+// can replace it. The getter, or empty when `name` is no such property.
+Local<v8::Function> GuardMethod(Isolate* isolate, Local<Context> context,
+                                NativeMemberGuardState* state, Local<Object> prototype,
+                                Local<v8::Name> name, FunctionCallback setter) {
+  PropertyAttribute attributes = PropertyAttribute::None;
+  Local<Value> method;
+  if (!prototype->HasRealNamedProperty(context, name).FromMaybe(false) ||
+      prototype->HasRealNamedCallbackProperty(context, name).FromMaybe(true) ||
+      !prototype->GetRealNamedPropertyAttributes(context, name).To(&attributes) ||
+      (attributes & (ReadOnly | DontDelete)) != 0 ||
+      !prototype->GetRealNamedProperty(context, name).ToLocal(&method) || !method->IsFunction()) {
+    return Local<v8::Function>();
+  }
+  Local<Value> getter;
+  Local<v8::Function> setterFunction;
+  if (!state->getterFactory.Get(isolate)
+           ->Call(context, v8::Undefined(isolate), 1, &method)
+           .ToLocal(&getter) ||
+      !v8::Function::New(context, setter, name, 1, ConstructorBehavior::kThrow)
+           .ToLocal(&setterFunction)) {
+    return Local<v8::Function>();
+  }
+  DefiningGuardedMember defining(isolate, prototype, name);
+  prototype->SetAccessorProperty(name, getter.As<v8::Function>(), setterFunction,
+                                 static_cast<PropertyAttribute>(attributes & DontEnum));
+  return getter.As<v8::Function>();
+}
+
+// Turns each named own method of a native class prototype, and the symbol
+// `iterator` when given, into a guarded accessor pair (GuardMethod).
+void GuardNativeMembers(Isolate* isolate, Local<Context> context, Local<Object> prototype,
+                        const std::vector<std::string>& names, Local<v8::Name> iterator) {
+  NativeMemberGuardState* state = GuardState(isolate, context);
+  if (state == nullptr) {
+    return;
+  }
+  for (const std::string& name : names) {
+    GuardMethod(isolate, context, state, prototype, tns::ToV8String(isolate, name),
+                NativeMemberGuardSetter);
+  }
+  if (!iterator.IsEmpty()) {
+    GuardMethod(isolate, context, state, prototype, iterator, NativeMemberGuardSetter);
+  }
+}
+
 }  // namespace
 
 void MetadataBuilder::RegisterConstantsOnGlobalObject(Isolate* isolate,
@@ -532,12 +869,15 @@ Local<FunctionTemplate> MetadataBuilder::GetOrCreateConstructorFunctionTemplateI
   Local<FunctionTemplate> ctorFuncTemplate;
   auto cache = Caches::Get(isolate);
 
-  if (additionalProtocols.empty()) {
-    auto it = cache->CtorFuncTemplates.find(meta);
-    if (it != cache->CtorFuncTemplates.end()) {
-      ctorFuncTemplate = it->second->Get(isolate);
-      return ctorFuncTemplate;
-    }
+  if (!additionalProtocols.empty()) {
+    return MetadataBuilder::GetOrCreateProtocolBindingTemplate(context, meta, pair,
+                                                               additionalProtocols);
+  }
+
+  auto cached = cache->CtorFuncTemplates.find(meta);
+  if (cached != cache->CtorFuncTemplates.end()) {
+    ctorFuncTemplate = cached->second->Get(isolate);
+    return ctorFuncTemplate;
   }
 
   std::string className;
@@ -547,6 +887,8 @@ Local<FunctionTemplate> MetadataBuilder::GetOrCreateConstructorFunctionTemplateI
 
   ctorFuncTemplate = FunctionTemplate::New(isolate, ClassConstructorCallback, ext);
   ctorFuncTemplate->InstanceTemplate()->SetInternalFieldCount(1);
+  WrapperLifetimeCanary::ConfigureInstanceTemplate(ctorFuncTemplate->InstanceTemplate(),
+                                                   WrapperLifetimeCanary::NativeInstancesKind());
   ctorFuncTemplate->SetClassName(tns::ToV8String(isolate, meta->name()));
 
   Local<v8::Function> baseCtorFunc;
@@ -584,17 +926,31 @@ Local<FunctionTemplate> MetadataBuilder::GetOrCreateConstructorFunctionTemplateI
     }
   }
 
+  std::unique_ptr<NativeSetters> setters;
+  if (GetWrapperLifetimeMode() == WrapperLifetimeMode::kCanary) {
+    setters = std::make_unique<NativeSetters>();
+  }
+  std::vector<std::string> guardedMethods;
+  std::vector<std::string>* guarded = GuardsNativeMembers() ? &guardedMethods : nullptr;
   MetadataBuilder::RegisterInstanceProperties(context, ctorFuncTemplate, meta, meta->name(), pair,
-                                              instanceMembers);
-  MetadataBuilder::RegisterInstanceMethods(context, ctorFuncTemplate, meta, pair, instanceMembers);
+                                              instanceMembers, setters.get());
+  MetadataBuilder::RegisterInstanceMethods(context, ctorFuncTemplate, meta, pair, instanceMembers,
+                                           guarded);
   MetadataBuilder::RegisterInstanceProtocols(context, ctorFuncTemplate, meta, meta->name(), pair,
-                                             instanceMembers);
-  MetadataBuilder::RegisterAdditionalProtocols(context, ctorFuncTemplate, pair, additionalProtocols,
-                                               instanceMembers);
-
+                                             instanceMembers, setters.get(), guarded);
   ctorFuncTemplate->PrototypeTemplate()->Set(
       tns::ToV8String(isolate, "toString"),
       FunctionTemplate::New(isolate, MetadataBuilder::ToStringFunctionCallback));
+  if (guarded != nullptr) {
+    guarded->push_back("toString");
+  }
+  Local<v8::Name> guardedIterator;
+  if (meta->type() == MetaType::Interface && strcmp(meta->name(), "NSArray") == 0) {
+    SymbolIterator::Install(isolate, ctorFuncTemplate->PrototypeTemplate());
+    if (guarded != nullptr) {
+      guardedIterator = Symbol::GetIterator(isolate);
+    }
+  }
 
   if (meta->type() == MetaType::Interface) {
     const InterfaceMeta* interfaceMeta = static_cast<const InterfaceMeta*>(meta);
@@ -632,6 +988,23 @@ Local<FunctionTemplate> MetadataBuilder::GetOrCreateConstructorFunctionTemplateI
   }
   ObjectManager::Register(context, ctorFunc);
 
+  Local<Value> prototypeValue;
+  success = ctorFunc->Get(context, tns::ToV8String(isolate, "prototype")).ToLocal(&prototypeValue);
+  tns::Assert(success, isolate);
+  Local<Object> prototype = prototypeValue.As<Object>();
+
+  if (guarded != nullptr) {
+    GuardNativeMembers(isolate, context, prototype, guardedMethods, guardedIterator);
+  }
+
+  Persistent<Value>* poPrototype = new Persistent<Value>(isolate, prototype);
+  cache->Prototypes.emplace(meta, poPrototype);
+  // Before the constructor is exposed: a JS accessor on the global can run
+  // during the Set and redefine prototype members, which must find the tracker.
+  if (setters != nullptr) {
+    PublishNativeSetters(isolate, context, prototype, std::move(setters));
+  }
+
   Local<Object> global = context->Global();
   auto jsNameV8String = tns::ToV8String(isolate, meta->jsName());
   auto maybeSet = global->Set(context, jsNameV8String, ctorFunc);
@@ -651,15 +1024,147 @@ Local<FunctionTemplate> MetadataBuilder::GetOrCreateConstructorFunctionTemplateI
   MetadataBuilder::RegisterStaticProtocols(context, ctorFunc, meta, meta->name(), pair,
                                            staticMembers);
 
-  Local<Value> prototypeValue;
-  success = ctorFunc->Get(context, tns::ToV8String(isolate, "prototype")).ToLocal(&prototypeValue);
-  tns::Assert(success, isolate);
-  Local<Object> prototype = prototypeValue.As<Object>();
-
-  Persistent<Value>* poPrototype = new Persistent<Value>(isolate, prototype);
-  cache->Prototypes.emplace(meta, poPrototype);
-
   return ctorFuncTemplate;
+}
+
+namespace {
+
+// Keyed by the object's runtime class: optional protocol members are bound
+// only when that class implements them.
+struct ProtocolBindings {
+  struct Binding {
+    const BaseClassMeta* meta;
+    std::vector<std::string> protocols;
+    Global<FunctionTemplate> bindingTemplate;
+  };
+  robin_hood::unordered_map<Class, std::vector<Binding>> byClass;
+};
+
+// The instance members the bindings of `meta`'s class chain are guaranteed to
+// have, with the property accessor counts RegisterInstanceProperties compares
+// against: a protocol property replaces the class's only where it adds an
+// accessor, and a protocol method never replaces one the class chain has.
+// Each level is checked against its own class, the one class that every class
+// whose wrapping could have built that level's binding descends from.
+void CollectInstanceMemberNames(const BaseClassMeta* meta, Class klass, bool ownMembers,
+                                robin_hood::unordered_map<std::string, uint8_t>& names) {
+  KnownUnknownClassPair pair(klass);
+  if (ownMembers) {
+    for (auto it = meta->instanceMethods->begin(); it != meta->instanceMethods->end(); it++) {
+      const MethodMeta* methodMeta = (*it).valuePtr();
+      if (methodMeta->isAvailableInClasses(pair, false)) {
+        names.emplace(methodMeta->name(), 0);
+      }
+    }
+    for (auto it = meta->instanceProps->begin(); it != meta->instanceProps->end(); it++) {
+      const PropertyMeta* propMeta = (*it).valuePtr();
+      if (!propMeta->isAvailableInClasses(pair, false)) {
+        continue;
+      }
+      uint8_t accessors = (propMeta->hasGetter() ? 1 : 0) + (propMeta->hasSetter() ? 1 : 0);
+      if (accessors == 0) {
+        continue;
+      }
+      uint8_t& seen = names[propMeta->name()];
+      seen = std::max(seen, accessors);
+    }
+    for (auto it = meta->protocols->begin(); it != meta->protocols->end(); it++) {
+      const Meta* protocolMeta = ArgConverter::GetMeta((*it).valuePtr());
+      if (protocolMeta != nullptr && protocolMeta->type() == MetaType::ProtocolType) {
+        CollectInstanceMemberNames(static_cast<const BaseClassMeta*>(protocolMeta), klass, true,
+                                   names);
+      }
+    }
+  }
+  if (meta->type() != MetaType::Interface) {
+    return;
+  }
+  const char* baseName = static_cast<const InterfaceMeta*>(meta)->baseName();
+  if (baseName == nullptr) {
+    return;
+  }
+  const Meta* baseMeta = ArgConverter::GetMeta(baseName);
+  if (baseMeta != nullptr && baseMeta->type() == MetaType::Interface) {
+    // A nil class would count every member as implemented.
+    Class baseClass = objc_getClass(baseMeta->name());
+    CollectInstanceMemberNames(static_cast<const BaseClassMeta*>(baseMeta),
+                               baseClass != nil ? baseClass : klass, baseMeta->isAvailable(),
+                               names);
+  }
+}
+
+}  // namespace
+
+Local<FunctionTemplate> MetadataBuilder::GetOrCreateProtocolBindingTemplate(
+    Local<Context> context, const BaseClassMeta* meta, KnownUnknownClassPair pair,
+    const std::vector<std::string>& additionalProtocols) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  Class runtimeClass = pair.realClass();
+
+  ProtocolBindings* bindings = Caches::StateFor<ProtocolBindings>(isolate);
+  auto findBinding = [&]() -> Local<FunctionTemplate> {
+    if (bindings != nullptr) {
+      auto it = bindings->byClass.find(runtimeClass);
+      if (it != bindings->byClass.end()) {
+        for (const ProtocolBindings::Binding& binding : it->second) {
+          if (binding.meta == meta && binding.protocols == additionalProtocols) {
+            return binding.bindingTemplate.Get(isolate);
+          }
+        }
+      }
+    }
+    return Local<FunctionTemplate>();
+  };
+  Local<FunctionTemplate> cached = findBinding();
+  if (!cached.IsEmpty()) {
+    return cached;
+  }
+
+  Local<FunctionTemplate> classTemplate =
+      MetadataBuilder::GetOrCreateConstructorFunctionTemplate(context, meta, pair);
+  // Seeded from the metadata's classes, never the runtime class: a member the
+  // class chain's bindings may lack is left to the protocols to bind.
+  robin_hood::unordered_map<std::string, uint8_t> names;
+  CollectInstanceMemberNames(meta, pair.known, true, names);
+
+  Local<FunctionTemplate> bindingTemplate = FunctionTemplate::New(isolate);
+  bindingTemplate->InstanceTemplate()->SetInternalFieldCount(1);
+  bindingTemplate->SetClassName(tns::ToV8String(isolate, meta->name()));
+  bindingTemplate->Inherit(classTemplate);
+  std::vector<std::string> guardedMethods;
+  MetadataBuilder::RegisterAdditionalProtocols(context, bindingTemplate, pair, additionalProtocols,
+                                               names,
+                                               GuardsNativeMembers() ? &guardedMethods : nullptr);
+
+  Local<v8::Function> bindingFunc;
+  Local<v8::Function> classFunc;
+  Local<Value> prototype;
+  bool success = bindingTemplate->GetFunction(context).ToLocal(&bindingFunc) &&
+                 classTemplate->GetFunction(context).ToLocal(&classFunc) &&
+                 bindingFunc->Get(context, tns::ToV8String(isolate, "prototype"))
+                     .ToLocal(&prototype) &&
+                 prototype->IsObject();
+  tns::Assert(success, isolate);
+  // Instances report the class's constructor, which is the one published
+  // globally and the one subclasses extend.
+  prototype.As<Object>()
+      ->DefineOwnProperty(context, tns::ToV8String(isolate, "constructor"), classFunc,
+                          PropertyAttribute::DontEnum)
+      .FromMaybe(false);
+  if (!guardedMethods.empty()) {
+    GuardNativeMembers(isolate, context, prototype.As<Object>(), guardedMethods, Local<v8::Name>());
+  }
+
+  // Building the class's binding can wrap objects of this class first.
+  cached = findBinding();
+  if (!cached.IsEmpty()) {
+    return cached;
+  }
+  if (bindings != nullptr) {
+    bindings->byClass[runtimeClass].push_back(ProtocolBindings::Binding{
+        meta, additionalProtocols, Global<FunctionTemplate>(isolate, bindingTemplate)});
+  }
+  return bindingTemplate;
 }
 
 void MetadataBuilder::ToStringFunctionCallback(const FunctionCallbackInfo<Value>& info) {
@@ -669,6 +1174,19 @@ void MetadataBuilder::ToStringFunctionCallback(const FunctionCallbackInfo<Value>
     return;
   }
   BaseDataWrapper* wrapper = tns::GetValue(isolate, thiz);
+
+  if (wrapper == nullptr) {
+    tns::ReleasedReason releasedReason = tns::GetReleasedReason(thiz);
+    if (releasedReason != tns::ReleasedReason::kNone) {
+      // String coercion (logging, template literals) still gets a string under
+      // the report policy.
+      if (tns::ReportReleasedObject(isolate, thiz, releasedReason, "toString receiver", true)) {
+        std::string name = tns::ToString(isolate, thiz->GetConstructorName());
+        info.GetReturnValue().Set(tns::ToV8String(isolate, "[released " + name + "]"));
+      }
+      return;
+    }
+  }
 
   if (wrapper == nullptr || wrapper->Type() != WrapperType::ObjCObject) {
     info.GetReturnValue().Set(thiz);
@@ -699,7 +1217,8 @@ void MetadataBuilder::RegisterAllocMethod(Isolate* isolate,
 
 void MetadataBuilder::RegisterInstanceMethods(
     Local<Context> context, Local<FunctionTemplate> ctorFuncTemplate, const BaseClassMeta* meta,
-    KnownUnknownClassPair pair, robin_hood::unordered_map<std::string, uint8_t>& names) {
+    KnownUnknownClassPair pair, robin_hood::unordered_map<std::string, uint8_t>& names,
+    std::vector<std::string>* guarded) {
   Isolate* isolate = v8::Isolate::GetCurrent();
   Local<ObjectTemplate> proto = ctorFuncTemplate->PrototypeTemplate();
 
@@ -716,8 +1235,11 @@ void MetadataBuilder::RegisterInstanceMethods(
       Caches::Get(isolate)->registerCacheBoundObject(item);
       Local<External> ext = External::New(isolate, item, v8::kExternalPointerTypeTagDefault);
       Local<FunctionTemplate> instanceMethodTemplate =
-          FunctionTemplate::New(isolate, MethodCallback, ext);
+          FunctionTemplate::New(isolate, InstanceMethodCallback, ext);
       proto->Set(tns::ToV8String(isolate, methodMeta->jsName()), instanceMethodTemplate);
+      if (guarded != nullptr) {
+        guarded->push_back(methodMeta->jsName());
+      }
       names.emplace(methodName, 0);
     }
   }
@@ -726,7 +1248,7 @@ void MetadataBuilder::RegisterInstanceMethods(
 void MetadataBuilder::RegisterInstanceProperties(
     Local<Context> context, Local<FunctionTemplate> ctorFuncTemplate, const BaseClassMeta* meta,
     const std::string className, KnownUnknownClassPair pair,
-    robin_hood::unordered_map<std::string, uint8_t>& names) {
+    robin_hood::unordered_map<std::string, uint8_t>& names, NativeSetters* setters) {
   Isolate* isolate = v8::Isolate::GetCurrent();
   Local<ObjectTemplate> proto = ctorFuncTemplate->PrototypeTemplate();
 
@@ -754,6 +1276,9 @@ void MetadataBuilder::RegisterInstanceProperties(
       Local<FunctionTemplate> setter = FunctionTemplate::New(isolate, PropertySetterCallback, ext);
       proto->SetAccessorProperty(tns::ToV8String(isolate, propMeta->jsName()), getter, setter,
                                  PropertyAttribute::None);
+      if (setters != nullptr) {
+        setters->installed.emplace_back(propMeta->jsName(), item);
+      }
       names.emplace(propertyName, accessors);
     }
   }
@@ -762,11 +1287,12 @@ void MetadataBuilder::RegisterInstanceProperties(
 void MetadataBuilder::RegisterInstanceProtocols(
     Local<Context> context, Local<FunctionTemplate> ctorFuncTemplate, const BaseClassMeta* meta,
     const std::string className, KnownUnknownClassPair pair,
-    robin_hood::unordered_map<std::string, uint8_t>& names) {
+    robin_hood::unordered_map<std::string, uint8_t>& names, NativeSetters* setters,
+    std::vector<std::string>* guarded) {
   if (meta->type() == MetaType::ProtocolType) {
-    MetadataBuilder::RegisterInstanceMethods(context, ctorFuncTemplate, meta, pair, names);
+    MetadataBuilder::RegisterInstanceMethods(context, ctorFuncTemplate, meta, pair, names, guarded);
     MetadataBuilder::RegisterInstanceProperties(context, ctorFuncTemplate, meta, className, pair,
-                                                names);
+                                                names, setters);
   }
 
   for (auto itProto = meta->protocols->begin(); itProto != meta->protocols->end(); itProto++) {
@@ -775,7 +1301,7 @@ void MetadataBuilder::RegisterInstanceProtocols(
     if (m != nullptr) {
       const BaseClassMeta* protoMeta = static_cast<const BaseClassMeta*>(m);
       MetadataBuilder::RegisterInstanceProtocols(context, ctorFuncTemplate, protoMeta, className,
-                                                 pair, names);
+                                                 pair, names, setters, guarded);
     }
   }
 }
@@ -783,12 +1309,13 @@ void MetadataBuilder::RegisterInstanceProtocols(
 void MetadataBuilder::RegisterAdditionalProtocols(
     Local<Context> context, Local<FunctionTemplate> ctorFuncTemplate, KnownUnknownClassPair pair,
     const std::vector<std::string>& additionalProtocols,
-    robin_hood::unordered_map<std::string, uint8_t>& names) {
+    robin_hood::unordered_map<std::string, uint8_t>& names, std::vector<std::string>* guarded) {
   for (std::string protocolName : additionalProtocols) {
     const Meta* meta = ArgConverter::GetMeta(protocolName.c_str());
     if (meta != nullptr) {
       const BaseClassMeta* baseMeta = static_cast<const BaseClassMeta*>(meta);
-      MetadataBuilder::RegisterInstanceMethods(context, ctorFuncTemplate, baseMeta, pair, names);
+      MetadataBuilder::RegisterInstanceMethods(context, ctorFuncTemplate, baseMeta, pair, names,
+                                               guarded);
       MetadataBuilder::RegisterInstanceProperties(context, ctorFuncTemplate, baseMeta,
                                                   baseMeta->name(), pair, names);
 
@@ -799,7 +1326,7 @@ void MetadataBuilder::RegisterAdditionalProtocols(
       }
 
       MetadataBuilder::RegisterAdditionalProtocols(context, ctorFuncTemplate, pair, metaProtocols,
-                                                   names);
+                                                   names, guarded);
     }
   }
 }
@@ -914,14 +1441,29 @@ void MetadataBuilder::RegisterStaticProtocols(
 void MetadataBuilder::ClassConstructorCallback(const FunctionCallbackInfo<Value>& info) {
   Isolate* isolate = info.GetIsolate();
   Local<Context> context = isolate->GetCurrentContext();
-  tns::Assert(info.IsConstructCall(), isolate);
   try {
     CacheItem<BaseClassMeta>* item = static_cast<CacheItem<BaseClassMeta>*>(
         info.Data().As<External>()->Value(v8::kExternalPointerTypeTagDefault));
-    Class klass = objc_getClass(item->meta_->name());
+    const BaseClassMeta* meta = item->meta_;
+    if (!info.IsConstructCall()) {
+      ThrowTypeError(isolate, std::string("Class constructor ") + meta->jsName() +
+                                  " cannot be invoked without 'new'");
+      return;
+    }
+    if (meta->type() == MetaType::ProtocolType) {
+      ThrowTypeError(isolate,
+                     std::string("Cannot construct ") + meta->jsName() + ": it is a protocol");
+      return;
+    }
+    Class klass = objc_getClass(meta->name());
+    if (klass == nil) {
+      throw NativeScriptException(std::string("Cannot construct ") + meta->jsName() +
+                                  ": the class is not available at runtime");
+    }
 
-    const InterfaceMeta* interfaceMeta = static_cast<const InterfaceMeta*>(item->meta_);
-    ArgConverter::ConstructObject(context, info, klass, interfaceMeta);
+    const InterfaceMeta* interfaceMeta = static_cast<const InterfaceMeta*>(meta);
+    ArgConverter::ConstructObject(context, info, klass, interfaceMeta,
+                                  WrapperLifetimeCanary::NativeInstancesKind());
   } catch (NativeScriptException& ex) {
     ex.ReThrowToV8(isolate);
   }
@@ -929,7 +1471,10 @@ void MetadataBuilder::ClassConstructorCallback(const FunctionCallbackInfo<Value>
 
 void MetadataBuilder::AllocCallback(const FunctionCallbackInfo<Value>& info) {
   Isolate* isolate = info.GetIsolate();
-  tns::Assert(info.Length() == 0, isolate);
+  if (info.Length() != 0) {
+    ThrowTypeError(isolate, "alloc() takes no arguments");
+    return;
+  }
 
   try {
     Local<Object> thiz = info.This();
@@ -991,17 +1536,34 @@ void MetadataBuilder::MethodCallback(const FunctionCallbackInfo<Value>& info) {
   }
 }
 
+void MetadataBuilder::InstanceMethodCallback(const FunctionCallbackInfo<Value>& info) {
+  Isolate* isolate = info.GetIsolate();
+  CacheItem<MethodMeta>* item = static_cast<CacheItem<MethodMeta>*>(
+      info.Data().As<External>()->Value(v8::kExternalPointerTypeTagDefault));
+
+  Local<Object> thiz = info.This();
+  if (!ResolveProxyReceiver(isolate, thiz, "call native method", item->meta_->jsName(), true)) {
+    return;
+  }
+
+  V8FunctionCallbackArgs args(info);
+  Class klass = item->ResolveClass();
+  Local<Object> receiver = InstanceMemberReceiver(isolate, thiz, klass);
+  Local<Context> context = isolate->GetCurrentContext();
+  Local<Value> result =
+      MetadataBuilder::InvokeMethod(context, item->meta_, receiver, args, klass, true);
+  if (!result.IsEmpty()) {
+    info.GetReturnValue().Set(result);
+  }
+}
+
 void MetadataBuilder::PropertyGetterCallback(const FunctionCallbackInfo<Value>& info) {
   Isolate* isolate = info.GetIsolate();
   CacheItem<PropertyMeta>* item = static_cast<CacheItem<PropertyMeta>*>(
       info.Data().As<External>()->Value(v8::kExternalPointerTypeTagDefault));
   Local<Object> receiver = info.This();
   if (!ResolveProxyReceiver(isolate, receiver, "read native property", item->meta_->jsName(),
-                            false)) {
-    return;
-  }
-
-  if (receiver->InternalFieldCount() < 1) {
+                            true)) {
     return;
   }
 
@@ -1012,18 +1574,24 @@ void MetadataBuilder::PropertyGetterCallback(const FunctionCallbackInfo<Value>& 
   }
 
   V8EmptyValueArgs args;
+  Class klass = item->ResolveClass();
+  Local<Object> target = InstanceMemberReceiver(isolate, receiver, klass);
   Local<Context> context = isolate->GetCurrentContext();
-  Local<Value> result = MetadataBuilder::InvokeMethod(context, item->meta_->getter(), receiver,
-                                                      args, item->ResolveClass(), true);
+  Local<Value> result =
+      MetadataBuilder::InvokeMethod(context, item->meta_->getter(), target, args, klass, true);
   if (!result.IsEmpty()) {
     info.GetReturnValue().Set(result);
   }
 }
 
 void MetadataBuilder::PropertySetterCallback(const FunctionCallbackInfo<Value>& info) {
-  Isolate* isolate = info.GetIsolate();
   CacheItem<PropertyMeta>* item = static_cast<CacheItem<PropertyMeta>*>(
       info.Data().As<External>()->Value(v8::kExternalPointerTypeTagDefault));
+  SetNativeProperty(info.GetIsolate(), item, info.This(), info[0]);
+}
+
+void MetadataBuilder::SetNativeProperty(Isolate* isolate, CacheItem<PropertyMeta>* item,
+                                        Local<Object> receiver, Local<Value> value) {
   if (!item->meta_->hasSetter()) {
     Local<Value> error =
         Exception::Error(tns::ToV8String(isolate, "Attempted to assign to readonly property."));
@@ -1031,16 +1599,82 @@ void MetadataBuilder::PropertySetterCallback(const FunctionCallbackInfo<Value>& 
     return;
   }
 
-  Local<Object> receiver = info.This();
   if (!ResolveProxyReceiver(isolate, receiver, "set native property", item->meta_->jsName(),
-                            false)) {
+                            true)) {
     return;
   }
-  Local<Value> value = info[0];
   V8SimpleValueArgs args(value);
+  Class klass = item->ResolveClass();
+  Local<Object> target = InstanceMemberReceiver(isolate, receiver, klass);
   Local<Context> context = isolate->GetCurrentContext();
-  MetadataBuilder::InvokeMethod(context, item->meta_->setter(), receiver, args,
-                                item->ResolveClass(), true);
+  MetadataBuilder::InvokeMethod(context, item->meta_->setter(), target, args, klass, true);
+}
+
+void MetadataBuilder::GuardNativeCalledMethods(Local<Context> context, Local<Object> prototype,
+                                               const std::vector<std::string>& names,
+                                               bool iterator) {
+  if (!GuardsNativeMembers()) {
+    return;
+  }
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  HandleScope scope(isolate);
+  NativeMemberGuardState* state = GuardState(isolate, context);
+  if (state == nullptr) {
+    return;
+  }
+  Local<Private> marker = state->nativeCalledGetter.Get(isolate);
+  auto guard = [&](Local<v8::Name> name) {
+    Local<v8::Function> getter =
+        GuardMethod(isolate, context, state, prototype, name, NativeCalledMethodSetter);
+    if (!getter.IsEmpty()) {
+      (void)getter->SetPrivate(context, marker, v8::True(isolate));
+    }
+  };
+  for (const std::string& name : names) {
+    guard(tns::ToV8String(isolate, name));
+  }
+  if (iterator) {
+    guard(Symbol::GetIterator(isolate));
+  }
+}
+
+Local<Value> MetadataBuilder::GuardedNativeCalledMethod(Local<Context> context,
+                                                        Local<Value> getter) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  NativeMemberGuardState* state = Caches::ExistingStateFor<NativeMemberGuardState>(isolate);
+  Local<Value> marked;
+  Local<Value> method;
+  if (state == nullptr || state->nativeCalledGetter.IsEmpty() || !getter->IsFunction() ||
+      !getter.As<Object>()
+           ->GetPrivate(context, state->nativeCalledGetter.Get(isolate))
+           .ToLocal(&marked) ||
+      !marked->IsTrue() ||
+      !getter.As<v8::Function>()
+           ->Call(context, v8::Undefined(isolate), 0, nullptr)
+           .ToLocal(&method)) {
+    return Local<Value>();
+  }
+  return method;
+}
+
+NativeSetter* MetadataBuilder::FindNativeSetter(Isolate* isolate, Local<Context> context,
+                                                Local<Object> owner, Local<v8::Name> property) {
+  NativeSetters* setters = NativeSettersOf(isolate, context, owner);
+  if (setters == nullptr) {
+    return nullptr;
+  }
+  NativeSetter* entry = setters->Find(property);
+  return entry != nullptr && entry->item != nullptr ? entry : nullptr;
+}
+
+bool MetadataBuilder::RunNativeSetter(Isolate* isolate, NativeSetter* setter,
+                                      Local<Object> receiver, Local<Value> value) {
+  CacheItem<PropertyMeta>* item = setter->item;
+  if (item == nullptr) {
+    return false;
+  }
+  SetNativeProperty(isolate, item, receiver, value);
+  return true;
 }
 
 void MetadataBuilder::PropertyNameGetterCallback(const FunctionCallbackInfo<Value>& info) {
@@ -1156,21 +1790,6 @@ Local<Value> MetadataBuilder::InvokeMethod(Local<Context> context, const MethodM
   // TODO: Find out if the isMethodCallback property can be determined based on a
   // UITableViewController.prototype.viewDidLoad.call(this) or super.viewDidLoad() call
 
-#ifdef DEBUG
-  id value = Runtime::GetAppConfigValue("logRuntimeDetail");
-  bool logRuntimeDetail = value ? [value boolValue] : false;
-  if (logRuntimeDetail) {
-    // NOTE: stringWithFormat is slow, perhaps use different c string concatenation?
-    NSString* message = [NSString
-        stringWithFormat:@"MetadataBuilder::InvokeMethod: class {%s}, selector {%s}, "
-                         @"isInitializer {%s}, type {%s}, lib {%s}",
-                         klass ? class_getName(klass) : "<unknown>", meta->selectorAsString(),
-                         meta->isInitializer() ? "true" : "false", meta->typeName(),
-                         meta->topLevelModule()->getName()];
-    Log(@"%@", message);
-  }
-#endif
-
   try {
     return ArgConverter::Invoke(context, klass, receiver, args, meta, isMethodCallback);
   } catch (NativeScriptException& ex) {
@@ -1230,9 +1849,37 @@ void MetadataBuilder::CFunctionCallback(const FunctionCallbackInfo<Value>& info)
   }
 }
 
+namespace {
+
+// The native implementation `klass` answered `selector` with stays reachable
+// under the swizzled-prefixed selector that native calls from JS prefer. A
+// class that only inherits `selector` below a replaced ancestor takes that
+// ancestor's alias: its selector resolves to the ancestor's JS replacement,
+// and an alias naming a native override in between would be re-entered when
+// that override calls super. Every replaced class gets an alias of its own,
+// which a later replacement keeps, so it never names an earlier replacement.
+void ReplaceKeepingOriginal(Class klass, SEL selector, const char* selectorName, IMP imp,
+                            const char* types) {
+  SEL alias = sel_registerName((Constants::SwizzledPrefix + selectorName).c_str());
+  bool inheritsAlias =
+      !ClassBuilder::ImplementsItself(klass, selector) && class_respondsToSelector(klass, alias);
+  Method method = class_getInstanceMethod(klass, inheritsAlias ? alias : selector);
+  IMP original = method != nullptr ? method_getImplementation(method) : nullptr;
+  class_replaceMethod(klass, selector, WrapperLifetimeCanary::WrapDealloc(selector, imp), types);
+  if (original != nullptr) {
+    class_addMethod(klass, alias, original, types);
+  }
+}
+
+}  // namespace
+
 v8::Intercepted MetadataBuilder::SwizzledInstanceMethodCallback(
     Local<v8::Name> property, Local<Value> value, const PropertyCallbackInfo<v8::Boolean>& info) {
   Isolate* isolate = info.GetIsolate();
+  if (DefiningGuardedMember::Defines(isolate, info.Holder(), property)) {
+    return v8::Intercepted::kNo;
+  }
+  ForgetNativeSetter(isolate, info.Holder(), property);
   std::string methodName = tns::ToString(isolate, property);
 
   CacheItem<BaseClassMeta>* item = static_cast<CacheItem<BaseClassMeta>*>(
@@ -1260,17 +1907,14 @@ v8::Intercepted MetadataBuilder::SwizzledInstanceMethodCallback(
   std::string compilerEncoding = ClassBuilder::GetTypeEncoding(typeEncoding, argsCount);
   std::shared_ptr<Persistent<Value>> poCallback =
       std::make_shared<Persistent<Value>>(isolate, value);
-  MethodCallbackWrapper* userData =
-      new MethodCallbackWrapper(isolate, poCallback, 2, argsCount, typeEncoding);
+  MethodCallbackWrapper* userData = new MethodCallbackWrapper(
+      isolate, poCallback, 2, argsCount, typeEncoding,
+      ArgConverter::ReturnOwnership(methodMeta->selector(), methodMeta),
+      Interop::ConsumedObjectArgumentIndex(methodMeta->selector(), typeEncoding, argsCount));
   IMP methodBody =
       Interop::CreateMethod(2, argsCount, typeEncoding, ArgConverter::MethodCallback, userData);
-  IMP nativeImp =
-      class_replaceMethod(klass, methodMeta->selector(), methodBody, compilerEncoding.c_str());
-  if (nativeImp) {
-    std::string selector = methodMeta->selectorAsString();
-    SEL nativeSelector = sel_registerName((Constants::SwizzledPrefix + selector).c_str());
-    class_addMethod(klass, nativeSelector, nativeImp, compilerEncoding.c_str());
-  }
+  ReplaceKeepingOriginal(klass, methodMeta->selector(), methodMeta->selectorAsString(), methodBody,
+                         compilerEncoding.c_str());
   // Not intercepted: the native write is done, but V8 must still perform
   // the ordinary store, which is what the old void-returning callback did
   // by falling through without setting a return value.
@@ -1281,6 +1925,10 @@ v8::Intercepted MetadataBuilder::SwizzledPropertyCallback(
     Local<v8::Name> property, const PropertyDescriptor& desc,
     const PropertyCallbackInfo<v8::Boolean>& info) {
   Isolate* isolate = info.GetIsolate();
+  if (DefiningGuardedMember::Defines(isolate, info.Holder(), property)) {
+    return v8::Intercepted::kNo;
+  }
+  ForgetNativeSetter(isolate, info.Holder(), property);
   std::string propertyName = tns::ToString(isolate, property);
 
   CacheItem<BaseClassMeta>* item = static_cast<CacheItem<BaseClassMeta>*>(
@@ -1307,32 +1955,32 @@ v8::Intercepted MetadataBuilder::SwizzledPropertyCallback(
     FFIMethodCallback getterCallback = [](ffi_cif* cif, void* retValue, void** argValues,
                                           void* userData) {
       PropertyCallbackContext* context = static_cast<PropertyCallbackContext*>(userData);
-      Isolate* isolate = context->isolate_;
+      Isolate* isolate = context->isolateWrapper_.Isolate();
       // Scopes-before-@throw: capture a branded escape and @throw only after
       // the inner block's V8 scopes destruct.
       NSException* __strong pendingThrow = nil;
       {
+        // This IMP stays on the native class after the isolate that installed
+        // it is gone. Validity is checked before and again after taking the
+        // Locker, for the reasons given in ArgConverter::MethodCallback.
+        IsolatePin pin = context->isolateWrapper_.Pin();
+        if (!pin || !context->isolateWrapper_.IsValid()) {
+          memset(retValue, 0, cif->rtype->size);
+          return;
+        }
         v8::Locker locker(isolate);
+        if (!context->isolateWrapper_.IsValid()) {
+          memset(retValue, 0, cif->rtype->size);
+          return;
+        }
         Isolate::Scope isolate_scope(isolate);
         HandleScope handle_scope(isolate);
         Local<v8::Function> getterFunc = context->callback_->Get(isolate);
         Local<Value> res;
 
         id thiz = *static_cast<const id*>(argValues[0]);
-        auto cache = Caches::Get(isolate);
-        auto it = cache->Instances.find(thiz);
-
         Local<Context> v8Context = Caches::Get(isolate)->GetContext();
-        ObjCDataWrapper* wrapper = nullptr;
-        Local<Object> self_ =
-            it != cache->Instances.end()
-                ? it->second->Get(isolate).As<Object>()
-                : ArgConverter::CreateJsWrapper(v8Context, wrapper = new ObjCDataWrapper(thiz),
-                                                Local<Object>())
-                      .As<Object>();
-        if (wrapper != nullptr) {
-          tns::DeleteWrapperIfUnused(isolate, self_, wrapper);
-        }
+        Local<Object> self_ = ArgConverter::WrapCallbackSelf(v8Context, thiz);
         TryCatch tc(isolate);
         if (!getterFunc->Call(v8Context, self_, 0, nullptr).ToLocal(&res)) {
           NSException* ex = ArgConverter::HandleBoundaryException(v8Context, tc);
@@ -1341,8 +1989,13 @@ v8::Intercepted MetadataBuilder::SwizzledPropertyCallback(
           }
           memset(retValue, 0, cif->rtype->size);
         } else {
-          const TypeEncoding* typeEncoding = context->meta_->getter()->encodings()->first();
-          ArgConverter::SetValue(v8Context, retValue, cif->rtype->size, res, typeEncoding);
+          const MethodMeta* getterMeta = context->meta_->getter();
+          const TypeEncoding* typeEncoding = getterMeta->encodings()->first();
+          bool writtenUnowned =
+              ArgConverter::SetValue(v8Context, retValue, cif->rtype->size, res, typeEncoding);
+          ArgConverter::RetainOwnedResult(
+              ArgConverter::ReturnOwnership(*static_cast<SEL*>(argValues[1]), getterMeta),
+              argValues, retValue, writtenUnowned);
         }
       }
       if (pendingThrow != nil) {
@@ -1350,30 +2003,35 @@ v8::Intercepted MetadataBuilder::SwizzledPropertyCallback(
       }
     };
 
-    const char* compilerEncoding = "@@:";
     const TypeEncoding* typeEncoding = propertyMeta->getter()->encodings()->first();
+    std::string compilerEncoding = ClassBuilder::GetAccessorTypeEncoding(typeEncoding, 0, "@@:");
 
     Local<Value> getter = desc.get();
     std::shared_ptr<Persistent<v8::Function>> poGetterFunc =
         std::make_shared<Persistent<v8::Function>>(isolate, getter.As<v8::Function>());
     PropertyCallbackContext* userData =
-        new PropertyCallbackContext(isolate, poGetterFunc, nullptr, propertyMeta);
+        new PropertyCallbackContext(isolate, poGetterFunc, propertyMeta);
     IMP impGetter = Interop::CreateMethod(2, 0, typeEncoding, getterCallback, userData);
-    IMP nativeImp =
-        class_replaceMethod(klass, propertyMeta->getter()->selector(), impGetter, compilerEncoding);
-    std::string selector = propertyMeta->getter()->selectorAsString();
-    SEL nativeSelector = sel_registerName((Constants::SwizzledPrefix + selector).c_str());
-    class_addMethod(klass, nativeSelector, nativeImp, compilerEncoding);
+    ReplaceKeepingOriginal(klass, propertyMeta->getter()->selector(),
+                           propertyMeta->getter()->selectorAsString(), impGetter,
+                           compilerEncoding.c_str());
   }
 
   if (desc.has_set()) {
     FFIMethodCallback setterCallback = [](ffi_cif* cif, void* retValue, void** argValues,
                                           void* userData) {
       PropertyCallbackContext* context = static_cast<PropertyCallbackContext*>(userData);
-      Isolate* isolate = context->isolate_;
+      Isolate* isolate = context->isolateWrapper_.Isolate();
       NSException* __strong pendingThrow = nil;
       {
+        IsolatePin pin = context->isolateWrapper_.Pin();
+        if (!pin || !context->isolateWrapper_.IsValid()) {
+          return;
+        }
         v8::Locker locker(isolate);
+        if (!context->isolateWrapper_.IsValid()) {
+          return;
+        }
         Isolate::Scope isolate_scope(isolate);
         HandleScope handle_scope(isolate);
         Local<v8::Function> setterFunc = context->callback_->Get(isolate);
@@ -1382,18 +2040,7 @@ v8::Intercepted MetadataBuilder::SwizzledPropertyCallback(
         Local<Context> v8Context = Caches::Get(isolate)->GetContext();
 
         id thiz = *static_cast<const id*>(argValues[0]);
-        auto cache = Caches::Get(isolate);
-        auto it = cache->Instances.find(thiz);
-        ObjCDataWrapper* wrapper = nullptr;
-        Local<Object> self_ =
-            it != cache->Instances.end()
-                ? it->second->Get(isolate).As<Object>()
-                : ArgConverter::CreateJsWrapper(v8Context, wrapper = new ObjCDataWrapper(thiz),
-                                                Local<Object>())
-                      .As<Object>();
-        if (wrapper != nullptr) {
-          tns::DeleteWrapperIfUnused(isolate, self_, wrapper);
-        }
+        Local<Object> self_ = ArgConverter::WrapCallbackSelf(v8Context, thiz);
 
         uint8_t* argBuffer = (uint8_t*)argValues[2];
         const TypeEncoding* typeEncoding = context->meta_->setter()->encodings()->first()->next();
@@ -1420,15 +2067,13 @@ v8::Intercepted MetadataBuilder::SwizzledPropertyCallback(
     std::shared_ptr<Persistent<v8::Function>> poSetterFunc =
         std::make_shared<Persistent<v8::Function>>(isolate, setter.As<v8::Function>());
     PropertyCallbackContext* userData =
-        new PropertyCallbackContext(isolate, poSetterFunc, nullptr, propertyMeta);
+        new PropertyCallbackContext(isolate, poSetterFunc, propertyMeta);
     IMP impSetter = Interop::CreateMethod(2, 1, typeEncoding, setterCallback, userData);
 
-    const char* compilerEncoding = "v@:@";
-    IMP nativeImp =
-        class_replaceMethod(klass, propertyMeta->setter()->selector(), impSetter, compilerEncoding);
-    std::string selector = propertyMeta->setter()->selectorAsString();
-    SEL nativeSelector = sel_registerName((Constants::SwizzledPrefix + selector).c_str());
-    class_addMethod(klass, nativeSelector, nativeImp, compilerEncoding);
+    std::string compilerEncoding = ClassBuilder::GetAccessorTypeEncoding(typeEncoding, 1, "v@:@");
+    ReplaceKeepingOriginal(klass, propertyMeta->setter()->selector(),
+                           propertyMeta->setter()->selectorAsString(), impSetter,
+                           compilerEncoding.c_str());
   }
   // Not intercepted: the native write is done, but V8 must still perform
   // the ordinary store, which is what the old void-returning callback did

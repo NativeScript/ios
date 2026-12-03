@@ -2,16 +2,20 @@
 #include <Foundation/Foundation.h>
 #include <numeric>
 #include <sstream>
+#include <unordered_set>
 #include "ArgConverter.h"
 #include "BuiltinLoader.h"
 #include "Caches.h"
 #include "FastEnumerationAdapter.h"
 #include "Helpers.h"
 #include "Interop.h"
+#include "MetadataBuilder.h"
 #include "NativeScriptException.h"
 #include "ObjectManager.h"
 #include "Runtime.h"
 #include "TNSDerivedClass.h"
+#include "WrapperLifetime.h"
+#include "WrapperLifetimeCanary.h"
 
 using namespace v8;
 
@@ -29,6 +33,18 @@ void ScopeClassNameToIsolate(std::string& name, int isolateId) {
     name += std::to_string(isolateId);
   }
 }
+
+// The classes an isolate gave the -retain/-release pair that protects and
+// unprotects an instance's wrapper. The pair looks the wrapper up in that
+// isolate only, so another isolate's wrapper of the same instance is never
+// unprotected by it.
+struct RetainTrackedClasses {
+  std::unordered_set<void*> classes;
+};
+
+void ThrowTypeError(Isolate* isolate, const std::string& message) {
+  isolate->ThrowException(Exception::TypeError(tns::ToV8String(isolate, message)));
+}
 }  // namespace
 
 Local<FunctionTemplate> ClassBuilder::GetExtendFunction(Isolate* isolate,
@@ -42,7 +58,24 @@ Local<FunctionTemplate> ClassBuilder::GetExtendFunction(Isolate* isolate,
 void ClassBuilder::ExtendCallback(const FunctionCallbackInfo<Value>& info) {
   Isolate* isolate = info.GetIsolate();
 
-  tns::Assert(info.Length() > 0 && info[0]->IsObject() && info.This()->IsFunction(), isolate);
+  if (!info.This()->IsFunction()) {
+    ThrowTypeError(isolate, "extend() must be called on a native class constructor");
+    return;
+  }
+  Local<v8::Function> baseFunc = info.This().As<v8::Function>();
+  std::string baseClassName = tns::ToString(isolate, baseFunc->GetName());
+  if (info.Length() == 0 || !info[0]->IsObject()) {
+    ThrowTypeError(isolate, baseClassName +
+                                ".extend() expects an object with the class's members as its "
+                                "first argument");
+    return;
+  }
+  if (info.Length() > 1 && !info[1]->IsNullOrUndefined() && !info[1]->IsObject()) {
+    ThrowTypeError(isolate, baseClassName +
+                                ".extend() expects an object with the native class options "
+                                "(name, protocols, exposedMethods) as its second argument");
+    return;
+  }
 
   try {
     Local<Context> context = isolate->GetCurrentContext();
@@ -50,8 +83,6 @@ void ClassBuilder::ExtendCallback(const FunctionCallbackInfo<Value>& info) {
         info.Data().As<External>()->Value(v8::kExternalPointerTypeTagDefault));
 
     Local<Object> implementationObject = info[0].As<Object>();
-    Local<v8::Function> baseFunc = info.This().As<v8::Function>();
-    std::string baseClassName = tns::ToString(isolate, baseFunc->GetName());
 
     BaseDataWrapper* baseWrapper = tns::GetValue(isolate, baseFunc);
     if (baseWrapper != nullptr && baseWrapper->Type() == WrapperType::ObjCClass) {
@@ -66,9 +97,10 @@ void ClassBuilder::ExtendCallback(const FunctionCallbackInfo<Value>& info) {
     if (info.Length() > 1 && info[1]->IsObject()) {
       nativeSignature = info[1].As<Object>();
       Local<Value> explicitClassName;
-      tns::Assert(nativeSignature->Get(context, tns::ToV8String(isolate, "name"))
-                      .ToLocal(&explicitClassName),
-                  isolate);
+      if (!nativeSignature->Get(context, tns::ToV8String(isolate, "name"))
+               .ToLocal(&explicitClassName)) {
+        return;
+      }
       if (!explicitClassName.IsEmpty() && !explicitClassName->IsNullOrUndefined()) {
         staticClassName = tns::ToString(isolate, explicitClassName);
       }
@@ -76,11 +108,34 @@ void ClassBuilder::ExtendCallback(const FunctionCallbackInfo<Value>& info) {
     auto cache = Caches::Get(isolate);
     auto isolateId = cache->getIsolateId();
 
+    Local<v8::Function> baseCtorFunc =
+        cache->CtorFuncs.find(item->meta_->name())->second->Get(isolate);
+    Local<Value> baseProto;
+    bool success =
+        baseCtorFunc->Get(context, tns::ToV8String(isolate, "prototype")).ToLocal(&baseProto);
+    tns::Assert(success, isolate);
+
+    // Probed before the native class is registered, so a refusal leaves no class
+    // holding the requested name. The original prototype goes back right away:
+    // member discovery below reads through it. A refused change comes back as
+    // Nothing with no exception pending. Not for a Proxy: GetPrototype() does not
+    // reach its target, so the restore would drop the target's prototype.
+    Local<Value> originalProto = implementationObject->GetPrototype();
+    if (!implementationObject->IsProxy() &&
+        (!implementationObject->SetPrototype(context, baseProto).FromMaybe(false) ||
+         !implementationObject->SetPrototype(context, originalProto).FromMaybe(false))) {
+      ThrowTypeError(isolate, baseClassName +
+                                  ".extend() could not set the prototype of its first argument, "
+                                  "which must be an extensible object");
+      return;
+    }
+
     ScopeClassNameToIsolate(staticClassName, isolateId);
     Class extendedClass = ClassBuilder::GetExtendedClass(baseClassName, staticClassName, isolateId);
     tns::Assert(extendedClass != nil, isolate);
     class_addProtocol(extendedClass, @protocol(TNSDerivedClass));
     class_addProtocol(object_getClass(extendedClass), @protocol(TNSDerivedClass));
+    WrapperLifetimeCanary::InstallDeallocHook(extendedClass);
 
     if (!nativeSignature.IsEmpty()) {
       ClassBuilder::ExposeDynamicMembers(context, extendedClass, implementationObject,
@@ -90,28 +145,25 @@ void ClassBuilder::ExtendCallback(const FunctionCallbackInfo<Value>& info) {
                                          implementationObject);
     }
 
-    Local<v8::Function> baseCtorFunc =
-        cache->CtorFuncs.find(item->meta_->name())->second->Get(isolate);
-
     CacheItem* cacheItem = new CacheItem(nullptr, extendedClass);
     Caches::Get(isolate)->registerCacheBoundObject(cacheItem);
     Local<External> ext = External::New(isolate, cacheItem, v8::kExternalPointerTypeTagDefault);
     Local<FunctionTemplate> extendedClassCtorFuncTemplate =
         FunctionTemplate::New(isolate, ExtendedClassConstructorCallback, ext);
     extendedClassCtorFuncTemplate->InstanceTemplate()->SetInternalFieldCount(1);
+    WrapperLifetimeCanary::ConfigureInstanceTemplate(
+        extendedClassCtorFuncTemplate->InstanceTemplate(), CanaryKind::kExtended);
 
     Local<v8::Function> extendClassCtorFunc;
     if (!extendedClassCtorFuncTemplate->GetFunction(context).ToLocal(&extendClassCtorFunc)) {
       tns::Assert(false, isolate);
     }
 
-    Local<Value> baseProto;
-    bool success =
-        baseCtorFunc->Get(context, tns::ToV8String(isolate, "prototype")).ToLocal(&baseProto);
-    tns::Assert(success, isolate);
-
-    if (!implementationObject->SetPrototype(context, baseProto).To(&success) || !success) {
-      tns::Assert(false, isolate);
+    if (!implementationObject->SetPrototype(context, baseProto).FromMaybe(false)) {
+      ThrowTypeError(isolate, baseClassName +
+                                  ".extend() could not set the prototype of its first argument, "
+                                  "which must be an extensible object");
+      return;
     }
     Local<v8::Function> superGetter;
     if (!FunctionTemplate::New(isolate, SuperAccessorGetterCallback, ext)
@@ -165,7 +217,7 @@ void ClassBuilder::ExtendedClassConstructorCallback(const FunctionCallbackInfo<V
         info.Data().As<External>()->Value(v8::kExternalPointerTypeTagDefault));
     Class klass = item->data_;
 
-    ArgConverter::ConstructObject(context, info, klass);
+    ArgConverter::ConstructObject(context, info, klass, nullptr, CanaryKind::kExtended);
   } catch (NativeScriptException& ex) {
     ex.ReThrowToV8(isolate);
   }
@@ -199,15 +251,15 @@ void ClassBuilder::RegisterNativeTypeScriptExtendsFunction(Local<Context> contex
         Local<Context> context = isolate->GetCurrentContext();
 
         auto cache = Caches::Get(isolate);
-        BaseDataWrapper* wrapper = tns::GetValue(isolate, info[1].As<Object>());
-        if (!wrapper) {
-          // We are not extending a native object -> call the base __extends function
+        BaseDataWrapper* wrapper =
+            info[1]->IsObject() ? tns::GetValue(isolate, info[1].As<Object>()) : nullptr;
+        if (wrapper == nullptr || wrapper->Type() != WrapperType::ObjCClass) {
+          // Not a native class: the base __extends function's inheritance.
           Persistent<v8::Function>* poExtendsFunc = cache->OriginalExtendsFunc.get();
           tns::Assert(poExtendsFunc != nullptr, isolate);
           Local<v8::Function> originalExtendsFunc = poExtendsFunc->Get(isolate);
           Local<Value> args[] = {info[0], info[1]};
-          originalExtendsFunc->Call(context, context->Global(), info.Length(), args)
-              .ToLocalChecked();
+          (void)originalExtendsFunc->Call(context, context->Global(), 2, args);
           return;
         }
 
@@ -215,6 +267,11 @@ void ClassBuilder::RegisterNativeTypeScriptExtendsFunction(Local<Context> contex
         Class baseClass = classWrapper->Klass();
         std::string baseClassName = class_getName(baseClass);
 
+        if (!info[0]->IsFunction()) {
+          ThrowTypeError(isolate,
+                         "__extends() expects a constructor function to extend " + baseClassName);
+          return;
+        }
         Local<v8::Function> extendedClassCtorFunc = info[0].As<v8::Function>();
         std::string extendedClassName = tns::ToString(isolate, extendedClassCtorFunc->GetName());
 
@@ -225,6 +282,7 @@ void ClassBuilder::RegisterNativeTypeScriptExtendsFunction(Local<Context> contex
         tns::Assert(extendedClass != nil, isolate);
         class_addProtocol(extendedClass, @protocol(TNSDerivedClass));
         class_addProtocol(object_getClass(extendedClass), @protocol(TNSDerivedClass));
+        WrapperLifetimeCanary::InstallDeallocHook(extendedClass);
 
         extendedClassName = class_getName(extendedClass);
 
@@ -302,108 +360,114 @@ void ClassBuilder::RegisterNativeTypeScriptExtendsFunction(Local<Context> contex
         class_addMethod(object_getClass(extendedClass), @selector(initialize), newInitialize,
                         "v@:");
 
-        /// We swizzle the retain and release methods for the following reason:
-        /// When we instantiate a native class via a JavaScript call we add it to the object
-        /// instances map thus incrementing the retainCount by 1. Then, when the native object is
-        /// referenced somewhere else its count will become more than 1. Since we want to keep the
-        /// corresponding JavaScript object alive even if it is not used anywhere, we call GcProtect
-        /// on it. Whenever the native object is released so that its retainCount is 1 (the object
-        /// instances map), we unprotect the corresponding JavaScript object in order to make both
-        /// of them destroyable/GC-able. When the JavaScript object is GC-ed we release the native
-        /// counterpart as well.
-        id (*retain)(id, SEL) =
-            (id (*)(id, SEL))FindNotOverridenMethod(extendedClass, @selector(retain));
-        IMP newRetain = imp_implementationWithBlock(^id(id self) {
-          if (!isolateWrapper.IsValid()) {
+        // The rooted lifetime mode reads native ownership from retain counts
+        // when a major collection starts, so it needs no swizzle.
+        if (GetWrapperLifetimeMode() == WrapperLifetimeMode::kResurrecting) {
+          /// We swizzle the retain and release methods for the following reason:
+          /// When we instantiate a native class via a JavaScript call we add it to the object
+          /// instances map thus incrementing the retainCount by 1. Then, when the native object is
+          /// referenced somewhere else its count will become more than 1. Since we want to keep the
+          /// corresponding JavaScript object alive even if it is not used anywhere, we call
+          /// GcProtect on it. Whenever the native object is released so that its retainCount is 1
+          /// (the object instances map), we unprotect the corresponding JavaScript object in order
+          /// to make both of them destroyable/GC-able. When the JavaScript object is GC-ed we
+          /// release the native counterpart as well.
+          id (*retain)(id, SEL) =
+              (id (*)(id, SEL))FindNotOverridenMethod(extendedClass, @selector(retain));
+          IMP newRetain = imp_implementationWithBlock(^id(id self) {
+            if (!isolateWrapper.IsValid()) {
+              return retain(self, @selector(retain));
+            }
+            if ([self retainCount] == 1) {
+              auto runtime = Runtime::GetRuntime(isolate);
+              void* weakSelf = (__bridge void*)self;
+              auto gcProtect = [isolateWrapper, weakSelf, isolate]() {
+                auto innerCache = isolateWrapper.GetCache();
+                auto it = innerCache->Instances.find((id)weakSelf);
+                if (it != innerCache->Instances.end()) {
+                  v8::Locker locker(isolate);
+                  Isolate::Scope isolate_scope(isolate);
+                  HandleScope handle_scope(isolate);
+                  Local<Value> value = it->second->Get(isolate);
+                  BaseDataWrapper* wrapper = tns::GetValue(isolate, value);
+                  if (wrapper != nullptr && wrapper->Type() == WrapperType::ObjCObject) {
+                    ObjCDataWrapper* objcWrapper = static_cast<ObjCDataWrapper*>(wrapper);
+                    if (objcWrapper->OwnershipState() != nullptr) {
+                      ObjectManager::ReconcileOwnership(isolate, objcWrapper);
+                    } else {
+                      objcWrapper->GcProtect();
+                    }
+                  }
+                }
+              };
+              // After the retain: reconciling reads the new retain count.
+              id result = retain(self, @selector(retain));
+              if (!runtime->IsOnRuntimeThread()) {
+                // bare entry: the closure does its own Locker ceremony, exactly
+                // like the performed block it replaces
+                runtime->GetEventLoop()->PostInternalBare(gcProtect);
+              } else {
+                gcProtect();
+              }
+              return result;
+            }
+
             return retain(self, @selector(retain));
-          }
-          if ([self retainCount] == 1) {
-            auto runtime = Runtime::GetRuntime(isolate);
-            auto runtimeLoop = runtime->RuntimeLoop();
-            void* weakSelf = (__bridge void*)self;
-            auto gcProtect = [isolateWrapper, weakSelf, isolate]() {
-              auto innerCache = isolateWrapper.GetCache();
-              auto it = innerCache->Instances.find((id)weakSelf);
-              if (it != innerCache->Instances.end()) {
-                v8::Locker locker(isolate);
-                Isolate::Scope isolate_scope(isolate);
-                HandleScope handle_scope(isolate);
-                Local<Value> value = it->second->Get(isolate);
-                BaseDataWrapper* wrapper = tns::GetValue(isolate, value);
-                if (wrapper != nullptr && wrapper->Type() == WrapperType::ObjCObject) {
-                  ObjCDataWrapper* objcWrapper = static_cast<ObjCDataWrapper*>(wrapper);
-                  objcWrapper->GcProtect();
-                }
-              }
-            };
-            if (CFRunLoopGetCurrent() != runtimeLoop) {
-              // bare entry: the closure does its own Locker ceremony, exactly
-              // like the performed block it replaces
-              runtime->GetEventLoop()->PostInternalBare(gcProtect);
-            } else {
-              gcProtect();
+          });
+          class_addMethod(extendedClass, @selector(retain), newRetain, "@@:");
+
+          void (*release)(id, SEL) =
+              (void (*)(id, SEL))FindNotOverridenMethod(extendedClass, @selector(release));
+          IMP newRelease = imp_implementationWithBlock(^(id self) {
+            if (!isolateWrapper.IsValid()) {
+              release(self, @selector(release));
+              return;
             }
-          }
 
-          return retain(self, @selector(retain));
-        });
-        class_addMethod(extendedClass, @selector(retain), newRetain, "@@:");
+            if ([self retainCount] == 2) {
+              void* weakSelf = (__bridge void*)self;
+              auto gcUnprotect = [isolateWrapper, weakSelf, isolate]() {
+                auto innerCache = isolateWrapper.GetCache();
+                auto it = innerCache->Instances.find((id)weakSelf);
+                if (it != innerCache->Instances.end()) {
+                  v8::Locker locker(isolate);
+                  Isolate::Scope isolate_scope(isolate);
+                  HandleScope handle_scope(isolate);
+                  if (it->second != nullptr) {
+                    Local<Value> value = it->second->Get(isolate);
+                    BaseDataWrapper* wrapper = tns::GetValue(isolate, value);
+                    if (wrapper != nullptr && wrapper->Type() == WrapperType::ObjCObject) {
+                      ObjCDataWrapper* objcWrapper = static_cast<ObjCDataWrapper*>(wrapper);
+                      if (objcWrapper->OwnershipState() != nullptr) {
+                        ObjectManager::ReconcileOwnership(isolate, objcWrapper);
+                      } else {
+                        objcWrapper->GcUnprotect();
+                      }
+                    }
+                  }
+                }
+              };
+              auto runtime = Runtime::GetRuntime(isolate);
+              // After the release: reconciling reads the new retain count, and
+              // the Instances entry still holds the object.
+              release(self, @selector(release));
+              if (!runtime->IsOnRuntimeThread()) {
+                // bare entry: the closure does its own Locker ceremony, exactly
+                // like the performed block it replaces
+                runtime->GetEventLoop()->PostInternalBare(gcUnprotect);
+              } else {
+                gcUnprotect();
+              }
+              return;
+            }
 
-        void (*release)(id, SEL) =
-            (void (*)(id, SEL))FindNotOverridenMethod(extendedClass, @selector(release));
-        IMP newRelease = imp_implementationWithBlock(^(id self) {
-          if (!isolateWrapper.IsValid()) {
             release(self, @selector(release));
-            return;
+          });
+          class_addMethod(extendedClass, @selector(release), newRelease, "v@:");
+          if (auto* tracked = Caches::StateFor<RetainTrackedClasses>(isolate)) {
+            tracked->classes.insert((__bridge void*)extendedClass);
           }
-
-          if ([self retainCount] == 2) {
-            void* weakSelf = (__bridge void*)self;
-            auto gcUnprotect = [isolateWrapper, weakSelf, isolate]() {
-              auto innerCache = isolateWrapper.GetCache();
-              auto it = innerCache->Instances.find((id)weakSelf);
-              if (it != innerCache->Instances.end()) {
-                v8::Locker locker(isolate);
-                Isolate::Scope isolate_scope(isolate);
-                HandleScope handle_scope(isolate);
-                if (it->second != nullptr) {
-                  Local<Value> value = it->second->Get(isolate);
-                  BaseDataWrapper* wrapper = tns::GetValue(isolate, value);
-                  if (wrapper != nullptr && wrapper->Type() == WrapperType::ObjCObject) {
-                    ObjCDataWrapper* objcWrapper = static_cast<ObjCDataWrapper*>(wrapper);
-                    objcWrapper->GcUnprotect();
-                  }
-                }
-              }
-            };
-            auto runtime = Runtime::GetRuntime(isolate);
-            auto runtimeLoop = runtime->RuntimeLoop();
-            if (CFRunLoopGetCurrent() != runtimeLoop) {
-              // bare entry: the closure does its own Locker ceremony, exactly
-              // like the performed block it replaces
-              runtime->GetEventLoop()->PostInternalBare(gcUnprotect);
-            } else {
-              auto innerCache = isolateWrapper.GetCache();
-              auto it = innerCache->Instances.find(self);
-              if (it != innerCache->Instances.end()) {
-                v8::Locker locker(isolate);
-                Isolate::Scope isolate_scope(isolate);
-                HandleScope handle_scope(isolate);
-                if (it->second != nullptr) {
-                  Local<Value> value = it->second->Get(isolate);
-                  BaseDataWrapper* wrapper = tns::GetValue(isolate, value);
-                  if (wrapper != nullptr && wrapper->Type() == WrapperType::ObjCObject) {
-                    ObjCDataWrapper* objcWrapper = static_cast<ObjCDataWrapper*>(wrapper);
-                    objcWrapper->GcUnprotect();
-                  }
-                }
-              }
-            }
-          }
-
-          release(self, @selector(release));
-        });
-        class_addMethod(extendedClass, @selector(release), newRelease, "v@:");
+        }
 
         info.GetReturnValue().SetUndefined();
       }).ToLocalChecked();
@@ -434,7 +498,8 @@ void ClassBuilder::ExposeDynamicMembers(v8::Local<v8::Context> context, Class ex
                                      implementationObject);
 }
 
-std::string ClassBuilder::GetTypeEncoding(const TypeEncoding* typeEncoding) {
+std::string ClassBuilder::GetTypeEncoding(const TypeEncoding* typeEncoding, bool* encodable,
+                                          bool expandStructures, bool expandPointedToStructures) {
   BinaryTypeEncodingType type = typeEncoding->type;
   switch (type) {
     case BinaryTypeEncodingType::VoidEncoding: {
@@ -503,7 +568,14 @@ std::string ClassBuilder::GetTypeEncoding(const TypeEncoding* typeEncoding) {
     }
     case BinaryTypeEncodingType::StructDeclarationReference: {
       const char* structName = typeEncoding->details.declarationReference.name.valuePtr();
+      if (!expandStructures) {
+        return std::string("{") + structName + "}";
+      }
       const Meta* meta = ArgConverter::GetMeta(structName);
+      if (encodable != nullptr && (meta == nullptr || meta->type() != MetaType::Struct)) {
+        *encodable = false;
+        return "";
+      }
       tns::Assert(meta != nullptr && meta->type() == MetaType::Struct);
       const StructMeta* structMeta = static_cast<const StructMeta*>(meta);
       const TypeEncoding* fieldEncoding = structMeta->fieldsEncodings()->first();
@@ -511,7 +583,7 @@ std::string ClassBuilder::GetTypeEncoding(const TypeEncoding* typeEncoding) {
       std::stringstream ss;
       ss << "{" << structName << "=";
       for (int i = 0; i < structMeta->fieldsCount(); i++) {
-        ss << GetTypeEncoding(fieldEncoding);
+        ss << GetTypeEncoding(fieldEncoding, encodable, true, false);
         fieldEncoding = fieldEncoding->next();
       }
       ss << "}";
@@ -521,14 +593,15 @@ std::string ClassBuilder::GetTypeEncoding(const TypeEncoding* typeEncoding) {
       std::stringstream ss;
       ss << "^";
       const TypeEncoding* innerType = typeEncoding->details.pointer.getInnerType();
-      ss << GetTypeEncoding(innerType);
+      ss << GetTypeEncoding(innerType, encodable, expandPointedToStructures, false);
       return ss.str();
     }
     case BinaryTypeEncodingType::ConstantArrayEncoding: {
       const TypeEncoding* innerType = typeEncoding->details.constantArray.getInnerType();
       std::stringstream ss;
       ss << "[";
-      ss << typeEncoding->details.constantArray.size << GetTypeEncoding(innerType);
+      ss << typeEncoding->details.constantArray.size
+         << GetTypeEncoding(innerType, encodable, expandStructures, false);
       ss << "]";
       return ss.str();
     }
@@ -536,8 +609,11 @@ std::string ClassBuilder::GetTypeEncoding(const TypeEncoding* typeEncoding) {
       const TypeEncoding* innerType = typeEncoding->details.incompleteArray.getInnerType();
       std::stringstream ss;
       ss << "^";
-      ss << GetTypeEncoding(innerType);
+      ss << GetTypeEncoding(innerType, encodable, expandStructures, false);
       return ss.str();
+    }
+    case BinaryTypeEncodingType::FunctionPointerEncoding: {
+      return "^?";
     }
     case BinaryTypeEncodingType::ProtocolEncoding:
     case BinaryTypeEncodingType::InterfaceDeclarationReference:
@@ -548,22 +624,34 @@ std::string ClassBuilder::GetTypeEncoding(const TypeEncoding* typeEncoding) {
 
     default:
       // TODO: Handle the other possible types
+      if (encodable != nullptr) {
+        *encodable = false;
+        return "";
+      }
       tns::Assert(false);
       return "";
   }
 }
 
-std::string ClassBuilder::GetTypeEncoding(const TypeEncoding* typeEncoding, int argsCount) {
+std::string ClassBuilder::GetTypeEncoding(const TypeEncoding* typeEncoding, int argsCount,
+                                          bool* encodable) {
   std::stringstream compilerEncoding;
-  compilerEncoding << GetTypeEncoding(typeEncoding);
+  compilerEncoding << GetTypeEncoding(typeEncoding, encodable);
   compilerEncoding << "@:";  // id self, SEL _cmd
 
   for (int i = 0; i < argsCount; i++) {
     typeEncoding = typeEncoding->next();
-    compilerEncoding << GetTypeEncoding(typeEncoding);
+    compilerEncoding << GetTypeEncoding(typeEncoding, encodable);
   }
 
   return compilerEncoding.str();
+}
+
+std::string ClassBuilder::GetAccessorTypeEncoding(const TypeEncoding* typeEncoding, int argsCount,
+                                                  const char* fallback) {
+  bool encodable = true;
+  std::string encoding = GetTypeEncoding(typeEncoding, argsCount, &encodable);
+  return encodable ? encoding : fallback;
 }
 
 BinaryTypeEncodingType ClassBuilder::GetTypeEncodingType(Isolate* isolate, Local<Value> value) {
@@ -591,6 +679,9 @@ void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedCl
                                         Local<Value> exposedMethods, Local<Value> exposedProtocols,
                                         Local<Object> implementationObject) {
   Isolate* isolate = v8::Isolate::GetCurrent();
+  // The methods native code calls: exposed ones, and those implementing a
+  // native class's or protocol's method.
+  std::vector<std::string> nativeCalled;
   std::vector<const ProtocolMeta*> protocols;
   if (!exposedProtocols.IsEmpty() && exposedProtocols->IsArray()) {
     Local<v8::Array> protocolsArray = exposedProtocols.As<v8::Array>();
@@ -664,6 +755,7 @@ void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedCl
 
       std::string methodNameStr = tns::ToString(isolate, methodName);
       SEL selector = sel_registerName(methodNameStr.c_str());
+      nativeCalled.push_back(methodNameStr);
 
       // TODO: Investigate and maybe find a way to free this
       // Currently this is added to the meta cache by the Interop::CreateMethod
@@ -688,17 +780,27 @@ void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedCl
 
       std::shared_ptr<Persistent<Value>> poCallback =
           std::make_shared<Persistent<Value>>(isolate, method);
-      MethodCallbackWrapper* userData =
-          new MethodCallbackWrapper(isolate, poCallback, 2, argsCount, typeEncoding);
+      MethodCallbackWrapper* userData = new MethodCallbackWrapper(
+          isolate, poCallback, 2, argsCount, typeEncoding,
+          ArgConverter::ReturnOwnership(selector, nullptr),
+          Interop::ConsumedObjectArgumentIndex(selector, typeEncoding, argsCount));
       IMP methodBody =
           Interop::CreateMethod(2, argsCount, typeEncoding, ArgConverter::MethodCallback, userData);
       std::string typeInfo = GetTypeEncoding(typeEncoding, argsCount);
-      tns::Assert(class_addMethod(extendedClass, selector, methodBody, typeInfo.c_str()), isolate);
+      IMP installed = WrapperLifetimeCanary::WrapDealloc(selector, methodBody);
+      if (installed != methodBody) {
+        // Replaces the canary dealloc hook the class already carries.
+        class_replaceMethod(extendedClass, selector, installed, typeInfo.c_str());
+      } else {
+        tns::Assert(class_addMethod(extendedClass, selector, methodBody, typeInfo.c_str()),
+                    isolate);
+      }
     }
   }
 
   const Meta* m = ArgConverter::FindMeta(extendedClass);
   if (m == nullptr) {
+    MetadataBuilder::GuardNativeCalledMethods(context, implementationObject, nativeCalled, false);
     return;
   }
 
@@ -706,8 +808,15 @@ void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedCl
 
   Local<v8::Array> propertyNames;
 
+  // An inherited iterator only when no superclass enumerates natively: NSArray's
+  // prototype iterator, or a JS superclass's, already backs that enumeration.
   Local<Value> symbolIterator;
+  bool ownsIterator =
+      implementationObject->HasOwnProperty(context, Symbol::GetIterator(isolate)).FromMaybe(false);
+  bool inheritsEnumeration = class_respondsToSelector(
+      class_getSuperclass(extendedClass), @selector(countByEnumeratingWithState:objects:count:));
   bool success =
+      (!ownsIterator && inheritsEnumeration) ||
       implementationObject->Get(context, Symbol::GetIterator(isolate)).ToLocal(&symbolIterator);
   tns::Assert(success, isolate);
 
@@ -765,19 +874,24 @@ void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedCl
                   .ToLocal(&setter);
     tns::Assert(success, isolate);
 
+    Local<Value> method;
     if ((!getter.IsEmpty() || !setter.IsEmpty()) &&
         (getter->IsFunction() || setter->IsFunction())) {
-      std::vector<const PropertyMeta*> propertyMetas;
-      VisitProperties(methodName, extendedClassMeta, propertyMetas, protocols);
-      ExposeProperties(isolate, extendedClass, propertyMetas, implementationObject, getter, setter);
-      continue;
+      // A method an earlier pass over this prototype turned into an accessor
+      // pair: +initialize also runs for a subclass that does not implement it.
+      method = MetadataBuilder::GuardedNativeCalledMethod(context, getter);
+      if (method.IsEmpty()) {
+        std::vector<const PropertyMeta*> propertyMetas;
+        VisitProperties(methodName, extendedClassMeta, propertyMetas, protocols);
+        ExposeProperties(isolate, extendedClass, propertyMetas, getter, setter);
+        continue;
+      }
+    } else {
+      success = propertyDescriptor.As<Object>()
+                    ->Get(context, tns::ToV8String(isolate, "value"))
+                    .ToLocal(&method);
+      tns::Assert(success, isolate);
     }
-
-    Local<Value> method;
-    success = propertyDescriptor.As<Object>()
-                  ->Get(context, tns::ToV8String(isolate, "value"))
-                  .ToLocal(&method);
-    tns::Assert(success, isolate);
 
     if (method.IsEmpty() || !method->IsFunction()) {
       continue;
@@ -785,6 +899,9 @@ void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedCl
 
     std::vector<const MethodMeta*> methodMetas;
     VisitMethods(extendedClass, methodName, extendedClassMeta, methodMetas, protocols);
+    if (!methodMetas.empty()) {
+      nativeCalled.push_back(methodName);
+    }
 
     for (int j = 0; j < methodMetas.size(); j++) {
       const MethodMeta* methodMeta = methodMetas[j];
@@ -792,15 +909,23 @@ void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedCl
           std::make_shared<Persistent<Value>>(isolate, method);
       const TypeEncoding* typeEncoding = methodMeta->encodings()->first();
       uint8_t argsCount = methodMeta->encodings()->count - 1;
-      MethodCallbackWrapper* userData =
-          new MethodCallbackWrapper(isolate, poCallback, 2, argsCount, typeEncoding);
       SEL selector = methodMeta->selector();
+      MethodCallbackWrapper* userData = new MethodCallbackWrapper(
+          isolate, poCallback, 2, argsCount, typeEncoding,
+          ArgConverter::ReturnOwnership(selector, methodMeta),
+          Interop::ConsumedObjectArgumentIndex(selector, typeEncoding, argsCount));
       IMP methodBody =
           Interop::CreateMethod(2, argsCount, typeEncoding, ArgConverter::MethodCallback, userData);
       std::string typeInfo = GetTypeEncoding(typeEncoding, argsCount);
-      class_replaceMethod(extendedClass, selector, methodBody, typeInfo.c_str());
+      class_replaceMethod(extendedClass, selector,
+                          WrapperLifetimeCanary::WrapDealloc(selector, methodBody),
+                          typeInfo.c_str());
     }
   }
+
+  MetadataBuilder::GuardNativeCalledMethods(
+      context, implementationObject, nativeCalled,
+      ownsIterator && !symbolIterator.IsEmpty() && symbolIterator->IsFunction());
 }
 
 void ClassBuilder::VisitProperties(std::string propertyName, const BaseClassMeta* meta,
@@ -878,51 +1003,70 @@ void ClassBuilder::VisitMethods(Class extendedClass, std::string methodName,
   }
 }
 
+// Reads the class's own method list: class_getInstanceMethod asks the class to
+// resolve a selector nothing implements, which initializes a class that is
+// still being built.
+bool ClassBuilder::ImplementsItself(Class klass, SEL selector) {
+  unsigned int count = 0;
+  Method* methods = class_copyMethodList(klass, &count);
+  bool found = false;
+  for (unsigned int i = 0; i < count && !found; i++) {
+    found = method_getName(methods[i]) == selector;
+  }
+  free(methods);
+  return found;
+}
+
 void ClassBuilder::ExposeProperties(Isolate* isolate, Class extendedClass,
                                     std::vector<const PropertyMeta*> propertyMetas,
-                                    Local<Object> implementationObject, Local<Value> getter,
-                                    Local<Value> setter) {
+                                    Local<Value> getter, Local<Value> setter) {
   for (int j = 0; j < propertyMetas.size(); j++) {
     const PropertyMeta* propertyMeta = propertyMetas[j];
     std::string propertyName = propertyMeta->name();
 
-    bool hasGetter = !getter.IsEmpty() && getter->IsFunction() && propertyMeta->hasGetter();
-    bool hasSetter = !setter.IsEmpty() && setter->IsFunction() && propertyMeta->hasSetter();
-
-    std::shared_ptr<Persistent<Object>> poImplementationObject;
-    if (hasGetter || hasSetter) {
-      poImplementationObject = std::make_shared<Persistent<Object>>(isolate, implementationObject);
-    }
+    // An accessor the class already implements itself came from an earlier
+    // metadata entry or exposedMethods; class_addMethod would refuse it.
+    bool hasGetter = !getter.IsEmpty() && getter->IsFunction() && propertyMeta->hasGetter() &&
+                     !ImplementsItself(extendedClass, propertyMeta->getter()->selector());
+    bool hasSetter = !setter.IsEmpty() && setter->IsFunction() && propertyMeta->hasSetter() &&
+                     !ImplementsItself(extendedClass, propertyMeta->setter()->selector());
 
     if (hasGetter) {
       std::shared_ptr<Persistent<v8::Function>> poGetterFunc =
           std::make_shared<Persistent<v8::Function>>(isolate, getter.As<v8::Function>());
       PropertyCallbackContext* userData =
-          new PropertyCallbackContext(isolate, poGetterFunc, poImplementationObject, propertyMeta);
+          new PropertyCallbackContext(isolate, poGetterFunc, propertyMeta);
 
       FFIMethodCallback getterCallback = [](ffi_cif* cif, void* retValue, void** argValues,
                                             void* userData) {
         PropertyCallbackContext* context = static_cast<PropertyCallbackContext*>(userData);
-        Isolate* isolate = context->isolate_;
+        Isolate* isolate = context->isolateWrapper_.Isolate();
         // Scopes-before-@throw: a branded escape is captured and @thrown only
         // after every V8 scope in the inner block has destructed.
         NSException* __strong pendingThrow = nil;
         {
+          // Validity is checked before and again after taking the Locker, for
+          // the reasons given in ArgConverter::MethodCallback.
+          IsolatePin pin = context->isolateWrapper_.Pin();
+          if (!pin || !context->isolateWrapper_.IsValid()) {
+            memset(retValue, 0, cif->rtype->size);
+            return;
+          }
           v8::Locker locker(isolate);
+          if (!context->isolateWrapper_.IsValid()) {
+            memset(retValue, 0, cif->rtype->size);
+            return;
+          }
           Isolate::Scope isolate_scope(isolate);
           HandleScope handle_scope(isolate);
           Local<v8::Function> getterFunc = context->callback_->Get(isolate);
           Local<Value> res;
 
-          id thiz = *static_cast<const id*>(argValues[0]);
-          auto cache = Caches::Get(isolate);
-          auto it = cache->Instances.find(thiz);
-          Local<Object> self_ = it != cache->Instances.end()
-                                    ? it->second->Get(isolate).As<Object>()
-                                    : context->implementationObject_->Get(isolate);
           Local<Context> v8Context = Caches::Get(isolate)->GetContext();
+          Context::Scope context_scope(v8Context);
+          NativeCallbackSelf receiver(v8Context, *static_cast<const id*>(argValues[0]));
           TryCatch tc(isolate);
-          if (!getterFunc->Call(v8Context, self_, 0, nullptr).ToLocal(&res)) {
+          if (!getterFunc->Call(v8Context, receiver.Get(), 0, nullptr).ToLocal(&res)) {
             NSException* ex = ArgConverter::HandleBoundaryException(v8Context, tc);
             if (ex != nil) {
               pendingThrow = ex;
@@ -930,8 +1074,13 @@ void ClassBuilder::ExposeProperties(Isolate* isolate, Class extendedClass,
             // Default getter result on a JS throw: zeroed return buffer.
             memset(retValue, 0, cif->rtype->size);
           } else {
-            const TypeEncoding* typeEncoding = context->meta_->getter()->encodings()->first();
-            ArgConverter::SetValue(v8Context, retValue, cif->rtype->size, res, typeEncoding);
+            const MethodMeta* getterMeta = context->meta_->getter();
+            const TypeEncoding* typeEncoding = getterMeta->encodings()->first();
+            bool writtenUnowned =
+                ArgConverter::SetValue(v8Context, retValue, cif->rtype->size, res, typeEncoding);
+            ArgConverter::RetainOwnedResult(
+                ArgConverter::ReturnOwnership(*static_cast<SEL*>(argValues[1]), getterMeta),
+                argValues, retValue, writtenUnowned);
           }
         }
         if (pendingThrow != nil) {
@@ -940,44 +1089,48 @@ void ClassBuilder::ExposeProperties(Isolate* isolate, Class extendedClass,
       };
       const TypeEncoding* typeEncoding = propertyMeta->getter()->encodings()->first();
       IMP impGetter = Interop::CreateMethod(2, 0, typeEncoding, getterCallback, userData);
+      std::string types = GetAccessorTypeEncoding(typeEncoding, 0, "@@:");
 
-      class_addMethod(extendedClass, propertyMeta->getter()->selector(), impGetter, "@@:");
+      class_addMethod(extendedClass, propertyMeta->getter()->selector(), impGetter, types.c_str());
     }
 
     if (hasSetter) {
       std::shared_ptr<Persistent<v8::Function>> poSetterFunc =
           std::make_shared<Persistent<v8::Function>>(isolate, setter.As<v8::Function>());
       PropertyCallbackContext* userData =
-          new PropertyCallbackContext(isolate, poSetterFunc, poImplementationObject, propertyMeta);
+          new PropertyCallbackContext(isolate, poSetterFunc, propertyMeta);
 
       FFIMethodCallback setterCallback = [](ffi_cif* cif, void* retValue, void** argValues,
                                             void* userData) {
         PropertyCallbackContext* context = static_cast<PropertyCallbackContext*>(userData);
-        Isolate* isolate = context->isolate_;
+        Isolate* isolate = context->isolateWrapper_.Isolate();
         NSException* __strong pendingThrow = nil;
         {
+          IsolatePin pin = context->isolateWrapper_.Pin();
+          if (!pin || !context->isolateWrapper_.IsValid()) {
+            return;
+          }
           v8::Locker locker(isolate);
+          if (!context->isolateWrapper_.IsValid()) {
+            return;
+          }
           Isolate::Scope isolate_scope(isolate);
           HandleScope handle_scope(isolate);
           Local<v8::Function> setterFunc = context->callback_->Get(isolate);
           Local<Value> res;
 
-          id thiz = *static_cast<const id*>(argValues[0]);
-          auto cache = Caches::Get(isolate);
-          auto it = cache->Instances.find(thiz);
-          Local<Object> self_ = it != cache->Instances.end()
-                                    ? it->second->Get(isolate).As<Object>()
-                                    : context->implementationObject_->Get(isolate);
+          Local<Context> v8Context = Caches::Get(isolate)->GetContext();
+          Context::Scope context_scope(v8Context);
+          NativeCallbackSelf receiver(v8Context, *static_cast<const id*>(argValues[0]));
 
           uint8_t* argBuffer = (uint8_t*)argValues[2];
           const TypeEncoding* typeEncoding = context->meta_->setter()->encodings()->first()->next();
           BaseCall call(argBuffer);
-          Local<Context> v8Context = Caches::Get(isolate)->GetContext();
           Local<Value> jsWrapper = Interop::GetResult(v8Context, typeEncoding, &call, true);
           Local<Value> params[1] = {jsWrapper};
 
           TryCatch tc(isolate);
-          if (!setterFunc->Call(v8Context, self_, 1, params).ToLocal(&res)) {
+          if (!setterFunc->Call(v8Context, receiver.Get(), 1, params).ToLocal(&res)) {
             NSException* ex = ArgConverter::HandleBoundaryException(v8Context, tc);
             if (ex != nil) {
               pendingThrow = ex;
@@ -992,8 +1145,9 @@ void ClassBuilder::ExposeProperties(Isolate* isolate, Class extendedClass,
 
       const TypeEncoding* typeEncoding = propertyMeta->setter()->encodings()->first();
       IMP impSetter = Interop::CreateMethod(2, 1, typeEncoding, setterCallback, userData);
+      std::string types = GetAccessorTypeEncoding(typeEncoding, 1, "v@:@");
 
-      class_addMethod(extendedClass, propertyMeta->setter()->selector(), impSetter, "v@:@");
+      class_addMethod(extendedClass, propertyMeta->setter()->selector(), impSetter, types.c_str());
     }
   }
 }
@@ -1001,27 +1155,68 @@ void ClassBuilder::ExposeProperties(Isolate* isolate, Class extendedClass,
 void ClassBuilder::SuperAccessorGetterCallback(const FunctionCallbackInfo<Value>& info) {
   Isolate* isolate = info.GetIsolate();
   Local<Context> context = isolate->GetCurrentContext();
-  Local<Object> thiz = info.This();
+  // Copying the implementation object or the class prototype (Object.assign,
+  // spread) reads `super` with a receiver that is no native instance: like the
+  // other native accessors, it reads undefined.
+  Local<Value> target = tns::UnwrapProxy(info.This());
+  if (target.IsEmpty() || !target->IsObject() || target.As<Object>()->InternalFieldCount() < 1) {
+    return;
+  }
+  // Field 0 holds the object that carries the wrapper, never another alias,
+  // so resolving an alias takes one step.
+  Local<Object> receiver = tns::SuperAliasReceiver(target.As<Object>());
+  if (receiver.IsEmpty()) {
+    receiver = target.As<Object>();
+  }
 
-  std::shared_ptr<Persistent<Value>> poValue = ArgConverter::CreateEmptyObject(context);
-  Local<Object> superValue = poValue->Get(isolate).As<Object>();
+  // receiver -> extended class prototype -> implementation object -> base
+  // class prototype.
+  Local<Value> superPrototype = receiver;
+  for (int i = 0; i < 3; i++) {
+    if (!superPrototype->IsObject()) {
+      return;
+    }
+    superPrototype = superPrototype.As<Object>()->GetPrototype();
+  }
 
-  superValue
-      ->SetPrototype(context,
-                     thiz->GetPrototype().As<Object>()->GetPrototype().As<Object>()->GetPrototype())
-      .ToChecked();
-  superValue->SetInternalField(0, thiz->GetInternalField(0));
+  // An alias owns no wrapper, so it is not registered with ObjectManager.
+  Local<Object> superValue =
+      ArgConverter::NewEmptyInstance(context, Caches::Get(isolate)->EmptyObjCtorFunc.get());
+  superValue->SetPrototype(context, superPrototype).ToChecked();
+  superValue->SetInternalField(0, receiver);
   superValue->SetInternalField(1, tns::ToV8String(isolate, "super"));
 
   info.GetReturnValue().Set(superValue);
 }
 
-IMP ClassBuilder::FindNotOverridenMethod(Class klass, SEL method) {
-  while (class_conformsToProtocol(klass, @protocol(TNSDerivedClass))) {
-    klass = class_getSuperclass(klass);
+Class ClassBuilder::FindNativeClass(Class klass) {
+  // Walks the whole chain: key-value observing puts a subclass that does not
+  // conform below the JS class, and class_conformsToProtocol does not look at
+  // superclasses.
+  Class native = klass;
+  for (Class cls = klass; cls != nil; cls = class_getSuperclass(cls)) {
+    if (class_conformsToProtocol(cls, @protocol(TNSDerivedClass))) {
+      native = class_getSuperclass(cls);
+    }
   }
+  return native;
+}
 
-  return class_getMethodImplementation(klass, method);
+bool ClassBuilder::TracksNativeRetains(Isolate* isolate, Class klass) {
+  RetainTrackedClasses* tracked = Caches::ExistingStateFor<RetainTrackedClasses>(isolate);
+  if (tracked == nullptr || tracked->classes.empty()) {
+    return false;
+  }
+  for (; klass != nil; klass = class_getSuperclass(klass)) {
+    if (tracked->classes.count((__bridge void*)klass) != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+IMP ClassBuilder::FindNotOverridenMethod(Class klass, SEL method) {
+  return class_getMethodImplementation(FindNativeClass(klass), method);
 }
 
 std::atomic<unsigned long long> ClassBuilder::classNameCounter_{0};
