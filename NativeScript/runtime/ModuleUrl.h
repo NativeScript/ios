@@ -34,6 +34,11 @@ ModuleUrl ParseModuleUrl(const std::string& input, const std::string& base);
 // not an http(s) URL.
 std::string NormalizeHttpModuleUrl(const std::string& input);
 
+// The WHATWG origin (`scheme://host[:port]`, default port omitted, host
+// lowercased) of an absolute http(s) URL; empty for anything else. Never part
+// of a module's identity, which keeps the authority as written.
+std::string HttpUrlOrigin(const std::string& url);
+
 // Whether `s` starts with a URL scheme and ':' (`node:fs`, `blob:…`,
 // `http://…`) rather than being a filesystem path.
 bool HasUrlScheme(const std::string& s);

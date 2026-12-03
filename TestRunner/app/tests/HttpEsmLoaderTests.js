@@ -1548,8 +1548,9 @@ describe("HTTP ESM Loader", function() {
         // builds), so the expected set varies by build.
         it("exposes exactly the declared surface", function () {
             var nsModule = require("ns:module");
-            var expected = ["configureLoader", "createPumpingRequire", "createRequire",
-                            "getLoadedModuleUrls", "invalidateModules"];
+            var expected = ["clearHttpCache", "configureLoader", "createPumpingRequire",
+                            "createRequire", "getLoadedModuleUrls", "invalidateModules",
+                            "setHttpCacheEnabled"];
             if (typeof nsModule.canonicalizeHttpUrlKey === "function") {
                 expected.push("canonicalizeHttpUrlKey", "remoteUrlMatchesAllowlist");
             }
@@ -3017,6 +3018,447 @@ describe("invalid module specifiers", function () {
             expect(message.indexOf("@") >= 0 ? "names the specifier" : message)
                 .toBe("names the specifier");
             done();
+        });
+    });
+});
+
+// The loader's HTTP cache lives on disk and outlives the app process, so every
+// spec here keys its modules with a value unique to this run.
+describe("HTTP module cache", function () {
+    var nsModule = require("ns:module");
+    var originalTimeout;
+    var statsNonce = 0;
+
+    beforeEach(function () {
+        originalTimeout = jasmine.DEFAULT_TIMEOUT_INTERVAL;
+        jasmine.DEFAULT_TIMEOUT_INTERVAL = 30000;
+    });
+    afterEach(function () {
+        jasmine.DEFAULT_TIMEOUT_INTERVAL = originalTimeout;
+        // The switch is process-wide: leave it as every other spec expects.
+        nsModule.setHttpCacheEnabled(true);
+    });
+
+    function hostOrigin() {
+        try {
+            var reportUrl = NSProcessInfo.processInfo.environment.objectForKey("REPORT_BASEURL");
+            return reportUrl ? new URL(String(reportUrl)).origin : null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function uniqueKey(label) {
+        return label + "-" + Date.now() + "-" + Math.floor(Math.random() * 1e9);
+    }
+
+    function formatError(error) {
+        return String((error && error.message) || error);
+    }
+
+    // What the server saw for `target` (path plus query): `count` requests,
+    // the latest carrying the cache-related `headers` (lowercased names).
+    function requestStats(origin, target) {
+        statsNonce++;
+        return import(origin + "/esm/request-stats.json?target=" + encodeURIComponent(target) +
+                      "&n=" + statsNonce).then(function (m) {
+            return m.default;
+        });
+    }
+
+    function requestCount(origin, target) {
+        return requestStats(origin, target).then(function (stats) {
+            return stats.count;
+        });
+    }
+
+    // A `/esm/cache/` module target; `mode` is "immutable" or omitted for
+    // `no-cache`.
+    function cacheTarget(name, key, mode) {
+        return "/esm/cache/" + name + ".mjs?k=" + key + (mode ? "&cache=" + mode : "");
+    }
+
+    function evaluations(target) {
+        return (globalThis.__nsCacheEvaluations || {})[target] || 0;
+    }
+
+    // Evicts the module from the registry and imports it again, so the import
+    // goes through the HTTP cache.
+    function reimport(origin, target) {
+        nsModule.invalidateModules([origin + target]);
+        return import(origin + target);
+    }
+
+    function skipWithoutHost(origin, done) {
+        if (origin) {
+            return false;
+        }
+        pending("REPORT_BASEURL not set; skipping host HTTP tests");
+        done();
+        return true;
+    }
+
+    function failWith(done) {
+        return function (error) {
+            expect("rejected: " + formatError(error)).toBe("resolved");
+            done();
+        };
+    }
+
+    describe("controls", function () {
+        it("reuses an immutable module after invalidateModules", function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var target = cacheTarget("reuse", uniqueKey("reuse"), "immutable");
+            import(origin + target).then(function () {
+                return reimport(origin, target);
+            }).then(function () {
+                expect(evaluations(target)).toBe(2);
+                return requestCount(origin, target);
+            }).then(function (count) {
+                expect(count).toBe(1);
+                done();
+            }).catch(failWith(done));
+        });
+
+        it("requests a cached module again after clearHttpCache()", function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var target = cacheTarget("clear", uniqueKey("clear"), "immutable");
+            import(origin + target).then(function () {
+                nsModule.clearHttpCache();
+                return reimport(origin, target);
+            }).then(function () {
+                return requestCount(origin, target);
+            }).then(function (count) {
+                expect(count).toBe(2);
+                done();
+            }).catch(failWith(done));
+        });
+
+        it("neither reads nor writes the cache while it is disabled", function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var cached = cacheTarget("off-read", uniqueKey("off-read"), "immutable");
+            var fresh = cacheTarget("off-write", uniqueKey("off-write"), "immutable");
+            import(origin + cached).then(function () {
+                nsModule.setHttpCacheEnabled(false);
+                return reimport(origin, cached);
+            }).then(function () {
+                return import(origin + fresh);
+            }).then(function () {
+                return reimport(origin, fresh);
+            }).then(function () {
+                return Promise.all([requestStats(origin, cached), requestStats(origin, fresh)]);
+            }).then(function (stats) {
+                // Not read: the cached module went to the server again.
+                // Every disabled request carried both no-cache headers.
+                expect(stats[0].count).toBe(2);
+                expect(stats[1].count).toBe(2);
+                expect(stats[1].headers["cache-control"]).toBe("no-cache");
+                expect(stats[1].headers.pragma).toBe("no-cache");
+                nsModule.setHttpCacheEnabled(true);
+                return reimport(origin, fresh);
+            }).then(function () {
+                return reimport(origin, fresh);
+            }).then(function () {
+                return requestStats(origin, fresh);
+            }).then(function (stats) {
+                // Not written: enabled again, the first import still went to
+                // the server, and only that response was then reused.
+                expect(stats.count).toBe(3);
+                expect(stats.headers["cache-control"]).toBeUndefined();
+                expect(stats.headers.pragma).toBeUndefined();
+                done();
+            }).catch(failWith(done));
+        });
+
+        it("clears while disabled, so re-enabling finds the cache empty", function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var target = cacheTarget("off-clear", uniqueKey("off-clear"), "immutable");
+            import(origin + target).then(function () {
+                nsModule.setHttpCacheEnabled(false);
+                nsModule.clearHttpCache();
+                nsModule.setHttpCacheEnabled(true);
+                return reimport(origin, target);
+            }).then(function () {
+                return requestCount(origin, target);
+            }).then(function (count) {
+                expect(count).toBe(2);
+                done();
+            }).catch(failWith(done));
+        });
+
+        it("rejects a non-boolean in setHttpCacheEnabled with a TypeError", function () {
+            [undefined, null, 0, 1, "false", {}].forEach(function (value) {
+                var error = null;
+                try {
+                    nsModule.setHttpCacheEnabled(value);
+                } catch (e) {
+                    error = e;
+                }
+                expect(error instanceof TypeError ? error.message : String(error))
+                    .toBe("setHttpCacheEnabled expects a boolean");
+            });
+        });
+
+        it("applies a worker's switch to the main isolate and the main's to workers",
+           function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var target = cacheTarget("worker", uniqueKey("worker"), "immutable");
+            var worker = new Worker("./httpCacheWorker.js");
+            function ask(message) {
+                return new Promise(function (resolve, reject) {
+                    worker.onmessage = function (msg) {
+                        if (msg.data.ok) {
+                            resolve();
+                        } else {
+                            reject(new Error(msg.data.error));
+                        }
+                    };
+                    worker.postMessage(message);
+                });
+            }
+            function finish(error) {
+                worker.terminate();
+                if (error) {
+                    failWith(done)(error);
+                } else {
+                    done();
+                }
+            }
+            import(origin + target).then(function () {
+                nsModule.setHttpCacheEnabled(false);
+                // The worker's own registry has never seen the module, so it
+                // fetches; the main isolate's switch keeps that off the cache.
+                return ask({ url: origin + target });
+            }).then(function () {
+                return requestStats(origin, target);
+            }).then(function (stats) {
+                expect(stats.count).toBe(2);
+                expect(stats.headers.pragma).toBe("no-cache");
+                return ask({ setEnabled: true });
+            }).then(function () {
+                return reimport(origin, target);
+            }).then(function () {
+                return requestCount(origin, target);
+            }).then(function (count) {
+                // Enabled by the worker: the main isolate reads the entry its
+                // first import stored.
+                expect(count).toBe(2);
+                return ask({ setEnabled: false });
+            }).then(function () {
+                return reimport(origin, target);
+            }).then(function () {
+                return requestCount(origin, target);
+            }).then(function (count) {
+                expect(count).toBe(3);
+                finish();
+            }).catch(finish);
+        });
+    });
+
+    function requestCounts(origin, targets) {
+        return Promise.all(targets.map(function (target) {
+            return requestCount(origin, target);
+        }));
+    }
+
+    describe("Clear-Site-Data", function () {
+        function carrierTarget(key, directives) {
+            return "/esm/csd/carrier.mjs?k=" + key + "&directives=" +
+                encodeURIComponent(directives);
+        }
+
+        // The same server under a second origin.
+        function otherOrigin(origin) {
+            return origin.replace("127.0.0.1", "localhost");
+        }
+
+        it("clears the response's origin once, before the response is delivered",
+           function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var key = uniqueKey("csd");
+            var before = cacheTarget("csd-before", key, "immutable");
+            var after = cacheTarget("csd-after", key, "immutable");
+            var elsewhere = cacheTarget("csd-elsewhere", key, "immutable");
+            var carrier = carrierTarget(key, "\"cookies\", \"cache\"");
+            var other = otherOrigin(origin);
+            Promise.all([import(origin + before), import(other + elsewhere)]).then(function () {
+                return import(origin + carrier);
+            }).then(function () {
+                return reimport(origin, before);
+            }).then(function () {
+                return import(origin + after);
+            }).then(function () {
+                return reimport(origin, after);
+            }).then(function () {
+                return reimport(other, elsewhere);
+            }).then(function () {
+                // The carrier was not kept: importing it again reaches the
+                // server, whose second response has no Clear-Site-Data, so
+                // nothing is cleared this time.
+                return reimport(origin, carrier);
+            }).then(function () {
+                return reimport(origin, after);
+            }).then(function () {
+                return requestCounts(origin, [before, after, elsewhere, carrier]);
+            }).then(function (counts) {
+                expect(counts).toEqual([2, 1, 1, 2]);
+                done();
+            }).catch(failWith(done));
+        });
+
+        it("clears on \"*\"", function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var key = uniqueKey("csd-star");
+            var cached = cacheTarget("csd-star", key, "immutable");
+            import(origin + cached).then(function () {
+                return import(origin + carrierTarget(key, "\"*\""));
+            }).then(function () {
+                return reimport(origin, cached);
+            }).then(function () {
+                return requestCount(origin, cached);
+            }).then(function (count) {
+                expect(count).toBe(2);
+                done();
+            }).catch(failWith(done));
+        });
+
+        it("ignores directives other than \"cache\" and \"*\"", function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var key = uniqueKey("csd-storage");
+            var cached = cacheTarget("csd-storage", key, "immutable");
+            import(origin + cached).then(function () {
+                return import(origin + carrierTarget(key, "\"storage\", cache"));
+            }).then(function () {
+                return reimport(origin, cached);
+            }).then(function () {
+                return requestCount(origin, cached);
+            }).then(function (count) {
+                expect(count).toBe(1);
+                done();
+            }).catch(failWith(done));
+        });
+
+        it("is applied to a response the synchronous fallback fetched", function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var key = uniqueKey("csd-sync");
+            var cached = cacheTarget("csd-sync", key, "immutable");
+            import(origin + cached).then(function () {
+                // dep-b's synchronously fetched 200 carries the header.
+                return import(origin + "/esm/fallback/entry.mjs?k=" + key +
+                              "&cache=immutable&csd=1");
+            }).then(function () {
+                return reimport(origin, cached);
+            }).then(function () {
+                return requestCount(origin, cached);
+            }).then(function (count) {
+                expect(count).toBe(2);
+                done();
+            }).catch(failWith(done));
+        });
+
+        // The 304's header reaches the loader through the stored response
+        // NSURLSession delivers for the revalidation.
+        it("is applied when a 304 revalidation carries it", function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var key = uniqueKey("csd-304");
+            var cached = cacheTarget("csd-304", key, "immutable");
+            var revalidate = "/esm/csd/revalidate.mjs?k=" + key;
+            import(origin + revalidate).then(function () {
+                return import(origin + cached);
+            }).then(function () {
+                return reimport(origin, revalidate);
+            }).then(function () {
+                return reimport(origin, cached);
+            }).then(function () {
+                return Promise.all([requestStats(origin, revalidate), requestCount(origin, cached)]);
+            }).then(function (results) {
+                expect(results[0].count).toBe(2);
+                expect(results[0].headers["if-none-match"]).toBe("\"v1\"");
+                expect(results[1]).toBe(2);
+                done();
+            }).catch(failWith(done));
+        });
+    });
+
+    describe("the synchronous fallback", function () {
+        // The entry's dependencies fail in the graph walk (503) and are then
+        // fetched by the resolver's synchronous fallback (200, immutable).
+        function fallbackGraph(origin, key) {
+            var query = "?k=" + key + "&cache=immutable";
+            return {
+                entry: origin + "/esm/fallback/entry.mjs" + query,
+                deps: ["dep-a.mjs", "dep-a2.mjs", "dep-b.mjs"].map(function (name) {
+                    return "/esm/fallback/" + name + query;
+                }),
+            };
+        }
+
+        it("stores what it fetches in the cache the graph walk reads", function (done) {
+            var origin = hostOrigin();
+            if (!origin) {
+                pending("REPORT_BASEURL not set; skipping host HTTP tests");
+                done();
+                return;
+            }
+            var graph = fallbackGraph(origin, uniqueKey("sync-shared"));
+            import(graph.entry).then(function (mod) {
+                expect([mod.a, mod.b]).toEqual(["a", "b"]);
+                return requestCounts(origin, graph.deps);
+            }).then(function (counts) {
+                // dep-a and dep-b: the walk's 503, then the fallback's 200.
+                // dep-a2: the fallback's request only.
+                expect(counts).toEqual([2, 1, 2]);
+                nsModule.invalidateModules([graph.entry].concat(graph.deps.map(function (dep) {
+                    return origin + dep;
+                })));
+                return import(graph.entry);
+            }).then(function (mod) {
+                expect([mod.a, mod.b]).toEqual(["a", "b"]);
+                return requestCounts(origin, graph.deps);
+            }).then(function (counts) {
+                // The walk found the fallback's responses in its cache.
+                expect(counts).toEqual([2, 1, 2]);
+                done();
+            }).catch(function (error) {
+                expect("rejected: " + formatError(error)).toBe("resolved");
+                done();
+            });
+        });
+
+        it("follows the cache switch", function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var graph = fallbackGraph(origin, uniqueKey("sync-off"));
+            nsModule.setHttpCacheEnabled(false);
+            import(graph.entry).then(function () {
+                return requestStats(origin, graph.deps[0]);
+            }).then(function (stats) {
+                expect(stats.count).toBe(2);
+                expect(stats.headers["cache-control"]).toBe("no-cache");
+                expect(stats.headers.pragma).toBe("no-cache");
+                nsModule.setHttpCacheEnabled(true);
+                nsModule.invalidateModules([graph.entry].concat(graph.deps.map(function (dep) {
+                    return origin + dep;
+                })));
+                return import(graph.entry);
+            }).then(function () {
+                return requestCounts(origin, graph.deps);
+            }).then(function (counts) {
+                // Nothing the fallback fetched was stored: the walk requested
+                // every dependency again.
+                expect(counts).toEqual([3, 2, 3]);
+                done();
+            }).catch(failWith(done));
         });
     });
 });

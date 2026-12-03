@@ -548,8 +548,10 @@ apply, worker teardown) belongs to whatever tooling drives it.
 | export | description |
 |---|---|
 | `configureLoader(config)` | Installs loader policy for the calling isolate. Sections: `importMap` (`imports` + `scopes`), `volatilePatterns` (URL substrings re-requested on every import instead of reused from the registry; see [HTTP caching](#http-caching)), `canonicalization` (registry-keying vocabulary). Each **present** section replaces its state wholesale, an empty array included. Throws `TypeError` on any malformed input, having validated the whole config first, so a rejected call installs nothing. |
-| `invalidateModules(urls)` | Evicts the given URLs (canonicalized) from the module registry, so the next import of each requests it again. That request goes through the loader's HTTP cache, so the server's caching headers decide whether it reaches the network; see [HTTP caching](#http-caching). Takes an array of strings; throws `TypeError` otherwise. |
+| `invalidateModules(urls)` | Evicts the given URLs (canonicalized) from the module registry, so the next import of each requests it again. While the HTTP cache is on, that request goes through it, so the server's caching headers decide whether it reaches the network; see [HTTP caching](#http-caching). Takes an array of strings; throws `TypeError` otherwise. |
 | `getLoadedModuleUrls()` | The **URL-like** keys currently in the module registry, as an array of strings (used to compute full-reload eviction sets). A key qualifies when it starts with `blob:` or contains `://` — plain filesystem paths are deliberately excluded, because a reload computes its eviction set from what a server can re-serve. |
+| `setHttpCacheEnabled(enabled)` | Turns the loader's HTTP cache on or off for the whole process, workers included; see [Turning the cache off and clearing it](#turning-the-cache-off-and-clearing-it). Throws `TypeError` unless `enabled` is a boolean. |
+| `clearHttpCache()` | Empties the loader's HTTP cache for every origin, for the whole process and for later launches. |
 | `createRequire(filenameOrURL)` | A `require` resolving against `filenameOrURL`'s directory (a trailing slash names the directory itself). Accepts an absolute path string, a `file:` URL string, or a URL object; anything else throws `TypeError`, and an `http(s)` base is refused outright because `require()` of a dev-served module is not supported — import those. ES module graphs load under Node's `require(esm)` rule: a graph containing top-level await is refused before it evaluates. |
 | `createPumpingRequire(filenameOrURL, options?)` | Same argument contract and same resolution, but an ES module graph with top-level await is evaluated by driving the loop until it settles, instead of being refused. **Callable only from a task context.** See [Pumping requires](#pumping-requires). |
 
@@ -1193,8 +1195,74 @@ module scripts: the request carries no cache directives of its own, and the
   a loader bug: send explicit cache headers instead.
 
 `invalidateModules` and `volatilePatterns` act on the module registry only.
-The request they cause is an ordinary one and is answered from the HTTP cache
-whenever the server's headers allow it.
+The request they cause is an ordinary one and, while the cache is on, is
+answered from the HTTP cache whenever the server's headers allow it.
+
+The cache is kept per origin (scheme, host and port), is shared by every
+isolate in the process, and serves every HTTP module fetch, the synchronous
+fallback included. It is separate from the cache the app's own networking
+uses, which the loader never touches.
+
+#### Turning the cache off and clearing it
+
+The cache is **on** unless one of these turns it off:
+
+| control | effect |
+|---|---|
+| `setHttpCacheEnabled(false)` from `ns:module` | off until `setHttpCacheEnabled(true)` |
+| launch argument `--nativescript-no-module-cache` | starts off |
+| app config `"moduleHttpCache": false` (top level, next to `security`) | starts off |
+| a DevTools frontend sends `Network.setCacheDisabled` with `cacheDisabled: true` | off until that frontend sends `cacheDisabled: false` or disconnects; with several frontends connected, off while any of them has it disabled, whatever `setHttpCacheEnabled` says |
+
+The launch argument and the app config are read once per process, before the
+first module fetch, and `setHttpCacheEnabled` overrides them either way. They
+apply to Debug and Release builds alike.
+
+While the cache is off nothing is read from it and nothing is written to it
+(the Fetch `no-store` cache mode), and every request carries
+`Cache-Control: no-cache` and `Pragma: no-cache`. The switch decides each
+fetch when it is issued; a fetch already in flight finishes as it started.
+Turning the cache back on reuses whatever it held before.
+
+These clear it:
+
+| control | clears |
+|---|---|
+| `clearHttpCache()` from `ns:module` | every origin |
+| launch argument `--nativescript-clear-module-cache` | every origin, before the first fetch |
+| DevTools `Network.clearBrowserCache` | every origin |
+| a module response with `Clear-Site-Data` listing `"cache"` or `"*"` | the origin of the response's URL |
+
+A clear applies to the next fetch and to later launches, including when the
+app is killed right after it, and works the same whether the cache is on or
+off.
+
+`Clear-Site-Data` is honoured on every module response the loader receives,
+from the graph walk and the synchronous fallback alike, and the cache is
+cleared before that response is handed on, so nothing requested afterwards
+comes from the old cache. Unlike browsers, which honour the header only from
+secure origins, the loader honours it over plain `http:` too: dev servers
+usually serve `http:` on the local network. The value is a comma-separated
+list of quoted strings; directives other than `"cache"` and `"*"` are
+ignored. The response that carries the header is never kept in the cache (if
+it was stored, the cache it was stored in is the one cleared), so it clears
+once per time it is actually fetched, not on every later import. A `304` that
+carries the header counts too: on the iOS 26.3 simulator, a revalidation
+answered by such a `304` cleared the origin's cache.
+
+Limitation: a module reached through a redirect from another origin is cached
+with the origin the import requested, not the one that served it. A
+`Clear-Site-Data` from the serving origin does not remove it;
+`clearHttpCache()`, `--nativescript-clear-module-cache` and
+`Network.clearBrowserCache` do.
+
+The two DevTools commands take effect as soon as they arrive, also while the
+app is paused in the debugger, and from a worker's session as well as the
+main one. On the main session they then still reach a `Network` domain
+handler the app registered (`@nativescript/core` registers one, and can clear
+its own state there), and that handler's reply is the one the frontend gets;
+without such a handler the runtime replies `{}`. A worker session's reply is
+always the runtime's `{}`.
 
 ### App entries and bootstraps
 
@@ -1365,14 +1433,28 @@ deadline < boot backstop. The local entry's short yield is one second with
 full deadline, throws on expiry, and does slice the runloop, because the tooling
 driving it needs the rejection reason synchronously.
 
-The async module fetch uses an ephemeral `NSURLSession` (no persistent cookies
-or credentials) with an on-disk `NSURLCache` of its own, in
-`Library/Caches/ns-module-http-cache` (8 MB memory, 256 MB disk); the loader
-never replaces or resizes the app's shared `NSURLCache`. Requests use the default
-protocol cache policy. The synchronous fallback (`NSURLConnection`) goes
-through the shared cache with the same policy. To make every module fetch go
-to the origin instead, set the session's `URLCache` to `nil` and give the
-request `NSURLRequestReloadIgnoringLocalAndRemoteCacheData`.
+Module fetches use ephemeral `NSURLSession`s (no persistent cookies or
+credentials). With the cache on, each origin has an on-disk `NSURLCache` of
+its own (8 MB memory, 256 MB disk) in
+`Library/Caches/ns-module-http-cache/origins/<origin>/<generation>`, shared by
+two sessions configured alike: one for the graph walk and one, created on
+first use, for the synchronous fallback, so a blocking fallback fetch never
+waits for a connection held by the walk. Opening
+an origin's cache stamps its directory's modification date, and each launch
+keeps the 8 most recently opened origin directories and discards the rest
+before the first fetch, since every new dev-server address or port is a new
+origin. With the cache off, each path uses a session whose `URLCache` is
+`nil`, and requests use `NSURLRequestReloadIgnoringLocalCacheData`. The
+loader never reads, replaces or resizes the app's shared `NSURLCache`.
+Requests otherwise use the default protocol cache policy. A clear moves the
+origin's directory aside (into `ns-module-http-cache/trash`, emptied in the
+background) and the next fetch opens new sessions on the next generation:
+`removeAllCachedResponses` is not used because a process killed right after
+it still found the entries at its next launch. `Clear-Site-Data` drops the
+partition of the response URL's origin and, when a redirect crossed origins,
+also the partition the response was fetched through, which is where the
+carrier was stored. The synchronous fallback blocks for at most the request
+timeout plus five seconds per attempt.
 
 Type declarations for the `ns:` modules live in `types/` — one `.d.ts` per
 module, referenced from `types/index.d.ts`. The `node:` shims are deliberately

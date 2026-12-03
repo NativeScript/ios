@@ -4230,6 +4230,20 @@ void GetLoadedModuleUrlsCallback(const v8::FunctionCallbackInfo<v8::Value>& info
   info.GetReturnValue().Set(result);
 }
 
+void SetHttpCacheEnabledCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
+  v8::Isolate* isolate = info.GetIsolate();
+  if (info.Length() < 1 || !info[0]->IsBoolean()) {
+    isolate->ThrowException(v8::Exception::TypeError(
+        tns::ToV8String(isolate, "setHttpCacheEnabled expects a boolean")));
+    return;
+  }
+  tns::SetModuleHttpCacheEnabled(info[0]->BooleanValue(isolate));
+}
+
+void ClearHttpCacheCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
+  tns::ClearModuleHttpCache();
+}
+
 }  // namespace
 
 bool BuildNsModuleBinding(v8::Local<v8::Context> context, v8::Local<v8::Object> binding) {
@@ -4238,6 +4252,8 @@ bool BuildNsModuleBinding(v8::Local<v8::Context> context, v8::Local<v8::Object> 
   InstallDevFunction(isolate, context, binding, "configureLoader", ConfigureLoaderCallback);
   InstallDevFunction(isolate, context, binding, "invalidateModules", InvalidateModulesCallback);
   InstallDevFunction(isolate, context, binding, "getLoadedModuleUrls", GetLoadedModuleUrlsCallback);
+  InstallDevFunction(isolate, context, binding, "setHttpCacheEnabled", SetHttpCacheEnabledCallback);
+  InstallDevFunction(isolate, context, binding, "clearHttpCache", ClearHttpCacheCallback);
 
   if (!ModuleInternal::InstallCreateRequireBinding(context, binding)) {
     return false;
