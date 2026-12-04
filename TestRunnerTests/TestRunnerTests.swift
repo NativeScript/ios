@@ -65,6 +65,14 @@ class TestRunnerTests: XCTestCase {
                 return
             }
 
+            // Download target for the NSURLSession download-task spec, which
+            // needs a 200 response without depending on an external host.
+            if method == "GET" && path == "/download/photo.jpg" {
+                startResponse("200 OK", [("Content-Type", "image/jpeg")])
+                sendBody(Data(repeating: 0xFF, count: 16 * 1024))
+                return
+            }
+
             // Serve tiny ESM modules for runtime HTTP loader tests.
             if method == "GET" {
                 let requestHeaders = (environ["HTTP_HEADERS"] as? [String: String]) ?? [:]

@@ -948,11 +948,18 @@ describe(module.id, function () {
     });
 
     if (TNSIsConfigurationDebug()) {
-        // skip test in release because it requires downloading from the internet
         it("NSURLSession.sharedSession.downloadTaskWithURLCompletionHandler's ", done => {
-            const url = NSURL.URLWithString("http://upload.wikimedia.org/wikipedia/commons/7/7f/Williams_River-27527.jpg");
+            // Served by the XCTest host (TestRunnerTests.swift), which passes
+            // its address in REPORT_BASEURL.
+            const reportUrl = NSProcessInfo.processInfo.environment.objectForKey("REPORT_BASEURL");
+            if (!reportUrl) {
+                pending("needs the test server from TestRunnerTests");
+                done();
+                return;
+            }
+            const url = NSURL.URLWithString(new URL("/download/photo.jpg", String(reportUrl)).href);
             const downloadPhotoTask = NSURLSession.sharedSession.downloadTaskWithURLCompletionHandler(url, () => {
-                expect(downloadPhotoTask.response.toString()).toContain("Williams_River-27527.jpg");
+                expect(downloadPhotoTask.response.toString()).toContain("photo.jpg");
                 expect(downloadPhotoTask.response.statusCode).toBe(200);
                 NSOperationQueue.mainQueue.addOperationWithBlock(done);
             });
