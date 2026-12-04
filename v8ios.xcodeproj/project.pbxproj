@@ -70,6 +70,8 @@
 		AA5DBFD42EC191F8008D12F9 /* HttpLoader.h in Headers */ = {isa = PBXBuildFile; fileRef = AA5DBFD12EC191F8008D12F9 /* HttpLoader.h */; };
 		AA8C47B12E27114300649BF5 /* ModuleInternalCallbacks.h in Headers */ = {isa = PBXBuildFile; fileRef = AA8C47AF2E27114300649BF5 /* ModuleInternalCallbacks.h */; };
 		AA8C47B22E27114300649BF5 /* ModuleInternalCallbacks.mm in Sources */ = {isa = PBXBuildFile; fileRef = AA8C47B02E27114300649BF5 /* ModuleInternalCallbacks.mm */; };
+		B0E1A0032F0A000100000001 /* ModuleUrl.h in Headers */ = {isa = PBXBuildFile; fileRef = B0E1A0012F0A000100000001 /* ModuleUrl.h */; };
+		B0E1A0042F0A000100000001 /* ModuleUrl.cpp in Sources */ = {isa = PBXBuildFile; fileRef = B0E1A0022F0A000100000001 /* ModuleUrl.cpp */; };
 		C205257F2577D6F900C12A5C /* NativeScript.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C2DDEB32229EAB3B00345BFE /* NativeScript.framework */; };
 		C20525802577D6F900C12A5C /* NativeScript.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = C2DDEB32229EAB3B00345BFE /* NativeScript.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		C20AB5E626E1015300E2B41D /* OneByteStringResource.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C20AB5E426E1015200E2B41D /* OneByteStringResource.cpp */; };
@@ -314,7 +316,9 @@
 		DD6B0F1ACE8AE363C72245E9 /* WrapperLifetime.h in Headers */ = {isa = PBXBuildFile; fileRef = 9E6F52B357F2776D77D71D8A /* WrapperLifetime.h */; };
 		1DE238EF3BDD0EF221E13C44 /* WrapperLifetime.mm in Sources */ = {isa = PBXBuildFile; fileRef = 13A9D13202DBEA9487A90B03 /* WrapperLifetime.mm */; };
 		A0636BA435F52099D6955AC5 /* WrapperLifetimeCanary.h in Headers */ = {isa = PBXBuildFile; fileRef = 06AF90E16F4178A9D3261C14 /* WrapperLifetimeCanary.h */; };
+		ADFC6948A446C61502AEE47F /* LeakProbe.h in Headers */ = {isa = PBXBuildFile; fileRef = 9E3712759A1FB55EC4BA390B /* LeakProbe.h */; };
 		2A9D21FFAFE7419B7E69B585 /* WrapperLifetimeCanary.mm in Sources */ = {isa = PBXBuildFile; fileRef = CB7C1CED65B5F547091F0B28 /* WrapperLifetimeCanary.mm */; };
+		2CA196DC8EB148A2CB3F9C47 /* LeakProbe.mm in Sources */ = {isa = PBXBuildFile; fileRef = 8ECE36189A0C784BBCDD3B55 /* LeakProbe.mm */; };
 		C2DDEBB0229EAC8300345BFE /* StringHasher.h in Headers */ = {isa = PBXBuildFile; fileRef = C2DDEB87229EAC8300345BFE /* StringHasher.h */; };
 		C2DDEBB1229EAC8300345BFE /* Caches.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C2DDEB88229EAC8300345BFE /* Caches.cpp */; };
 		C2DDEBB2229EAC8300345BFE /* ModuleInternal.h in Headers */ = {isa = PBXBuildFile; fileRef = C2DDEB89229EAC8300345BFE /* ModuleInternal.h */; };
@@ -337,16 +341,30 @@
 		F1F30E762B58FC74006A62C0 /* URLSearchParamsImpl.h in Headers */ = {isa = PBXBuildFile; fileRef = F1F30E722B58FC74006A62C0 /* URLSearchParamsImpl.h */; };
 		F1F30E772B58FC74006A62C0 /* URLImpl.h in Headers */ = {isa = PBXBuildFile; fileRef = F1F30E732B58FC74006A62C0 /* URLImpl.h */; };
 		F1F30E8B2B58FE28006A62C0 /* ada.h in Headers */ = {isa = PBXBuildFile; fileRef = F1F30E872B58FE28006A62C0 /* ada.h */; };
-		F1F30E8C2B58FE28006A62C0 /* ada.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F1F30E882B58FE28006A62C0 /* ada.cpp */; };
+		F1F30E8C2B58FE28006A62C0 /* ada.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F1F30E882B58FE28006A62C0 /* ada.cpp */; settings = {COMPILER_FLAGS = "-Wno-unused-function -fvisibility=hidden"; }; };
+		AD1D0A000000000000000003 /* system_idna.h in Headers */ = {isa = PBXBuildFile; fileRef = AD1D0A000000000000000001 /* system_idna.h */; };
+		AD1D0A000000000000000004 /* system_idna.cpp in Sources */ = {isa = PBXBuildFile; fileRef = AD1D0A000000000000000002 /* system_idna.cpp */; };
 		F6191AAE29C0FCE8003F588F /* JsV8InspectorClient.h in Headers */ = {isa = PBXBuildFile; fileRef = F6191AA629C0FCE7003F588F /* JsV8InspectorClient.h */; };
 		F6191AB029C0FCE8003F588F /* JsV8InspectorClient.mm in Sources */ = {isa = PBXBuildFile; fileRef = F6191AA829C0FCE7003F588F /* JsV8InspectorClient.mm */; };
 		A1B2C3D40000000000000003 /* WorkerInspectorClient.h in Headers */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000000000001 /* WorkerInspectorClient.h */; };
 		A1B2C3D40000000000000004 /* WorkerInspectorClient.mm in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000000000002 /* WorkerInspectorClient.mm */; };
+		A1B2C3D40000000000000007 /* InspectorSessions.h in Headers */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000000000005 /* InspectorSessions.h */; };
+		A1B2C3D4000000000000000B /* InspectorQueue.h in Headers */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000000000009 /* InspectorQueue.h */; };
+		A1B2C3D40000000000000008 /* InspectorSessions.mm in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000000000006 /* InspectorSessions.mm */; };
+		A1B2C3D4000000000000000C /* InspectorQueue.mm in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4000000000000000A /* InspectorQueue.mm */; };
 		F6191AB129C0FCE8003F588F /* InspectorServer.h in Headers */ = {isa = PBXBuildFile; fileRef = F6191AA929C0FCE7003F588F /* InspectorServer.h */; };
 		F6191AB229C0FCE8003F588F /* InspectorServer.mm in Sources */ = {isa = PBXBuildFile; fileRef = F6191AAA29C0FCE7003F588F /* InspectorServer.mm */; settings = {COMPILER_FLAGS = "-fobjc-arc"; }; };
+		A1C0DE5400000000000000A4 /* StdioForwarder.h in Headers */ = {isa = PBXBuildFile; fileRef = A1C0DE5200000000000000A2 /* StdioForwarder.h */; };
+		A1C0DE5500000000000000A5 /* StdioForwarder.mm in Sources */ = {isa = PBXBuildFile; fileRef = A1C0DE5300000000000000A3 /* StdioForwarder.mm */; };
 		F6191AB629C0FF87003F588F /* utils.h in Headers */ = {isa = PBXBuildFile; fileRef = F6191AB429C0FF86003F588F /* utils.h */; };
 		F6191AB729C0FF87003F588F /* utils.mm in Sources */ = {isa = PBXBuildFile; fileRef = F6191AB529C0FF86003F588F /* utils.mm */; };
 		D3FA1E7A0000000000000004 /* NativeScriptDefaultMetadata.c in Sources */ = {isa = PBXBuildFile; fileRef = D3FA1E7A0000000000000002 /* NativeScriptDefaultMetadata.c */; };
+		A1EA4B0E0000000000000005 /* NativeScriptLeakProbe.mm in Sources */ = {isa = PBXBuildFile; fileRef = A1EA4B0E0000000000000002 /* NativeScriptLeakProbe.mm */; };
+		A1EA4B0E0000000000000006 /* NativeScript.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C2DDEB32229EAB3B00345BFE /* NativeScript.framework */; };
+		A1EA4B0E0000000000000011 /* NativeScriptLeakProbe.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A1EA4B0E0000000000000001 /* NativeScriptLeakProbe.framework */; platformFilters = (ios, maccatalyst, xros, ); };
+		A1EA4B0E0000000000000012 /* NativeScriptLeakProbe.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = A1EA4B0E0000000000000001 /* NativeScriptLeakProbe.framework */; platformFilters = (ios, maccatalyst, xros, ); settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		A1EA4B0E0000000000000014 /* LeakProbeSPI.h in Headers */ = {isa = PBXBuildFile; fileRef = A1EA4B0E0000000000000013 /* LeakProbeSPI.h */; };
+		4426A118ED82F704A1361CE0 /* Checks.h in Headers */ = {isa = PBXBuildFile; fileRef = A139A5040624EECB430D25A8 /* Checks.h */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -399,6 +417,13 @@
 			remoteGlobalIDString = C2F4CBB222C60BFD0036B56F;
 			remoteInfo = "metadata-generator";
 		};
+		A1EA4B0E000000000000000F /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = C27E277822202663009C10A3 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A1EA4B0E000000000000000B;
+			remoteInfo = NativeScriptLeakProbe;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -429,6 +454,7 @@
 			dstSubfolderSpec = 10;
 			files = (
 				C225378A241A41C500192740 /* TKLiveSync.framework in Embed Frameworks */,
+				A1EA4B0E0000000000000012 /* NativeScriptLeakProbe.framework in Embed Frameworks */,
 				C2C8EE7622CE54EE001F8CEC /* NativeScript.framework in Embed Frameworks */,
 			);
 			name = "Embed Frameworks";
@@ -532,6 +558,8 @@
 		AA5DBFD22EC191F8008D12F9 /* HttpLoader.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = HttpLoader.mm; sourceTree = "<group>"; };
 		AA8C47AF2E27114300649BF5 /* ModuleInternalCallbacks.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ModuleInternalCallbacks.h; sourceTree = "<group>"; };
 		AA8C47B02E27114300649BF5 /* ModuleInternalCallbacks.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = ModuleInternalCallbacks.mm; sourceTree = "<group>"; };
+		B0E1A0012F0A000100000001 /* ModuleUrl.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ModuleUrl.h; sourceTree = "<group>"; };
+		B0E1A0022F0A000100000001 /* ModuleUrl.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = ModuleUrl.cpp; sourceTree = "<group>"; };
 		C2003F9E23FA78CD0043B815 /* TNSDerivedClass.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = TNSDerivedClass.h; sourceTree = "<group>"; };
 		C20525A72577D86600C12A5C /* TNSWidgets.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = TNSWidgets.xcframework; sourceTree = "<group>"; };
 		C20AB5E426E1015200E2B41D /* OneByteStringResource.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = OneByteStringResource.cpp; sourceTree = "<group>"; };
@@ -822,6 +850,9 @@
 		C2DDEB6A229EAC8200345BFE /* ArgConverter.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = ArgConverter.mm; sourceTree = "<group>"; };
 		C2DDEB6B229EAC8200345BFE /* Console.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = Console.cpp; sourceTree = "<group>"; };
 		C2DDEB6D229EAC8200345BFE /* Helpers.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = Helpers.h; sourceTree = "<group>"; };
+		A1C0DE5100000000000000A1 /* LogChunks.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = LogChunks.h; sourceTree = "<group>"; };
+		A1C0DE5200000000000000A2 /* StdioForwarder.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = StdioForwarder.h; sourceTree = "<group>"; };
+		A1C0DE5300000000000000A3 /* StdioForwarder.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = StdioForwarder.mm; sourceTree = "<group>"; };
 		C2DDEB6E229EAC8200345BFE /* Metadata.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = Metadata.h; sourceTree = "<group>"; };
 		C2DDEB6F229EAC8200345BFE /* ArrayAdapter.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = ArrayAdapter.h; sourceTree = "<group>"; };
 		C2DDEB70229EAC8200345BFE /* Metadata.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = Metadata.mm; sourceTree = "<group>"; };
@@ -849,6 +880,8 @@
 		13A9D13202DBEA9487A90B03 /* WrapperLifetime.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = WrapperLifetime.mm; sourceTree = "<group>"; };
 		06AF90E16F4178A9D3261C14 /* WrapperLifetimeCanary.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = WrapperLifetimeCanary.h; sourceTree = "<group>"; };
 		CB7C1CED65B5F547091F0B28 /* WrapperLifetimeCanary.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = WrapperLifetimeCanary.mm; sourceTree = "<group>"; };
+		9E3712759A1FB55EC4BA390B /* LeakProbe.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = LeakProbe.h; sourceTree = "<group>"; };
+		8ECE36189A0C784BBCDD3B55 /* LeakProbe.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = LeakProbe.mm; sourceTree = "<group>"; };
 		C2DDEB87229EAC8300345BFE /* StringHasher.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = StringHasher.h; sourceTree = "<group>"; };
 		C2DDEB88229EAC8300345BFE /* Caches.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = Caches.cpp; sourceTree = "<group>"; };
 		C2DDEB89229EAC8300345BFE /* ModuleInternal.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = ModuleInternal.h; sourceTree = "<group>"; };
@@ -876,10 +909,16 @@
 		F1F30E732B58FC74006A62C0 /* URLImpl.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = URLImpl.h; sourceTree = "<group>"; };
 		F1F30E872B58FE28006A62C0 /* ada.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = ada.h; sourceTree = "<group>"; };
 		F1F30E882B58FE28006A62C0 /* ada.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = ada.cpp; sourceTree = "<group>"; };
+		AD1D0A000000000000000001 /* system_idna.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = system_idna.h; sourceTree = "<group>"; };
+		AD1D0A000000000000000002 /* system_idna.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = system_idna.cpp; sourceTree = "<group>"; };
 		F6191AA629C0FCE7003F588F /* JsV8InspectorClient.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = JsV8InspectorClient.h; sourceTree = "<group>"; };
 		F6191AA829C0FCE7003F588F /* JsV8InspectorClient.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = JsV8InspectorClient.mm; sourceTree = "<group>"; };
 		A1B2C3D40000000000000001 /* WorkerInspectorClient.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = WorkerInspectorClient.h; sourceTree = "<group>"; };
 		A1B2C3D40000000000000002 /* WorkerInspectorClient.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = WorkerInspectorClient.mm; sourceTree = "<group>"; };
+		A1B2C3D40000000000000005 /* InspectorSessions.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = InspectorSessions.h; sourceTree = "<group>"; };
+		A1B2C3D40000000000000009 /* InspectorQueue.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = InspectorQueue.h; sourceTree = "<group>"; };
+		A1B2C3D40000000000000006 /* InspectorSessions.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = InspectorSessions.mm; sourceTree = "<group>"; };
+		A1B2C3D4000000000000000A /* InspectorQueue.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = InspectorQueue.mm; sourceTree = "<group>"; };
 		F6191AA929C0FCE7003F588F /* InspectorServer.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = InspectorServer.h; sourceTree = "<group>"; };
 		F6191AAA29C0FCE7003F588F /* InspectorServer.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = InspectorServer.mm; sourceTree = "<group>"; };
 		F6191AB429C0FF86003F588F /* utils.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = utils.h; sourceTree = "<group>"; };
@@ -887,6 +926,11 @@
 		D3FA1E7A0000000000000001 /* NativeScriptDefaultMetadata.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = NativeScriptDefaultMetadata.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		D3FA1E7A0000000000000002 /* NativeScriptDefaultMetadata.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = NativeScriptDefaultMetadata.c; sourceTree = "<group>"; };
 		D3FA1E7A0000000000000003 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A1EA4B0E0000000000000001 /* NativeScriptLeakProbe.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = NativeScriptLeakProbe.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		A1EA4B0E0000000000000002 /* NativeScriptLeakProbe.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = NativeScriptLeakProbe.mm; sourceTree = "<group>"; };
+		A1EA4B0E0000000000000003 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A1EA4B0E0000000000000013 /* LeakProbeSPI.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = LeakProbeSPI.h; sourceTree = "<group>"; };
+		A139A5040624EECB430D25A8 /* Checks.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = Checks.h; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -925,6 +969,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				C2253789241A41C500192740 /* TKLiveSync.framework in Frameworks */,
+				A1EA4B0E0000000000000011 /* NativeScriptLeakProbe.framework in Frameworks */,
 				C2C8EE7522CE54EE001F8CEC /* NativeScript.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -947,6 +992,14 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A1EA4B0E0000000000000008 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A1EA4B0E0000000000000006 /* NativeScript.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1126,6 +1179,7 @@
 				C29374E3229FC0F60075CB16 /* TestFixtures */,
 				C2A5DFE62328C4B900A91A76 /* TKLiveSync */,
 				D3FA1E7A0000000000000005 /* NativeScriptDefaultMetadata */,
+				A1EA4B0E0000000000000004 /* NativeScriptLeakProbe */,
 				C27E278122202664009C10A3 /* Products */,
 				C2FF3016225203FD00933782 /* Frameworks */,
 			);
@@ -1142,6 +1196,7 @@
 				C23992C7236C2D6E00D2F720 /* TestRunnerTests.xctest */,
 				C2253782241A41C500192740 /* TKLiveSync.framework */,
 				D3FA1E7A0000000000000001 /* NativeScriptDefaultMetadata.framework */,
+				A1EA4B0E0000000000000001 /* NativeScriptLeakProbe.framework */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -1505,6 +1560,9 @@
 				C266569D22B282BA00EE15CC /* FunctionReference.h */,
 				C266569C22B282BA00EE15CC /* FunctionReference.cpp */,
 				C2DDEB6D229EAC8200345BFE /* Helpers.h */,
+				A1C0DE5100000000000000A1 /* LogChunks.h */,
+				A1C0DE5200000000000000A2 /* StdioForwarder.h */,
+				A1C0DE5300000000000000A3 /* StdioForwarder.mm */,
 				C2DDEB7D229EAC8200345BFE /* Helpers.mm */,
 				AA5DBFD12EC191F8008D12F9 /* HttpLoader.h */,
 				AA5DBFD22EC191F8008D12F9 /* HttpLoader.mm */,
@@ -1523,6 +1581,8 @@
 				C2DDEB89229EAC8300345BFE /* ModuleInternal.h */,
 				AA8C47AF2E27114300649BF5 /* ModuleInternalCallbacks.h */,
 				AA8C47B02E27114300649BF5 /* ModuleInternalCallbacks.mm */,
+				B0E1A0012F0A000100000001 /* ModuleUrl.h */,
+				B0E1A0022F0A000100000001 /* ModuleUrl.cpp */,
 				C2DDEB81229EAC8200345BFE /* ModuleInternal.mm */,
 				2B7EA6AE2353477000E5184E /* NativeScriptException.h */,
 				2B7EA6AD2353476F00E5184E /* NativeScriptException.mm */,
@@ -1536,6 +1596,10 @@
 				13A9D13202DBEA9487A90B03 /* WrapperLifetime.mm */,
 				06AF90E16F4178A9D3261C14 /* WrapperLifetimeCanary.h */,
 				CB7C1CED65B5F547091F0B28 /* WrapperLifetimeCanary.mm */,
+				9E3712759A1FB55EC4BA390B /* LeakProbe.h */,
+				A1EA4B0E0000000000000013 /* LeakProbeSPI.h */,
+				A139A5040624EECB430D25A8 /* Checks.h */,
+				8ECE36189A0C784BBCDD3B55 /* LeakProbe.mm */,
 				C20AB5E526E1015200E2B41D /* OneByteStringResource.h */,
 				C20AB5E426E1015200E2B41D /* OneByteStringResource.cpp */,
 				4A5C201A2E2B000300000002 /* Performance.h */,
@@ -1635,6 +1699,8 @@
 			children = (
 				F1F30E872B58FE28006A62C0 /* ada.h */,
 				F1F30E882B58FE28006A62C0 /* ada.cpp */,
+				AD1D0A000000000000000001 /* system_idna.h */,
+				AD1D0A000000000000000002 /* system_idna.cpp */,
 			);
 			path = ada;
 			sourceTree = "<group>";
@@ -1648,12 +1714,25 @@
 				F6191AA829C0FCE7003F588F /* JsV8InspectorClient.mm */,
 				A1B2C3D40000000000000001 /* WorkerInspectorClient.h */,
 				A1B2C3D40000000000000002 /* WorkerInspectorClient.mm */,
+				A1B2C3D40000000000000005 /* InspectorSessions.h */,
+				A1B2C3D40000000000000009 /* InspectorQueue.h */,
+				A1B2C3D40000000000000006 /* InspectorSessions.mm */,
+				A1B2C3D4000000000000000A /* InspectorQueue.mm */,
 				F6191AA929C0FCE7003F588F /* InspectorServer.h */,
 				F6191AAA29C0FCE7003F588F /* InspectorServer.mm */,
 				91B25A0829DAC83D00E3CE04 /* ns-v8-tracing-agent-impl.mm */,
 				91B25A0929DAC83D00E3CE04 /* ns-v8-tracing-agent-impl.h */,
 			);
 			path = inspector;
+			sourceTree = "<group>";
+		};
+		A1EA4B0E0000000000000004 /* NativeScriptLeakProbe */ = {
+			isa = PBXGroup;
+			children = (
+				A1EA4B0E0000000000000002 /* NativeScriptLeakProbe.mm */,
+				A1EA4B0E0000000000000003 /* Info.plist */,
+			);
+			path = NativeScriptLeakProbe;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -1679,10 +1758,12 @@
 				C2DDEB97229EAC8300345BFE /* Metadata.h in Headers */,
 				C247C16522F82842001D2CA2 /* v8-platform.h in Headers */,
 				F6191AB129C0FCE8003F588F /* InspectorServer.h in Headers */,
+				A1C0DE5400000000000000A4 /* StdioForwarder.h in Headers */,
 				C247C16722F82842001D2CA2 /* libplatform.h in Headers */,
 				C2DDEBA4229EAC8300345BFE /* Runtime.h in Headers */,
 				F1CB51842D5C37100042555E /* URLPatternImpl.h in Headers */,
 				F1F30E8B2B58FE28006A62C0 /* ada.h in Headers */,
+				AD1D0A000000000000000003 /* system_idna.h in Headers */,
 				C2DDEB8D229EAC8300345BFE /* Common.h in Headers */,
 				C247C17122F82842001D2CA2 /* v8config.h in Headers */,
 				6573B9CD291FE29F00B0ED7C /* V8Runtime.h in Headers */,
@@ -1690,11 +1771,16 @@
 				F1F30E772B58FC74006A62C0 /* URLImpl.h in Headers */,
 				F6191AAE29C0FCE8003F588F /* JsV8InspectorClient.h in Headers */,
 				A1B2C3D40000000000000003 /* WorkerInspectorClient.h in Headers */,
+				A1B2C3D40000000000000007 /* InspectorSessions.h in Headers */,
+				A1B2C3D4000000000000000B /* InspectorQueue.h in Headers */,
 				6573B9D0291FE29F00B0ED7C /* JSIV8ValueConverter.h in Headers */,
 				C20AB5E726E1015300E2B41D /* OneByteStringResource.h in Headers */,
 				C2DDEBAC229EAC8300345BFE /* ObjectManager.h in Headers */,
 				DD6B0F1ACE8AE363C72245E9 /* WrapperLifetime.h in Headers */,
 				A0636BA435F52099D6955AC5 /* WrapperLifetimeCanary.h in Headers */,
+				ADFC6948A446C61502AEE47F /* LeakProbe.h in Headers */,
+				A1EA4B0E0000000000000014 /* LeakProbeSPI.h in Headers */,
+				4426A118ED82F704A1361CE0 /* Checks.h in Headers */,
 				6573B9E7291FE2A700B0ED7C /* jsi.h in Headers */,
 				6573B9E2291FE2A700B0ED7C /* jsi-inl.h in Headers */,
 				C2D21601248AAAD900EDC646 /* Constants.h in Headers */,
@@ -1763,6 +1849,7 @@
 				C247C16822F82842001D2CA2 /* libplatform-export.h in Headers */,
 				F1F30E762B58FC74006A62C0 /* URLSearchParamsImpl.h in Headers */,
 				AA8C47B12E27114300649BF5 /* ModuleInternalCallbacks.h in Headers */,
+				B0E1A0032F0A000100000001 /* ModuleUrl.h in Headers */,
 				C2DDEBA7229EAC8300345BFE /* ClassBuilder.h in Headers */,
 				6573B9ED291FE5B700B0ED7C /* JSIRuntime.h in Headers */,
 				AA5DBFD42EC191F8008D12F9 /* HttpLoader.h in Headers */,
@@ -1862,6 +1949,7 @@
 				C2DDEB13229EA89000345BFE /* Frameworks */,
 				7A51E7C02F00000000000001 /* Stage Test Runner Dependencies */,
 				C2DDEB14229EA89000345BFE /* Resources */,
+				7A51E7C02F00000000000002 /* Apply Test App Config */,
 				C2C8EE7722CE54EE001F8CEC /* Embed Frameworks */,
 			);
 			buildRules = (
@@ -1871,6 +1959,7 @@
 				C293752B229FC4740075CB16 /* PBXTargetDependency */,
 				C2F4CBBC22C61CF20036B56F /* PBXTargetDependency */,
 				C2253788241A41C500192740 /* PBXTargetDependency */,
+				A1EA4B0E0000000000000010 /* PBXTargetDependency */,
 			);
 			name = TestRunner;
 			productName = TestRunner;
@@ -1932,6 +2021,23 @@
 			productReference = D3FA1E7A0000000000000001 /* NativeScriptDefaultMetadata.framework */;
 			productType = "com.apple.product-type.framework";
 		};
+		A1EA4B0E000000000000000B /* NativeScriptLeakProbe */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A1EA4B0E000000000000000C /* Build configuration list for PBXNativeTarget "NativeScriptLeakProbe" */;
+			buildPhases = (
+				A1EA4B0E0000000000000007 /* Sources */,
+				A1EA4B0E0000000000000008 /* Frameworks */,
+				A1EA4B0E0000000000000009 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = NativeScriptLeakProbe;
+			productName = NativeScriptLeakProbe;
+			productReference = A1EA4B0E0000000000000001 /* NativeScriptLeakProbe.framework */;
+			productType = "com.apple.product-type.framework";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -1990,6 +2096,7 @@
 				C23992C6236C2D6E00D2F720 /* TestRunnerTests */,
 				C2253781241A41C500192740 /* TKLiveSync */,
 				D3FA1E7A0000000000000006 /* NativeScriptDefaultMetadata */,
+				A1EA4B0E000000000000000B /* NativeScriptLeakProbe */,
 			);
 		};
 /* End PBXProject section */
@@ -2029,6 +2136,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		C2DDEB30229EAB3B00345BFE /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A1EA4B0E0000000000000009 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -2115,6 +2229,27 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "set -e\ncd \"${SRCROOT}\"\n[ -f .xcode.env ] && . ./.xcode.env\n[ -f .xcode.env.local ] && . ./.xcode.env.local\nif [ -z \"${NODE_BINARY:-}\" ] || [ ! -x \"${NODE_BINARY:-}\" ]; then\n  echo \"error: no usable node for tools/stage-test-runner-deps.mjs (NODE_BINARY='${NODE_BINARY:-}'). Run 'npm run setup-xcode-env' in the runtime repo to record your node in .xcode.env.local\" >&2\n  exit 1\nfi\n\"$NODE_BINARY\" tools/stage-test-runner-deps.mjs --out-dir TestRunner/app/Infrastructure/Jasmine/vendor\n";
+		};
+		7A51E7C02F00000000000002 /* Apply Test App Config */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/TestRunner/app/package.json",
+			);
+			name = "Apply Test App Config";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/app/package.json",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -e\ncd \"${SRCROOT}\"\n[ -f .xcode.env ] && . ./.xcode.env\n[ -f .xcode.env.local ] && . ./.xcode.env.local\nif [ -z \"${NODE_BINARY:-}\" ] || [ ! -x \"${NODE_BINARY:-}\" ]; then\n  echo \"error: no usable node for tools/apply-test-app-config.mjs (NODE_BINARY='${NODE_BINARY:-}'). Run 'npm run setup-xcode-env' in the runtime repo to record your node in .xcode.env.local\" >&2\n  exit 1\nfi\nset -- --source TestRunner/app/package.json --out \"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/app/package.json\"\n# NS_TEST_WRAPPER_LIFETIME=<mode>[:<scope>] on the xcodebuild command line (run_tests.sh --wrapper-lifetime).\nif [ -n \"${NS_TEST_WRAPPER_LIFETIME:-}\" ]; then\n  set -- \"$@\" --wrapper-lifetime \"${NS_TEST_WRAPPER_LIFETIME}\"\nfi\n\"$NODE_BINARY\" tools/apply-test-app-config.mjs \"$@\"\n";
 		};
 		C27E5DB322F31FF800498ED0 /* ShellScript */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -2366,6 +2501,7 @@
 				4E10A9100000000000000203 /* NodeApiEmbed.mm in Sources */,
 				4E10A9100000000000000204 /* NapiRuntime.mm in Sources */,
 				F1F30E8C2B58FE28006A62C0 /* ada.cpp in Sources */,
+				AD1D0A000000000000000004 /* system_idna.cpp in Sources */,
 				C20AB5E626E1015300E2B41D /* OneByteStringResource.cpp in Sources */,
 				6573B9CE291FE29F00B0ED7C /* JSIV8ValueConverter.cpp in Sources */,
 				C2DDEB92229EAC8300345BFE /* WeakRef.cpp in Sources */,
@@ -2378,11 +2514,15 @@
 				4A5C201A2E2B000100000007 /* RuntimeBuiltins.cpp in Sources */,
 				C2A5F86A2359AEB600074AFA /* ExtVector.cpp in Sources */,
 				AA8C47B22E27114300649BF5 /* ModuleInternalCallbacks.mm in Sources */,
+				B0E1A0042F0A000100000001 /* ModuleUrl.cpp in Sources */,
 				C2DDEBAF229EAC8300345BFE /* ObjectManager.mm in Sources */,
 				1DE238EF3BDD0EF221E13C44 /* WrapperLifetime.mm in Sources */,
 				2A9D21FFAFE7419B7E69B585 /* WrapperLifetimeCanary.mm in Sources */,
+				2CA196DC8EB148A2CB3F9C47 /* LeakProbe.mm in Sources */,
 				F6191AB029C0FCE8003F588F /* JsV8InspectorClient.mm in Sources */,
 				A1B2C3D40000000000000004 /* WorkerInspectorClient.mm in Sources */,
+				A1B2C3D40000000000000008 /* InspectorSessions.mm in Sources */,
+				A1B2C3D4000000000000000C /* InspectorQueue.mm in Sources */,
 				C2DDEB9C229EAC8300345BFE /* ClassBuilder.cpp in Sources */,
 				C266569322AFFF7E00EE15CC /* Pointer.cpp in Sources */,
 				F1CB51832D5C37100042555E /* URLPatternImpl.cpp in Sources */,
@@ -2409,6 +2549,7 @@
 				C266569722AFFFB000EE15CC /* Reference.cpp in Sources */,
 				6573B9EE291FE5B700B0ED7C /* JSIRuntime.m in Sources */,
 				F6191AB229C0FCE8003F588F /* InspectorServer.mm in Sources */,
+				A1C0DE5500000000000000A5 /* StdioForwarder.mm in Sources */,
 				6573B9D3291FE29F00B0ED7C /* HostProxy.cpp in Sources */,
 				6573B9E5291FE2A700B0ED7C /* jsi.cpp in Sources */,
 				C2DDEBB3229EAC8300345BFE /* ClassBuilder.mm in Sources */,
@@ -2465,6 +2606,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A1EA4B0E0000000000000007 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A1EA4B0E0000000000000005 /* NativeScriptLeakProbe.mm in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -2518,6 +2667,16 @@
 			isa = PBXTargetDependency;
 			target = C2F4CBB222C60BFD0036B56F /* metadata-generator */;
 			targetProxy = C2F4CBBB22C61CF20036B56F /* PBXContainerItemProxy */;
+		};
+		A1EA4B0E0000000000000010 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			platformFilters = (
+				ios,
+				maccatalyst,
+				xros,
+			);
+			target = A1EA4B0E000000000000000B /* NativeScriptLeakProbe */;
+			targetProxy = A1EA4B0E000000000000000F /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -3077,6 +3236,9 @@
 				OTHER_LDFLAGS = (
 					"-ld_classic",
 					"-Wl,-dead_strip",
+					"-Wl,-unexported_symbol,__ZN3ada*",
+					"-Wl,-unexported_symbol,__ZNK3ada*",
+					"-Wl,-unexported_symbol,__ZGVN3ada*",
 					"-Wl,-search_paths_first",
 					"-fno-builtin-stpcpy",
 					"-fno-rtti",
@@ -3170,6 +3332,9 @@
 				OTHER_LDFLAGS = (
 					"-ld_classic",
 					"-Wl,-dead_strip",
+					"-Wl,-unexported_symbol,__ZN3ada*",
+					"-Wl,-unexported_symbol,__ZNK3ada*",
+					"-Wl,-unexported_symbol,__ZGVN3ada*",
 					"-Wl,-search_paths_first",
 					"-fno-builtin-stpcpy",
 					"-fno-rtti",
@@ -3324,6 +3489,119 @@
 			};
 			name = Release;
 		};
+		A1EA4B0E000000000000000D /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALLOW_TARGET_PLATFORM_SPECIALIZATION = NO;
+				BUILD_LIBRARY_FOR_DISTRIBUTION = YES;
+				CLANG_CXX_LANGUAGE_STANDARD = "c++20";
+				CLANG_ENABLE_MODULES = NO;
+				CLANG_ENABLE_OBJC_ARC = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEFINES_MODULE = NO;
+				DYLIB_COMPATIBILITY_VERSION = 1;
+				DYLIB_CURRENT_VERSION = 1;
+				DYLIB_INSTALL_NAME_BASE = "@rpath";
+				EXCLUDED_ARCHS = "";
+				"EXCLUDED_ARCHS[sdk=xros*]" = x86_64;
+				"EXCLUDED_ARCHS[sdk=xrsimulator*]" = x86_64;
+				GCC_C_LANGUAGE_STANDARD = c11;
+				GCC_PREFIX_HEADER = "NativeScript/NativeScript-Prefix.pch";
+				GCC_INLINES_ARE_PRIVATE_EXTERN = YES;
+				GCC_SYMBOLS_PRIVATE_EXTERN = YES;
+				GCC_PREPROCESSOR_DEFINITIONS = "DEBUG=1";
+				GCC_TREAT_WARNINGS_AS_ERRORS = NO;
+				HEADER_SEARCH_PATHS = "$(SRCROOT)/NativeScript/include";
+				INFOPLIST_FILE = NativeScriptLeakProbe/Info.plist;
+				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Frameworks";
+				IPHONEOS_DEPLOYMENT_TARGET = 13.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				OTHER_CFLAGS = (
+					"-fno-rtti",
+					"-Wall",
+					"-Werror",
+					"-Wno-documentation",
+				);
+				OTHER_LDFLAGS = (
+					"-framework",
+					Foundation,
+					"-Wl,-exported_symbol,_NativeScriptLeakProbeConnect",
+					"-Wl,-exported_symbol,_NativeScriptLeakProbeDeclineIsolates",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.nativescript.NativeScriptLeakProbe;
+				PRODUCT_NAME = "$(TARGET_NAME:c99extidentifier)";
+				SDKROOT = "";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator xros xrsimulator";
+				SUPPORTS_MACCATALYST = YES;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
+				TARGETED_DEVICE_FAMILY = "1,2,7";
+				VERSIONING_SYSTEM = "apple-generic";
+				VERSION_INFO_PREFIX = "";
+			};
+			name = Debug;
+		};
+		A1EA4B0E000000000000000E /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALLOW_TARGET_PLATFORM_SPECIALIZATION = NO;
+				BUILD_LIBRARY_FOR_DISTRIBUTION = YES;
+				CLANG_CXX_LANGUAGE_STANDARD = "c++20";
+				CLANG_ENABLE_MODULES = NO;
+				CLANG_ENABLE_OBJC_ARC = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEFINES_MODULE = NO;
+				DYLIB_COMPATIBILITY_VERSION = 1;
+				DYLIB_CURRENT_VERSION = 1;
+				DYLIB_INSTALL_NAME_BASE = "@rpath";
+				EXCLUDED_ARCHS = "";
+				"EXCLUDED_ARCHS[sdk=xros*]" = x86_64;
+				"EXCLUDED_ARCHS[sdk=xrsimulator*]" = x86_64;
+				GCC_C_LANGUAGE_STANDARD = c11;
+				GCC_PREFIX_HEADER = "NativeScript/NativeScript-Prefix.pch";
+				GCC_INLINES_ARE_PRIVATE_EXTERN = YES;
+				GCC_SYMBOLS_PRIVATE_EXTERN = YES;
+				GCC_TREAT_WARNINGS_AS_ERRORS = NO;
+				HEADER_SEARCH_PATHS = "$(SRCROOT)/NativeScript/include";
+				INFOPLIST_FILE = NativeScriptLeakProbe/Info.plist;
+				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Frameworks";
+				IPHONEOS_DEPLOYMENT_TARGET = 13.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				OTHER_CFLAGS = (
+					"-fno-rtti",
+					"-Wall",
+					"-Werror",
+					"-Wno-documentation",
+				);
+				OTHER_LDFLAGS = (
+					"-framework",
+					Foundation,
+					"-Wl,-exported_symbol,_NativeScriptLeakProbeConnect",
+					"-Wl,-exported_symbol,_NativeScriptLeakProbeDeclineIsolates",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.nativescript.NativeScriptLeakProbe;
+				PRODUCT_NAME = "$(TARGET_NAME:c99extidentifier)";
+				SDKROOT = "";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator xros xrsimulator";
+				SUPPORTS_MACCATALYST = YES;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
+				TARGETED_DEVICE_FAMILY = "1,2,7";
+				VERSIONING_SYSTEM = "apple-generic";
+				VERSION_INFO_PREFIX = "";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -3404,6 +3682,15 @@
 			buildConfigurations = (
 				D3FA1E7A000000000000000A /* Debug */,
 				D3FA1E7A000000000000000B /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A1EA4B0E000000000000000C /* Build configuration list for PBXNativeTarget "NativeScriptLeakProbe" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A1EA4B0E000000000000000D /* Debug */,
+				A1EA4B0E000000000000000E /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

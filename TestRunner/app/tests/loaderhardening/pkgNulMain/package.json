@@ -1,0 +1,4 @@
+{
+    "name": "pkg-nul-main",
+    "main": "index\u0000x"
+}

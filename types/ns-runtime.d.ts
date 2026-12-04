@@ -53,13 +53,28 @@ declare module "ns:runtime" {
      *   the runtime's thread.
      * - `"canary"`: no resurrection. A wrapper in scope dies with its JS
      *   references; JS properties set on it, including ones that shadow a
-     *   prototype member (a rebound class method, a field called `copy`), are
+     *   prototype member (a rebound JS method, or a native method where
+     *   `wrapperLifetimeAllowShadowingNativeMembers` lets one be assigned), are
      *   also copied to a state object kept until the native object is
      *   deallocated, and a wrapper built for the object later gets them back
-     *   with their attributes. Native property writes still reach the native
-     *   setter. Writes cost more than in the other modes; reads do not.
+     *   with their attributes while that state object lives. An object that
+     *   is not JS-extended is tracked through an associated token, so
+     *   `objc_removeAssociatedObjects` on it lets its state object go while
+     *   it lives, and one whose class forbids associated objects (or, under
+     *   the alternative death signal, refuses weak references) gets none.
+     *   Native property writes still reach the native setter. Writes cost more than in the other modes; reads do not.
+     *   Under scope `"all"`, a plain (not JS-extended) object's properties are
+     *   kept in its state object only, so reading one costs a native call and a
+     *   new wrapper needs no copy; an instance assignment or
+     *   `Object.defineProperty` over a name its prototype chain has (a native
+     *   method, `toString`, `valueOf`, a member JS added to a prototype) stays
+     *   on that wrapper and is gone with it. `wrapperLifetimeAllowShadowingNativeMembers`
+     *   makes plain objects' wrappers keep such properties too.
      *   WeakMap, WeakSet, WeakRef and FinalizationRegistry key such native
-     *   objects by their lifetime in this mode, so they carry over too; a
+     *   objects by their lifetime in this mode, so they carry over too, and
+     *   under scope `"extended"` also key plain objects by their lifetime once
+     *   they first key one (a state holding only the key; nothing is attached
+     *   to the object, whose death is found after a major collection); a
      *   WeakMap value that references its own native key keeps that object
      *   alive while the map lives. Native `#private` fields and index-keyed
      *   properties do not.
@@ -74,6 +89,31 @@ declare module "ns:runtime" {
      * - `"all"`: every ObjC object wrapper except blocks and tagged pointers.
      */
     wrapperLifetimeScope: "extended" | "all";
+    /**
+     * From the app config `"wrapperLifetime": { "allowShadowingNativeMembers": ... }`,
+     * `false` by default. Read-only: `setConfig` throws.
+     *
+     * In debug builds under the `"rooted"` and `"canary"` modes, assigning a
+     * native instance method's name (or `toString`, or an NSArray's
+     * `Symbol.iterator`, or a JS-extended class's method that native code
+     * calls: an exposed method, a native override, a protocol implementation)
+     * on a native object throws a `TypeError`, since native code never calls
+     * a JS own property of a native object; `true` turns that off. Those members are then accessor pairs on their class's prototype.
+     * Release builds and the `"resurrecting"` mode never throw.
+     * Under `"canary"` with scope `"all"`, `true` also gives a plain (not
+     * JS-extended) object's wrapper the mirroring handler JS-extended
+     * instances' wrappers have, so JS properties over a name its prototype
+     * chain has carry over to a new wrapper too, at the cost of a write
+     * handler on every write.
+     */
+    wrapperLifetimeAllowShadowingNativeMembers: boolean;
+    /**
+     * Whether assigning a native member's name on a native object throws (see
+     * `wrapperLifetimeAllowShadowingNativeMembers`): `true` in debug builds
+     * under the `"rooted"` and `"canary"` modes unless shadowing is allowed,
+     * `false` otherwise. Fixed at startup. Read-only: `setConfig` throws.
+     */
+    wrapperLifetimeGuardsNativeMembers: boolean;
   }
 
   /**
@@ -99,12 +139,113 @@ declare module "ns:runtime" {
     demotions: number;
     /** `"rooted"` and `"canary"`: collected wrappers whose native object was queued for release. */
     queuedReleases: number;
-    /** `"canary"` only: state objects created for native objects' JS properties. */
+    /** `"canary"` only: state objects created for native objects' JS properties, or only for the key a weak collection made for one. */
     canaryStates: number;
-    /** `"canary"` only: state objects let go of because their native object was deallocated. */
+    /** `"canary"` only: state objects let go of because their native object was deallocated, or because `objc_removeAssociatedObjects` released its lifecycle token. */
     canaryNativeDeaths: number;
     /** `"canary"` only: writes to canaries the runtime's write handler saw. */
     canaryInterceptedWrites: number;
+    /** `"canary"` only: of those writes, native property writes whose setter the handler found from an earlier write of the same name through an object with the same prototype, without looking the name up along the prototype chain. */
+    canaryCachedNativeWrites: number;
+  }
+
+  /** Live native object wrappers of one class in the calling isolate. */
+  export interface WrapperClassCounts {
+    /** JS wrappers the runtime holds a retain for. */
+    wrappers: number;
+    /** `"rooted"` only: wrappers currently strong because native code owns their object. */
+    strong: number;
+    /** `"canary"` only: native objects whose JS properties live on a state object. */
+    states: number;
+  }
+
+  export interface LeakCycleOptions {
+    /**
+     * Also report cycles through objects whose retain count is lower than the
+     * references found to them (some found reference does not own), marked
+     * `uncertain`. Off by default: such objects are treated as externally owned.
+     * Every cycle the default run finds on the same heap is reported as well.
+     */
+    strict?: boolean;
+    /** Class-name prefixes whose native objects the report details in `inspected`. */
+    inspect?: string[];
+  }
+
+  export interface LeakCycle {
+    /**
+     * The cycle rotated canonically, with addresses, V8 ids, element indices and
+     * storage offsets removed: stable across runs.
+     */
+    signature: string;
+    /** The cycle in the same rotation as `signature`, with those details kept. */
+    path: string;
+    /** Native objects on the cycle, and the objects of wrappers on it. */
+    members: { className: string; address: string }[];
+    /**
+     * The cycle passes an object freed while the probe ran, or, in strict mode,
+     * one whose retains the graph over-explains; `reasons` names each.
+     */
+    uncertain: boolean;
+    reasons: string[];
+  }
+
+  export interface LeakCycleReport {
+    mode: "resurrecting" | "rooted" | "canary";
+    scope: "extended" | "all";
+    strict: boolean;
+    cycles: LeakCycle[];
+    /** Native objects in the graph: wrapped ones, ones with state, and what they own. */
+    nativeObjects: number;
+    /** Native objects whose retain count is lower than the references found to them. */
+    uncertainNativeObjects: number;
+    /**
+     * Native objects freed (or freed and replaced) by other threads while the
+     * probe ran. They keep the references found before they changed, are never
+     * treated as owned from outside, and a cycle through one is marked
+     * `uncertain`.
+     */
+    changedNativeObjects: number;
+    /** Up to 50 of them, with the reference that led to each. */
+    changed: { className: string; address: string; seed: boolean; depth: number; foundFrom: string }[];
+    /** The native graph hit its 200,000-object limit; cycles past it are not seen. */
+    truncated: boolean;
+    /** Where the walk stopped short; cycles past these limits are not seen. */
+    cutOffs: {
+      /** Native objects 8 references from a wrapped one, not expanded. */
+      depth: number;
+      /** Storage blocks read only up to 64 KB, and one object's storage up to 256 KB in all. */
+      storage: number;
+      /** Cycles longer than 64 hops, not reported. */
+      cycleLength: number;
+    };
+    /** Layouts read instead of scanned, as measured in this process. */
+    calibrated: {
+      /** `CALayer`'s unretained superlayer, and delegate when it has none, are skipped. */
+      layer: boolean;
+      /** Only the live range of an `NSMutableArray`'s storage is read. */
+      mutableArray: boolean;
+    };
+    snapshotNodes: number;
+    snapshotMs: number;
+    analysisMs: number;
+    inspected?: {
+      className: string;
+      address: string;
+      seed: boolean;
+      retainCount: number;
+      /**
+       * No retain count readable without messaging the class, or without the
+       * object possibly being freed meanwhile: owned from outside.
+       */
+      retainCountUnknown: boolean;
+      runtimeRetains: number;
+      incoming: number;
+      out: string;
+      root: boolean;
+      jsBlock: boolean;
+      reached: boolean;
+      reachedFrom: string;
+    }[];
   }
 
   /**
@@ -161,4 +302,33 @@ declare module "ns:runtime" {
    * counters only advance while `wrapperLifetimeWarnings` is on.
    */
   export function getWrapperLifetimeStats(): WrapperLifetimeStats;
+
+  /**
+   * Live wrappers per native class name in the calling isolate.
+   *
+   * @throws {Error} When the app does not embed `NativeScriptLeakProbe.framework`,
+   * which app templates embed in debug builds only; list it in
+   * `NS_SHIP_DEBUG_FRAMEWORKS` to ship it in other builds.
+   */
+  export function getWrapperClassCounts(): Record<string, WrapperClassCounts>;
+
+  /**
+   * Takes a heap snapshot of the calling isolate and reports JS <-> native
+   * reference cycles that keep native objects alive: what the `"rooted"` and
+   * `"canary"` wrapper lifetime modes leak, and JS blocks whose callback
+   * reaches their owner in every mode. Slow (a full snapshot plus a native
+   * object graph walk); meant for diagnostics, not production paths.
+   *
+   * What it cannot read counts as owned from outside, so those cycles are
+   * missed rather than misreported: among others, the contents of
+   * `NSHashTable`, `NSMapTable` and `NSPointerArray`. Before iOS 26, UIKit's
+   * gesture environment retains every recognizer attached to a view, so a
+   * cycle through a view's gesture recognizer is not reported, even when
+   * strict (seen on iOS 18.5; iOS 26.3 reports it).
+   *
+   * @throws {Error} When the app does not embed `NativeScriptLeakProbe.framework`,
+   * which app templates embed in debug builds only; list it in
+   * `NS_SHIP_DEBUG_FRAMEWORKS` to ship it in other builds.
+   */
+  export function findLeakCycles(options?: LeakCycleOptions): LeakCycleReport;
 }
