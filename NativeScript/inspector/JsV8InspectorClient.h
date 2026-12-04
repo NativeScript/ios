@@ -67,6 +67,28 @@ class JsV8InspectorClient : V8InspectorClient {
 
   void registerModules();
 
+  // For ns:inspector (InspectorModule.mm). All need the isolate's Locker.
+  // The client debugging `isolate`, which only the main isolate has.
+  static JsV8InspectorClient* ForIsolate(v8::Isolate* isolate);
+  // Receives the commands of the domains JS registers, and the departures of
+  // frontends: dispatch(connectionId, id, domain, command, params) returns
+  // whether it handled the command; closed(connectionId).
+  void SetJsDomainRouter(v8::Local<v8::Object> router);
+  // Whether V8 or the runtime implements the domain. Needs no client.
+  static bool IsRuntimeDomain(const std::string& name);
+  // Fills `enabledBefore` with the frontends that enabled the domain while
+  // nothing handled it. False, with `error` set, for a domain V8 or the
+  // runtime implements, or one already registered.
+  bool RegisterJsDomain(const std::string& name, std::vector<uint64_t>& enabledBefore,
+                        std::string& error);
+  // `enabled`: frontends that still have it enabled, for a later
+  // registration of the name.
+  void UnregisterJsDomain(const std::string& name, const std::vector<uint64_t>& enabled);
+  std::vector<uint64_t> Connections();
+  // Null once the frontend is gone or leaving.
+  V8InspectorSession* SessionFor(uint64_t connectionId);
+  V8Inspector* Inspector() { return inspector_.get(); }
+
   void consoleLog(v8::Isolate* isolate, ConsoleAPIType method,
                   const std::vector<v8::Local<v8::Value>>& args);
 
@@ -133,6 +155,17 @@ class JsV8InspectorClient : V8InspectorClient {
     nlohmann::json id;
   };
   std::map<int64_t, PendingJsReply> pendingJsReplies_;
+
+  // ns:inspector state; needs the isolate's Locker.
+  v8::Global<v8::Object> jsDomainRouter_;
+  std::set<std::string> jsDomains_;
+  // Frontends that sent <Domain>.enable for a domain nothing handled yet.
+  std::map<std::string, std::set<uint64_t>> rememberedEnables_;
+  // Whether the JS domain router handled the command.
+  bool DispatchToJsDomain(uint64_t connectionId, v8::Local<v8::Context> context,
+                          v8::Local<v8::Object> message, const std::string& domain,
+                          const std::string& command);
+  void NotifyJsDomainsClosed(uint64_t connectionId);
   int64_t lastJsRequestId_ = 0;
 
   // The process-global trace controller serves one frontend at a time.

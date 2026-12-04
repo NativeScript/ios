@@ -135,6 +135,7 @@ require("./ProxyReceiverTests");
 require("./InvalidReceiverTests");
 require("./NsRuntimeTests");
 require("./NsWorkerThreadsTests");
+require("./NsInspectorTests");
 require("./NsUrlTests");
 require("./NsInteropTests");
 require("./GCFinalizerTests");
