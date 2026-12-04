@@ -399,13 +399,13 @@ struct ModuleLoaderState {
   std::unordered_map<uint64_t, std::unique_ptr<FileModuleCompile>> fileCompiles;
   uint64_t nextFileJobId = 1;
   std::shared_ptr<FileJobSignal> fileJobSignal = std::make_shared<FileJobSignal>();
-  // RunModuleGraphLoadPumped waits on the stack, and the walks that reached a
-  // background-loaded module during them but are not waited for
-  // synchronously. Those continue only once the outermost wait returns: their
+  // RunModuleGraphLoadPumped waits on the stack, and the continuations of
+  // walks not waited for synchronously whose file load or HTTP fetch landed
+  // during them. Those continue only once the outermost wait returns: their
   // completion may evaluate modules, which must not happen inside a
   // synchronous load.
   int pumpedWaitDepth = 0;
-  std::vector<std::pair<std::shared_ptr<AsyncGraphLoad>, std::string>> parkedWalks;
+  std::vector<std::function<void()>> parkedWalks;
 
   // import() promises of file modules whose graph is still loading. Kept here
   // rather than in the walk's completion, which may be destroyed off-thread.
@@ -1401,8 +1401,9 @@ struct AsyncGraphLoad {
   int pendingFetches = 0;                          // JS thread only
   int pendingHttpFetches = 0;                      // JS thread only; part of pendingFetches
   // Waited for synchronously (RunModuleGraphLoadPumped). Inside such a wait a
-  // background file load continues only walks like this one; any other is
-  // parked until the outermost wait returns (ModuleLoaderState::parkedWalks).
+  // file load or fetch completion continues only walks like this one; any
+  // other is parked until the outermost wait returns
+  // (ModuleLoaderState::parkedWalks).
   bool pumped = false;
   bool failed = false;                             // JS thread only (root failure)
   bool completed = false;                          // JS thread only
@@ -2212,6 +2213,12 @@ static void AsyncGraphOnFetchCompleted(const std::shared_ptr<AsyncGraphLoad>& lo
   v8::Locker locker(isolate);
   v8::Isolate::Scope isolate_scope(isolate);
   v8::HandleScope handle_scope(isolate);
+  if (auto* state = ModuleLoaderStateFor(isolate);
+      state != nullptr && !load->pumped && state->pumpedWaitDepth > 0) {
+    state->parkedWalks.emplace_back(
+        [load, url, fetched, ticket]() { AsyncGraphOnFetchCompleted(load, url, fetched, ticket); });
+    return;
+  }
   std::unique_ptr<StreamedModuleCompile> streamed = TakeStreamedCompile(isolate, ticket.get());
   const bool streamedRan = streamed != nullptr && ticket->ran;
   v8::Local<v8::Context> context = load->context.Get(isolate);
@@ -2640,7 +2647,8 @@ static void OnFileModuleJobCompleted(const std::shared_ptr<FileModuleJob>& job) 
   job->waiters.clear();
   for (const std::shared_ptr<AsyncGraphLoad>& load : waiters) {
     if (!load->pumped && state->pumpedWaitDepth > 0) {
-      state->parkedWalks.emplace_back(load, job->key);
+      state->parkedWalks.emplace_back(
+          [isolate, load, key = job->key]() { ContinueWalkAfterFileJob(isolate, load, key); });
       continue;
     }
     ContinueWalkAfterFileJob(isolate, load, job->key);
@@ -2657,23 +2665,22 @@ static void ReleaseParkedWalks(v8::Isolate* isolate, ModuleLoaderState& state) {
   auto* platform = NativeScriptPlatform::Instance();
   std::shared_ptr<EventLoop> loop =
       platform != nullptr ? platform->LookupEventLoop(isolate) : nullptr;
-  std::vector<std::pair<std::shared_ptr<AsyncGraphLoad>, std::string>> parked =
-      std::move(state.parkedWalks);
+  std::vector<std::function<void()>> parked = std::move(state.parkedWalks);
   state.parkedWalks.clear();
   if (loop == nullptr) {
     return;
   }
-  for (auto& entry : parked) {
-    loop->PostV8Task(std::make_unique<FetchCompletionTask>([isolate, entry]() {
+  for (std::function<void()>& walk : parked) {
+    loop->PostV8Task(std::make_unique<FetchCompletionTask>([isolate, walk = std::move(walk)]() {
                        auto* current = ModuleLoaderStateFor(isolate);
                        if (current == nullptr) {
                          return;
                        }
                        if (current->pumpedWaitDepth > 0) {
-                         current->parkedWalks.push_back(entry);
+                         current->parkedWalks.push_back(walk);
                          return;
                        }
-                       ContinueWalkAfterFileJob(isolate, entry.first, entry.second);
+                       walk();
                      }),
                      /*nestable=*/true, /*delaySeconds=*/0);
   }

@@ -89,6 +89,15 @@ describe("Large file modules", function () {
         return name + String((error && error.message) || error);
     }
 
+    function hostOrigin() {
+        try {
+            var reportUrl = NSProcessInfo.processInfo.environment.objectForKey("REPORT_BASEURL");
+            return reportUrl ? new URL(String(reportUrl)).origin : null;
+        } catch (e) {
+            return null;
+        }
+    }
+
     function failWith(done) {
         return function (error) {
             expect("rejected: " + formatError(error)).toBe("resolved");
@@ -293,6 +302,29 @@ describe("Large file modules", function () {
         expect(evaluations("file-pending-import")).toBeUndefined();
         loading.then(function (mod) {
             expectWholeBody(mod, "file-pending-import", LINES);
+            done();
+        }).catch(failWith(done));
+    });
+
+    it("does not evaluate a pending HTTP import() inside a require() of a large module",
+       function (done) {
+        var origin = hostOrigin();
+        if (!isDebugBuild || !origin) {
+            pending("needs the Debug build's HTTP loader and the XCTest module server");
+        }
+        var k = "file-pending-http-" + runId;
+        var requiredModule = writeBig("pending-http-require", "file-pending-http-require", LINES);
+        var loading = import(origin + "/esm/big.mjs?k=" + k + "&lines=10");
+        // Holds the JS thread until the response has landed, so its completion
+        // is already queued when require() starts waiting.
+        var until = performance.now() + 1000;
+        while (performance.now() < until) {}
+        var required = require(requiredModule.path);
+        expectWholeBody(required, "file-pending-http-require", LINES);
+        expect((globalThis.__nsBigModuleEvaluations || {})[k]).toBeUndefined();
+        loading.then(function (mod) {
+            expect(mod.id).toBe(k);
+            expect(globalThis.__nsBigModuleEvaluations[k]).toBe(1);
             done();
         }).catch(failWith(done));
     });
