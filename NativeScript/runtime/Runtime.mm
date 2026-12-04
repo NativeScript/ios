@@ -66,10 +66,12 @@ using namespace std;
 //      filesystem. Their identity is the scheme + body itself;
 //      `import.meta.url` keeps that string unchanged.
 //
-//   3. Absolute filesystem path — `/Users/.../app/src/foo.js`. The
-//      production / non-HMR dev shape. Strip the runtime base dir to
-//      recover the canonical "/app/<rel>" shape JS consumers see, then
-//      prepend `file://` so the result is a well-formed URL.
+//   3. Absolute filesystem path — `/Users/.../app/src/foo.js`, followed by
+//      the query the module was imported with, if any. The production /
+//      non-HMR dev shape. Strip the runtime base dir to recover the
+//      canonical "/app/<rel>" shape JS consumers see, then prepend
+//      `file://` so the result is a well-formed URL; the query stays on the
+//      url and never reaches dirname.
 //
 static void InitializeImportMetaObject(Local<Context> context, Local<Module> module,
                                        Local<Object> meta) {
@@ -88,41 +90,19 @@ static void InitializeImportMetaObject(Local<Context> context, Local<Module> mod
           url)
       .Check();
 
-  // Compute import.meta.dirname.
-  //
-  // Spec (Node.js): `import.meta.dirname` is the OS-path of the
-  // directory containing the module — equivalent to `path.dirname(
-  // fileURLToPath(import.meta.url))`. It only makes sense for modules
-  // backed by the local filesystem.
-  //
-  // For URL-backed modules (HTTP, blob, etc.) there is no
-  // filesystem directory. We return the URL with the final segment
-  // stripped — a best-effort answer that's stable across cycles and
-  // useful for log lines / source maps. Consumers that genuinely need
-  // a filesystem path should already be guarding on `meta.url`'s
-  // scheme before using `meta.dirname`.
+  // As in Node, import.meta.dirname exists only for a module loaded from the
+  // filesystem: path.dirname(fileURLToPath(import.meta.url)), taken from the
+  // same base-stripped path the url reports. A module whose key carries a URL
+  // scheme (http(s), blob:, builtins) has no directory and gets no property.
+  if (tns::HasUrlScheme(modulePath)) {
+    return;
+  }
   std::string dirname;
   if (modulePath.empty()) {
     dirname = "/app";
-  } else if (tns::HasUrlScheme(modulePath)) {
-    size_t schemeEnd = modulePath.find("://");
-    size_t pathStart =
-        (schemeEnd == std::string::npos) ? std::string::npos : modulePath.find('/', schemeEnd + 3);
-    size_t lastSlash = modulePath.find_last_of('/');
-    if (pathStart != std::string::npos && lastSlash != std::string::npos && lastSlash > pathStart) {
-      dirname = modulePath.substr(0, lastSlash);
-    } else {
-      // No path beyond the host (`http://host`) or scheme without `//`
-      // (`node:fs`, `blob:abc`). Keep the identity intact.
-      dirname = modulePath;
-    }
   } else {
-    // Derived from the same base-stripped path `import.meta.url` reports, so
-    // the documented equivalence holds: dirname is
-    // `path.dirname(fileURLToPath(import.meta.url))`. Taking it from the raw
-    // path instead reported a container-absolute directory for a module whose
-    // url said `file:///app/…`.
-    const std::string appRelative = tns::ReplaceAll(modulePath, RuntimeConfig.BaseDir, "");
+    const std::string appRelative =
+        tns::ReplaceAll(tns::ModuleFilePathForKey(isolate, modulePath), RuntimeConfig.BaseDir, "");
     size_t lastSlash = appRelative.find_last_of("/\\");
     if (lastSlash != std::string::npos && lastSlash > 0) {
       dirname = appRelative.substr(0, lastSlash);

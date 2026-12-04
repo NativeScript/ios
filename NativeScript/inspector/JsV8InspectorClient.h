@@ -218,6 +218,9 @@ class JsV8InspectorClient : V8InspectorClient {
   void RouteToWorker(uint64_t connectionId, const std::string& sessionId,
                      const std::string& method, long long msgId,
                      const std::string& message);
+  // Whether RouteToWorker would deliver a message from this frontend to
+  // `sessionId` rather than answer "Session not found".
+  bool HasWorkerSession(uint64_t connectionId, const std::string& sessionId);
   // Announces every worker not yet announced to the frontend. Requires
   // workerTargetsMutex_.
   void AnnounceWorkerTargetsLocked(uint64_t connectionId, TargetState& state);
