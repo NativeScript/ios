@@ -51,7 +51,11 @@ declare module "ns:inspector" {
      * everything kept for it.
      */
     sessionClosed?(session: InspectorSession): void;
-    /** By command name, without the domain: `{ getResponseBody(params, session) {} }`. */
+    /**
+     * By command name, without the domain: `{ getResponseBody(params, session) {} }`.
+     * Called with the object as `this`. Inherited methods count, so a class
+     * instance works; `Object.prototype`'s members and `constructor` do not.
+     */
     commands?: Record<string, InspectorCommand>;
     /**
      * For domains without `enable` (`Input`, `Emulation`): events reach every
@@ -73,7 +77,9 @@ declare module "ns:inspector" {
   /**
    * Handles the commands of `name` from every connected client. Throws for
    * a domain the runtime implements (`Runtime`, `Debugger`, `Target`, ...) and,
-   * for now, for one already registered. In release builds and in workers the
+   * for now, for one already registered. Clients that enabled the domain
+   * before it was registered are enabled in a microtask after this returns,
+   * so the hooks can use the returned domain. In release builds and in workers the
    * domain is inert: `enabled` is false and `emit` does nothing.
    */
   export function registerDomain(name: string, options?: DomainOptions): InspectorDomain;

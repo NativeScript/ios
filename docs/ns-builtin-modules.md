@@ -937,7 +937,9 @@ until the Android runtime ships it.
 
 `options`: the hooks `enabled()`, `disabled()`, `sessionEnabled(session,
 params)`, `sessionDisabled(session)`, `sessionClosed(session)`; `commands`,
-an object of command handlers `(params, session) => result`; and
+an object of command handlers `(params, session) => result`, called with the
+object as `this` (inherited methods count, so a class instance works, but
+not `Object.prototype`'s members or `constructor`); and
 `alwaysEnabled`, for domains with no `enable` command.
 
 ```js
@@ -967,9 +969,11 @@ Rules:
   `domain.emit` reaches the clients that enabled the domain, or every client
   for an `alwaysEnabled` one.
 - **A client that enabled a domain before it was registered** (or while it
-  was unregistered) is enabled at registration: `enabled` and
-  `sessionEnabled` run then. `params` may be `undefined` there instead of
-  what the client's `enable` carried.
+  was unregistered) is enabled in a microtask once `registerDomain` has
+  returned, so the hooks can use the domain it returned: `enabled` and
+  `sessionEnabled` run then. Until then `domain.enabled` and `emit` do not
+  count that client. `params` may be `undefined` there instead of what the
+  client's `enable` carried.
 - **Commands may be async.** The returned value, or what a returned promise
   resolves to, answers the command; `undefined` answers `{}`. A throw or
   rejection answers with an error whose code is the `ProtocolError`'s, or

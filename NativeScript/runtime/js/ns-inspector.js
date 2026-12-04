@@ -47,6 +47,8 @@ const {
   ObjectCreate,
   ObjectDefineProperty,
   ObjectFreeze,
+  ObjectGetPrototypeOf,
+  ObjectPrototype,
   ObjectPrototypeHasOwnProperty,
   PromisePrototypeThen,
   PromiseResolve,
@@ -135,6 +137,23 @@ function callHook(owner, name, ...args) {
     report(error);
     return undefined;
   }
+}
+
+// The handler `commands` has for `name`, own or inherited: a class instance
+// keeps its methods on its prototype. Object.prototype's members and
+// `constructor` are never commands.
+function findCommand(commands, name) {
+  if (commands === undefined || commands === null || name === "constructor") {
+    return undefined;
+  }
+  for (let target = commands, i = 0; target !== null && target !== ObjectPrototype && i < 32; i++) {
+    if (ObjectPrototypeHasOwnProperty(target, name)) {
+      const handler = commands[name];
+      return typeof handler === "function" ? handler : undefined;
+    }
+    target = ObjectGetPrototypeOf(target);
+  }
+  return undefined;
 }
 
 // connectionId -> Session, for frontends that reached a JS domain.
@@ -307,6 +326,10 @@ class Domain {
   // Sessions whose sessionEnabled has not settled, with the replies to
   // repeated enables that wait for it.
   #initializing = new Map();
+  // Clients that enabled the domain before it was registered. They are
+  // enabled in a microtask, once registerDomain has returned, so the hooks
+  // can use the domain it returns.
+  #replaying = new Set();
 
   constructor(name, options, alwaysEnabled) {
     this.#name = name;
@@ -362,8 +385,16 @@ class Domain {
     if (setValues(this.#touched).length !== 0) {
       ArrayPrototypePush(retired, this);
     }
-    // A later registration of the name finds them enabled again.
+    // A later registration of the name finds them enabled again, those still
+    // waiting for their replay included.
     const enabled = setValues(this.#enabled);
+    const replaying = setValues(this.#replaying);
+    for (let i = 0; i < replaying.length; i++) {
+      if (!SetPrototypeHas(this.#enabled, replaying[i])) {
+        ArrayPrototypePush(enabled, replaying[i]);
+      }
+    }
+    this.#replaying = new Set();
     const stillEnabled = [];
     for (let i = 0; i < enabled.length; i++) {
       if (!enabled[i].closed) {
@@ -379,8 +410,11 @@ class Domain {
     return domain.#dispatch(session, id, command, params);
   }
 
-  static enableWithoutReply(domain, session) {
-    domain.#enable(session, undefined, () => {});
+  static replayEnables(domain, sessions) {
+    for (let i = 0; i < sessions.length; i++) {
+      SetPrototypeAdd(domain.#replaying, sessions[i]);
+    }
+    PromisePrototypeThen(PromiseResolve(), () => domain.#replay());
   }
 
   static close(domain, session) {
@@ -402,6 +436,7 @@ class Domain {
       return true;
     }
     if (command === "disable") {
+      SetPrototypeDelete(this.#replaying, session);
       if (!this.#alwaysEnabled) {
         this.#disable(session);
       }
@@ -410,14 +445,14 @@ class Domain {
     }
 
     const commands = this.#options.commands;
-    if (commands === undefined || commands === null ||
-        !ObjectPrototypeHasOwnProperty(commands, command) || typeof commands[command] !== "function") {
+    const handler = findCommand(commands, command);
+    if (handler === undefined) {
       return false;
     }
     SetPrototypeAdd(this.#touched, session);
     let result;
     try {
-      result = FunctionPrototypeCall(commands[command], commands,
+      result = FunctionPrototypeCall(handler, commands,
         params === undefined ? {} : params, session);
     } catch (error) {
       replyError(session, id, error);
@@ -493,7 +528,18 @@ class Domain {
     }
   }
 
+  #replay() {
+    const sessions = setValues(this.#replaying);
+    this.#replaying = new Set();
+    for (let i = 0; i < sessions.length; i++) {
+      if (this.#registered && !sessions[i].closed) {
+        this.#enable(sessions[i], undefined, () => {});
+      }
+    }
+  }
+
   #close(session) {
+    SetPrototypeDelete(this.#replaying, session);
     this.#disable(session);
     if (SetPrototypeDelete(this.#touched, session)) {
       callHook(this.#options, "sessionClosed", session);
@@ -632,10 +678,12 @@ function registerDomain(name, options) {
     }
   }
   ArrayPrototypePush(domainNames, name);
-  if (options.alwaysEnabled !== true) {
+  if (options.alwaysEnabled !== true && enabledBefore.length !== 0) {
+    const sessionsBefore = [];
     for (let i = 0; i < enabledBefore.length; i++) {
-      Domain.enableWithoutReply(domain, sessionFor(enabledBefore[i]));
+      ArrayPrototypePush(sessionsBefore, sessionFor(enabledBefore[i]));
     }
+    Domain.replayEnables(domain, sessionsBefore);
   }
   return domain;
 }
