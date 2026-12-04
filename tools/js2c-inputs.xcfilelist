@@ -17,6 +17,7 @@ $(SRCROOT)/NativeScript/runtime/js/node-module.js
 $(SRCROOT)/NativeScript/runtime/js/node-url.js
 $(SRCROOT)/NativeScript/runtime/js/node-util.js
 $(SRCROOT)/NativeScript/runtime/js/node-worker-threads.js
+$(SRCROOT)/NativeScript/runtime/js/ns-inspector.js
 $(SRCROOT)/NativeScript/runtime/js/ns-interop.js
 $(SRCROOT)/NativeScript/runtime/js/ns-interop-ios.js
 $(SRCROOT)/NativeScript/runtime/js/ns-module.js

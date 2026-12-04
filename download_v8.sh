@@ -67,7 +67,8 @@ fi
 # checkout looking up to date.
 installed() {
     [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$RELEASE" ] \
-        && [ -f "$NS_DIR/include/v8.h" ] && [ -d "$NS_DIR/inspector" ]
+        && [ -f "$NS_DIR/include/v8.h" ] \
+        && [ -f "$NS_DIR/inspector/third_party/inspector_protocol/crdtp/json.h" ]
 }
 
 if [ "$FORCE" = "0" ] && installed; then

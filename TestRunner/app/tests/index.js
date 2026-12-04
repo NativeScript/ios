@@ -132,8 +132,10 @@ require("./ApiTests");
 require("./SuperAliasTests");
 require("./ProtocolBindingTests");
 require("./ProxyReceiverTests");
+require("./InvalidReceiverTests");
 require("./NsRuntimeTests");
 require("./NsWorkerThreadsTests");
+require("./NsInspectorTests");
 require("./NsUrlTests");
 require("./NsInteropTests");
 require("./GCFinalizerTests");
@@ -144,6 +146,7 @@ require("./WrapperLifetimeTests");
 require("./WrapperLifetimeModesTests");
 require("./WrapperLifetimeWeakCollectionsTests");
 require("./WrapperLifetimeLeaksTests");
+require("./NativeMemberGuardTests");
 require("./BlockCacheRaceTests");
 require("./WorkerConcurrentStartupTests");
 require("./WorkerOptionsTests");
@@ -167,6 +170,12 @@ require("./URLPattern");
 
 // HTTP ESM Loader tests
 require("./HttpEsmLoaderTests");
+
+// What import() settles with, per importer kind and specifier shape
+require("./DynamicImportTests");
+
+// File modules of 32 KiB or more load and compile off the JS thread
+require("./FileModuleLoadTests");
 
 // Remote Module Security tests
 require("./RemoteModuleSecurityTests");

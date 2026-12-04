@@ -44,7 +44,8 @@ struct LoaderVocabulary {
   // Distinguishes "no vocabulary supplied" (mechanical canonicalization only)
   // from "supplied, and empty" — an empty vocabulary is explicit policy.
   bool canonicalizationConfigured = false;
-  // URL substrings whose modules are always re-fetched, never cached.
+  // URL substrings whose modules are re-requested on every import instead of
+  // being reused from the registry.
   std::vector<std::string> volatilePatterns;
 };
 
@@ -96,11 +97,18 @@ void RemoveModuleFromRegistry(v8::Isolate* isolate,
 std::string LookupModuleKeyForModule(v8::Isolate* isolate,
                                      v8::Local<v8::Module> mod);
 
-// Record `mod` in the identity-hash index under `canonicalKey`. Call alongside
-// every registry insert performed outside ModuleInternalCallbacks.mm.
+// Record `mod` in the identity-hash index under `canonicalKey`, and, for a
+// file module, the file it was read from. Call alongside every registry
+// insert performed outside ModuleInternalCallbacks.mm.
 void IndexModuleForIsolate(v8::Isolate* isolate,
                            const std::string& canonicalKey,
-                           v8::Local<v8::Module> mod);
+                           v8::Local<v8::Module> mod,
+                           const std::string& filePath);
+
+// The file a file module's registry key names: the path recorded when it was
+// registered, or, for a key never registered, the key read as a path plus a
+// query (FileModulePath). Empty for an http(s), blob: or other URL key.
+std::string ModuleFilePathForKey(v8::Isolate* isolate, const std::string& key);
 
 // The require(esm) exports facade: a synthetic source-text module that
 // re-exports everything from `target` and adds `__esModule = true`, so
@@ -115,6 +123,8 @@ v8::MaybeLocal<v8::Module> GetOrCreateRequireFacade(
 
 // Authoritative HTTP URL loader for dev-served ESM. This compiles and
 // registers the module under its canonical URL key without evaluating it.
+// `requestedUrl` must be spelled by NormalizeHttpModuleUrl: it is fetched as is
+// and its key derives from it without spelling it again.
 v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(
     v8::Isolate* isolate, v8::Local<v8::Context> context,
     const std::string& requestedUrl);
@@ -156,12 +166,43 @@ v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(
 // root — is left unregistered for the resolver (or the caller's own load
 // path) to report with its own message, so the walk introduces no new failure
 // modes and steals no error text.
+//
+// `root` says what the caller holds; the walk never infers it from a string.
+struct ModuleGraphRoot {
+  bool http = false;
+  std::string url;    // http: the absolute URL
+  std::string path;   // file: the file read and probed, used whole
+  std::string key;    // file: the registry key
+  std::string query;  // file: the query `key` carries after the path
+
+  // A filesystem path a native caller holds (entry module, worker entry,
+  // require() of an ES module): the whole string names the file, and the
+  // module is the instance without a query.
+  static ModuleGraphRoot FilePath(const std::string& path);
+  static ModuleGraphRoot HttpUrl(const std::string& url);
+};
+
 void StartModuleGraphLoad(
     v8::Isolate* isolate, v8::Local<v8::Context> context,
-    const std::string& root, double fetchDeadline,
+    const ModuleGraphRoot& root, double fetchDeadline,
     std::function<void(bool ok, const std::string& errorMessage,
                        v8::Local<v8::Context> context)>
         onComplete);
+
+// Held across a synchronous module load (require() of an ES module, a boot or
+// Worker entry), including its evaluation. Graph walks started before the
+// outermost scope opened neither continue nor evaluate inside it; they resume
+// as event-loop tasks once it closes. Isolate thread only.
+class SyncModuleLoadScope {
+ public:
+  explicit SyncModuleLoadScope(v8::Isolate* isolate);
+  ~SyncModuleLoadScope();
+  SyncModuleLoadScope(const SyncModuleLoadScope&) = delete;
+  SyncModuleLoadScope& operator=(const SyncModuleLoadScope&) = delete;
+
+ private:
+  v8::Isolate* isolate_;
+};
 
 // Synchronous wrapper for callers that need the graph ready before
 // continuing: starts the walk, then pumps the current thread's runloop until
@@ -172,7 +213,8 @@ void StartModuleGraphLoad(
 // caller's own load path reports root failures).
 bool RunModuleGraphLoadPumped(v8::Isolate* isolate,
                               v8::Local<v8::Context> context,
-                              const std::string& root, double timeoutSeconds);
+                              const ModuleGraphRoot& root,
+                              double timeoutSeconds);
 
 // True while any async graph load (any isolate) has fetches or compiles
 // outstanding. Read by the boot handoff in [NativeScript runMainApplication]
@@ -212,8 +254,8 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
 // calling isolate only.
 bool SetImportMap(const std::string& json, std::string* error);
 
-// Set URL patterns that should bypass module cache (e.g. "?v=", "/hot/") on
-// the calling isolate.
+// Set URL patterns that should bypass the module registry (e.g. "?v=", "/hot/")
+// on the calling isolate.
 void SetVolatilePatterns(const std::vector<std::string>& patterns);
 
 // ─────────────────────────────────────────────────────────────
@@ -231,11 +273,15 @@ void SetVolatilePatterns(const std::vector<std::string>& patterns);
 //                                      the calling isolate)
 //   - invalidateModules(urls)         (registry + cache eviction)
 //   - getLoadedModuleUrls()           (registry introspection)
+//   - setHttpCacheEnabled(enabled)    (process-wide HTTP cache switch)
+//   - clearHttpCache()                (empties the process-wide HTTP cache)
 //   - createRequire(baseDir, pumping) (a require bound to baseDir; the JS half
 //                                      in ns-module.js validates the caller's
 //                                      filename/URL and splits the two
 //                                      exported flavors)
 //   - canonicalizeHttpUrlKey(url)     (debug builds only; test diagnostic)
+//   - remoteUrlMatchesAllowlist(url, entries)
+//                                     (debug builds only; test diagnostic)
 //
 // Worker teardown across HMR cycles is userland: the dev client intercepts
 // the global `Worker` constructor and terminates tracked instances

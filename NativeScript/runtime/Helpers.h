@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,8 @@ extern "C" void NSLog(CFStringRef format, ...);
 #else
 #define TNS_HAVE_OS_LOG 0
 #endif
+
+#include "LogChunks.h"
 
 namespace tns {
 
@@ -169,6 +172,26 @@ inline std::string ToString(v8::Isolate* isolate, const v8::Local<v8::Value>& va
 // The unpaired half becomes U+FFFD, since it has no UTF-8 spelling.
 inline std::string ToString(v8::Isolate* isolate, const NSString* value) {
   return tns::ToString(isolate, tns::ToV8String(isolate, value));
+}
+
+// The exact UTF-8 bytes of `value`, sized by length so an embedded U+0000 is
+// kept (a C-string conversion stops there); nullopt for nil or for a string
+// with a lone surrogate, which has no UTF-8 spelling (-UTF8String returns NULL).
+inline std::optional<std::string> ToExactUtf8(const NSString* value) {
+  if (value == nil) {
+    return std::nullopt;
+  }
+  CFStringRef str = (__bridge CFStringRef)value;
+  const CFRange range = CFRangeMake(0, CFStringGetLength(str));
+  CFIndex byteCount = 0;
+  if (CFStringGetBytes(str, range, kCFStringEncodingUTF8, 0, false, nullptr, 0, &byteCount) !=
+      range.length) {
+    return std::nullopt;
+  }
+  std::string bytes(static_cast<size_t>(byteCount), '\0');
+  CFStringGetBytes(str, range, kCFStringEncodingUTF8, 0, false,
+                   reinterpret_cast<UInt8*>(bytes.data()), byteCount, nullptr);
+  return bytes;
 }
 
 inline NSString* ToNSString(const std::string& v) {
@@ -421,6 +444,42 @@ void LogBacktrace(int skip = 1);
 // "%{public}s" argument to os_log. When os_log is not available we
 // fall back to NSLog (Objective-C) or CF/NSLog bridge in pure C++ builds.
 
+// The log format (see LogChunks.h) the CLI asked for, or 0 for plain split lines.
+int LogFormat();
+
+// Unique per split message in the process, for the headers of format 1.
+uint32_t NextLogMessageId();
+
+bool IsDevNull(int fd);
+
+#if TNS_HAVE_OS_LOG
+// Logs the two parts as one entry.
+static inline void TNS_WriteOsLogEntry(os_log_t log, os_log_type_t type, std::string_view first,
+                                       std::string_view second) {
+  os_log_with_type(log, type, "%{public}.*s%{public}.*s",
+                   static_cast<int>(first.size()), first.data(), static_cast<int>(second.size()),
+                   second.data());
+}
+
+static inline void TNS_WriteToOsLog(std::string_view text, os_log_type_t type = OS_LOG_TYPE_DEFAULT,
+                                    std::string_view prefix = "", os_log_t log = OS_LOG_DEFAULT) {
+  if (prefix.size() + text.size() <= kMaxLogChunkBytes) {
+    TNS_WriteOsLogEntry(log, type, prefix, text);
+  } else if (LogFormat() >= 1) {
+    ForEachFramedLogChunk(prefix, text, NextLogMessageId(),
+                          [&](std::string_view header, std::string_view piece) {
+                            TNS_WriteOsLogEntry(log, type, header, piece);
+                          });
+  } else {
+    // Repeated on every piece, so that each stays a complete log line.
+    ForEachLogChunk(text, kMaxLogChunkBytes - prefix.size(),
+                    [&](std::string_view chunk, LogChunkBreak) {
+                      TNS_WriteOsLogEntry(log, type, prefix, chunk);
+                    });
+  }
+}
+#endif
+
 #ifdef __OBJC__
 // Overload for Objective-C string literals (NSString*)
 static inline void TNS_FormatAndLog(NSString* fmt, ...) {
@@ -441,7 +500,7 @@ static inline void TNS_FormatAndLog(NSString* fmt, ...) {
   const char* cStr = [formattedString UTF8String];
   if (cStr) {
 #if TNS_HAVE_OS_LOG
-    os_log(OS_LOG_DEFAULT, "%{public}s", cStr);
+    TNS_WriteToOsLog(cStr);
 #else
     NSLog(@"%s", cStr);
 #endif
@@ -474,7 +533,7 @@ static inline void TNS_FormatAndLog(const char* fmt, ...) {
   if (needed < STACK_BUF_SIZE) {
     // Message fit into stack buffer — single formatting pass.
 #if TNS_HAVE_OS_LOG
-    os_log(OS_LOG_DEFAULT, "%{public}s", stack_buf);
+    TNS_WriteToOsLog(stack_buf);
 #else
     // Fall back to NSLog. Use Objective-C API when compiling as ObjC++.
 #ifdef __OBJC__
@@ -489,7 +548,7 @@ static inline void TNS_FormatAndLog(const char* fmt, ...) {
     vsnprintf(buffer.data(), buffer.size(), fmt, ap);
 
 #if TNS_HAVE_OS_LOG
-    os_log(OS_LOG_DEFAULT, "%{public}s", buffer.data());
+    TNS_WriteToOsLog(buffer.data());
 #else
     // Fall back to NSLog. Use Objective-C API when compiling as ObjC++.
 #ifdef __OBJC__
@@ -587,10 +646,11 @@ std::string GetSmartStackTrace(v8::Isolate* isolate, v8::TryCatch* tryCatch = nu
 
 bool LiveSync(v8::Isolate* isolate);
 
+// Legacy: new code uses NS_CHECK / NS_DCHECK / NS_UNREACHABLE (Checks.h), or
+// throws for a condition JS can reach.
 void Assert(bool condition, v8::Isolate* isolate = nullptr,
-            std::string const& reason = std::string());
-
-void StopExecutionAndLogStackTrace(v8::Isolate* isolate);
+            std::string const& reason = std::string(), const char* file = __builtin_FILE(),
+            int line = __builtin_LINE());
 
 // Helpers from Node
 inline v8::Local<v8::String> OneByteString(v8::Isolate* isolate, const char* data, int length) {

@@ -8,10 +8,14 @@ typealias ModuleTestServerInput = (@escaping (Data) -> Void) -> Void
 /// Minimal loopback HTTP/1.1 server for the runtime test suite, built on
 /// Network.framework so request handling rides ordinary GCD instead of a
 /// vendored selector event loop. It exists to answer exactly two clients —
-/// the runtime's module loader (NSURLSession + the synchronous NSURLConnection
-/// fallback) and the Jasmine reporter — so the HTTP surface is deliberately
+/// the runtime's module loader and the Jasmine reporter — so the HTTP surface is deliberately
 /// small: one request per connection, full body buffered before dispatch,
 /// `Connection: close` on every response.
+///
+/// Like a dev server, it answers `Cache-Control: no-cache` unless the handler
+/// sets its own: the loader caches module responses on disk, and that cache
+/// outlives the app process, so a cacheable answer could reach a later spec or
+/// a later run instead of a request.
 final class ModuleTestServer {
     typealias StartResponse = (String, [(String, String)]) -> Void
     typealias SendBody = (Data) -> Void
@@ -161,6 +165,7 @@ final class ModuleTestServer {
             "REQUEST_METHOD": head.method,
             "PATH_INFO": head.path,
             "QUERY_STRING": head.query,
+            "HTTP_HEADERS": head.headers,
             "swsgi.input": input,
         ]
 
@@ -203,6 +208,9 @@ final class ModuleTestServer {
         for (name, value) in headers {
             response += "\(name): \(value)\r\n"
         }
+        if !headers.contains(where: { $0.0.lowercased() == "cache-control" }) {
+            response += "Cache-Control: no-cache\r\n"
+        }
         response += "Content-Length: \(body.count)\r\nConnection: close\r\n\r\n"
         var payload = Data(response.utf8)
         payload.append(body)
@@ -217,6 +225,8 @@ private struct ParsedRequestHead {
     let path: String
     let query: String
     let contentLength: Int
+    /// Header fields by lowercased name; the last one wins on repeats.
+    let headers: [String: String]
 
     init?(_ headerData: Data) {
         guard let text = String(data: headerData, encoding: .utf8) else {
@@ -240,13 +250,19 @@ private struct ParsedRequestHead {
             query = ""
         }
         var length = 0
+        var fields = [String: String]()
         for line in lines.dropFirst() {
-            let lowered = line.lowercased()
-            if lowered.hasPrefix("content-length:") {
-                length = Int(line.dropFirst("content-length:".count)
-                    .trimmingCharacters(in: .whitespaces)) ?? 0
+            guard let colon = line.firstIndex(of: ":") else {
+                continue
+            }
+            let name = line[line.startIndex..<colon].lowercased()
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            fields[name] = value
+            if name == "content-length" {
+                length = Int(value) ?? 0
             }
         }
         contentLength = length
+        headers = fields
     }
 }

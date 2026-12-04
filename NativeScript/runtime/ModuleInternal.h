@@ -79,9 +79,12 @@ class ModuleInternal {
   // On compile failure the exception is left pending on the isolate (or a
   // NativeScriptException is thrown for setup failures) and the result is
   // empty. This is the resolver's file loader: the resolver must only ever
-  // hand V8 a compiled module — evaluation order belongs to V8.
+  // hand V8 a compiled module — evaluation order belongs to V8. `query` is
+  // the module key's query: it is part of the reported URL (script origin,
+  // import.meta.url), never of the file read or of the code cache's name.
   static v8::MaybeLocal<v8::Module> CompileFileEsModule(
-      v8::Isolate* isolate, const std::string& path);
+      v8::Isolate* isolate, const std::string& path,
+      const std::string& query = std::string());
   // The entry module's still-pending evaluation promise, or empty when
   // evaluation has settled (classic scripts settle synchronously and always
   // return empty). Callers use this after RunModule to observe a top-level
@@ -98,6 +101,35 @@ class ModuleInternal {
   static EntryEvaluationState PollEntryEvaluation(v8::Isolate* isolate,
                                                   const std::string& path,
                                                   std::string* rejectionReason);
+
+  // A code-cache blob is either a script blob or a module blob, and V8 rejects
+  // the wrong kind outright. One file compiled both ways — require('./x.js')
+  // and import './x.js' — would otherwise share a blob and each load would
+  // reject and overwrite the other's, so the two kinds get their own suffix
+  // and the cache actually hits.
+  enum class ScriptCacheKind { kClassicScript, kEsModule };
+  // The blob for `path` when one was written for the file's modification time
+  // `sourceModifiedTime`, otherwise empty. Stats only; never reads the blob.
+  // Always empty in the development flavor, which never consumes a cache.
+  static std::string FreshScriptCachePath(const std::string& path,
+                                          ScriptCacheKind kind,
+                                          time_t sourceModifiedTime);
+  // Queues creation of the code cache for a script compiled from `path` as
+  // it was at `sourceModifiedTime`. Creation needs the isolate's thread and
+  // costs a fifth of a cold compile, so it runs later in short slices once
+  // loading goes quiet (or when the app moves to the background); the file is
+  // written off-thread, and skipped if the source changed since it was read.
+  // A no-op in the development flavor. Isolate thread only.
+  static void QueueScriptCache(v8::Isolate* isolate,
+                               v8::Local<v8::UnboundModuleScript> script,
+                               const std::string& path,
+                               time_t sourceModifiedTime);
+  static void QueueScriptCache(v8::Isolate* isolate,
+                               v8::Local<v8::UnboundScript> script,
+                               const std::string& path,
+                               time_t sourceModifiedTime);
+  // Where the code cache for `path` (with its kind's suffix) lives.
+  static std::string GetCacheFileName(const std::string& path);
 
  private:
   static void RequireCallback(const v8::FunctionCallbackInfo<v8::Value>& info);
@@ -134,19 +166,8 @@ class ModuleInternal {
                           const std::string& moduleName);
   std::string ResolvePathFromPackageJson(const std::string& packageJson,
                                          bool& error);
-  // A code-cache blob is either a script blob or a module blob, and V8 rejects
-  // the wrong kind outright. One file compiled both ways — require('./x.js')
-  // and import './x.js' — would otherwise share a blob and each load would
-  // reject and overwrite the other's, so the two kinds get their own suffix
-  // and the cache actually hits.
-  enum class ScriptCacheKind { kClassicScript, kEsModule };
   static v8::ScriptCompiler::CachedData* LoadScriptCache(
-      const std::string& path, ScriptCacheKind kind);
-  static void SaveScriptCache(const v8::Local<v8::Script> script,
-                              const std::string& path);
-  static void SaveScriptCache(const v8::ScriptCompiler::CachedData* cache,
-                              const std::string& path, ScriptCacheKind kind);
-  static std::string GetCacheFileName(const std::string& path);
+      const std::string& path, ScriptCacheKind kind, time_t sourceModifiedTime);
   v8::MaybeLocal<v8::Value> RunScriptString(v8::Isolate* isolate,
                                             v8::Local<v8::Context> context,
                                             const std::string script);
