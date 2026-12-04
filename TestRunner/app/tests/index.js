@@ -173,6 +173,9 @@ require("./HttpEsmLoaderTests");
 // What import() settles with, per importer kind and specifier shape
 require("./DynamicImportTests");
 
+// File modules of 32 KiB or more load and compile off the JS thread
+require("./FileModuleLoadTests");
+
 // Remote Module Security tests
 require("./RemoteModuleSecurityTests");
 
