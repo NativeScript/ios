@@ -1475,6 +1475,7 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
       isHttpModule ? CanonicalizeNormalizedHttpUrlKey(httpUrl) : NormalizePath(path);
   std::string requestPath = isHttpModule ? httpUrl : canonicalPath;
   auto context = isolate->GetCurrentContext();
+  SyncModuleLoadScope syncLoad(isolate);
   auto* registryPtr = ModuleRegistryFor(isolate);
   if (registryPtr == nullptr) {
     return Local<Value>();

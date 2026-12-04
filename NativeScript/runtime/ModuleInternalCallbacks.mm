@@ -183,6 +183,13 @@ class StreamCompileGate {
     return true;
   }
 
+  // A job queued before teardown began still holds the gate; once closed, its
+  // read and compile are wasted work the drain would wait for.
+  bool IsClosed() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return closed_;
+  }
+
   void Leave() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (--inFlight_ == 0) {
@@ -399,12 +406,15 @@ struct ModuleLoaderState {
   std::unordered_map<uint64_t, std::unique_ptr<FileModuleCompile>> fileCompiles;
   uint64_t nextFileJobId = 1;
   std::shared_ptr<FileJobSignal> fileJobSignal = std::make_shared<FileJobSignal>();
-  // RunModuleGraphLoadPumped waits on the stack, and the continuations of
-  // walks not waited for synchronously whose file load or HTTP fetch landed
-  // during them. Those continue only once the outermost wait returns: their
+  // SyncModuleLoadScopes on the stack, and the continuations of walks that
+  // started before the outermost one and whose file load or HTTP fetch landed
+  // inside it. Those continue only once the outermost scope exits: their
   // completion may evaluate modules, which must not happen inside a
-  // synchronous load.
-  int pumpedWaitDepth = 0;
+  // synchronous load. Walks started inside the scope (the graph being loaded,
+  // or an import() its own evaluation awaits) are never parked.
+  int syncLoadDepth = 0;
+  uint64_t nextWalkSeq = 1;
+  uint64_t parkWalksBefore = 0;
   std::vector<std::function<void()>> parkedWalks;
 
   // import() promises of file modules whose graph is still loading. Kept here
@@ -1400,11 +1410,8 @@ struct AsyncGraphLoad {
   robin_hood::unordered_set<std::string> visited;  // canonical keys (JS thread only)
   int pendingFetches = 0;                          // JS thread only
   int pendingHttpFetches = 0;                      // JS thread only; part of pendingFetches
-  // Waited for synchronously (RunModuleGraphLoadPumped). Inside such a wait a
-  // file load or fetch completion continues only walks like this one; any
-  // other is parked until the outermost wait returns
-  // (ModuleLoaderState::parkedWalks).
-  bool pumped = false;
+  // Start order among this isolate's walks (ModuleLoaderState::parkedWalks).
+  uint64_t seq = 0;
   bool failed = false;                             // JS thread only (root failure)
   bool completed = false;                          // JS thread only
   std::string failureMessage;
@@ -2193,6 +2200,10 @@ static void AsyncGraphMaybeComplete(const std::shared_ptr<AsyncGraphLoad>& load,
   }
 }
 
+static bool ShouldParkWalk(const ModuleLoaderState& state, const AsyncGraphLoad& load) {
+  return state.syncLoadDepth > 0 && load.seq < state.parkWalksBefore;
+}
+
 // A fetched body arrived on the isolate's JS thread: compile + register it,
 // then walk its requests. Runs outside any V8 scope (CFRunLoop callout), so
 // it enters the isolate the same way other cross-thread callbacks do.
@@ -2214,7 +2225,7 @@ static void AsyncGraphOnFetchCompleted(const std::shared_ptr<AsyncGraphLoad>& lo
   v8::Isolate::Scope isolate_scope(isolate);
   v8::HandleScope handle_scope(isolate);
   if (auto* state = ModuleLoaderStateFor(isolate);
-      state != nullptr && !load->pumped && state->pumpedWaitDepth > 0) {
+      state != nullptr && ShouldParkWalk(*state, *load)) {
     state->parkedWalks.emplace_back(
         [load, url, fetched, ticket]() { AsyncGraphOnFetchCompleted(load, url, fetched, ticket); });
     return;
@@ -2475,19 +2486,21 @@ static std::shared_ptr<FileModuleJob> DispatchFileModuleJob(v8::Isolate* isolate
       // Teardown waits on the gate and nothing else, so everything the job
       // holds is released before Leave().
       const std::shared_ptr<FileModuleJob> jobRef = std::move(job);
-      RunFileModuleJob(*jobRef);
-      jobRef->ready.store(true, std::memory_order_release);
-      // Posted before Leave(): teardown stops the event loop only after the
-      // gate drains, so the isolate and its loop are still the job's own.
-      auto* platform = NativeScriptPlatform::Instance();
-      std::shared_ptr<EventLoop> loop =
-          platform != nullptr ? platform->LookupEventLoop(jobRef->isolate) : nullptr;
-      if (loop != nullptr) {
-        loop->PostV8Task(
-            std::make_unique<FetchCompletionTask>([jobRef]() { OnFileModuleJobCompleted(jobRef); }),
-            /*nestable=*/true, /*delaySeconds=*/0);
+      if (!gate->IsClosed()) {
+        RunFileModuleJob(*jobRef);
+        jobRef->ready.store(true, std::memory_order_release);
+        // Posted before Leave(): teardown stops the event loop only after the
+        // gate drains, so the isolate and its loop are still the job's own.
+        auto* platform = NativeScriptPlatform::Instance();
+        std::shared_ptr<EventLoop> loop =
+            platform != nullptr ? platform->LookupEventLoop(jobRef->isolate) : nullptr;
+        if (loop != nullptr) {
+          loop->PostV8Task(std::make_unique<FetchCompletionTask>(
+                               [jobRef]() { OnFileModuleJobCompleted(jobRef); }),
+                           /*nestable=*/true, /*delaySeconds=*/0);
+        }
+        jobRef->signal->Notify();
       }
-      jobRef->signal->Notify();
     }
     gate->Leave();
   });
@@ -2646,7 +2659,7 @@ static void OnFileModuleJobCompleted(const std::shared_ptr<FileModuleJob>& job) 
   std::vector<std::shared_ptr<AsyncGraphLoad>> waiters = std::move(job->waiters);
   job->waiters.clear();
   for (const std::shared_ptr<AsyncGraphLoad>& load : waiters) {
-    if (!load->pumped && state->pumpedWaitDepth > 0) {
+    if (ShouldParkWalk(*state, *load)) {
       state->parkedWalks.emplace_back(
           [isolate, load, key = job->key]() { ContinueWalkAfterFileJob(isolate, load, key); });
       continue;
@@ -2655,9 +2668,9 @@ static void OnFileModuleJobCompleted(const std::shared_ptr<FileModuleJob>& job) 
   }
 }
 
-// Isolate thread, as the outermost RunModuleGraphLoadPumped wait returns:
-// hands the walks parked during it back to the event loop, as nestable tasks
-// like the completions they were parked from.
+// Isolate thread, as the outermost SyncModuleLoadScope exits: hands the walks
+// parked during it back to the event loop, as nestable tasks like the
+// completions they were parked from.
 static void ReleaseParkedWalks(v8::Isolate* isolate, ModuleLoaderState& state) {
   if (state.parkedWalks.empty()) {
     return;
@@ -2676,7 +2689,8 @@ static void ReleaseParkedWalks(v8::Isolate* isolate, ModuleLoaderState& state) {
                        if (current == nullptr) {
                          return;
                        }
-                       if (current->pumpedWaitDepth > 0) {
+                       // A scope opened since started after every parked walk.
+                       if (current->syncLoadDepth > 0) {
                          current->parkedWalks.push_back(walk);
                          return;
                        }
@@ -2827,13 +2841,15 @@ static ModuleResolution ResolutionForRoot(const ModuleGraphRoot& root) {
 
 static std::shared_ptr<AsyncGraphLoad> BeginModuleGraphLoad(
     v8::Isolate* isolate, v8::Local<v8::Context> context, const ModuleGraphRoot& root,
-    double fetchDeadline, bool pumped,
+    double fetchDeadline,
     std::function<void(bool ok, const std::string& errorMessage, v8::Local<v8::Context> context)>
         onComplete) {
   const ModuleResolution rootResolution = ResolutionForRoot(root);
   auto load = std::make_shared<AsyncGraphLoad>();
   load->isolate = isolate;
-  load->pumped = pumped;
+  if (auto* state = ModuleLoaderStateFor(isolate)) {
+    load->seq = state->nextWalkSeq++;
+  }
   load->context.Reset(isolate, context);
   if (rootResolution.kind == ModuleResolution::Kind::kHttp) {
     load->rootKey = CanonicalizeNormalizedHttpUrlKey(rootResolution.url);
@@ -2865,8 +2881,22 @@ void StartModuleGraphLoad(
     double fetchDeadline,
     std::function<void(bool ok, const std::string& errorMessage, v8::Local<v8::Context> context)>
         onComplete) {
-  BeginModuleGraphLoad(isolate, context, root, fetchDeadline, /*pumped=*/false,
-                       std::move(onComplete));
+  BeginModuleGraphLoad(isolate, context, root, fetchDeadline, std::move(onComplete));
+}
+
+SyncModuleLoadScope::SyncModuleLoadScope(v8::Isolate* isolate) : isolate_(isolate) {
+  if (auto* state = ModuleLoaderStateFor(isolate)) {
+    if (state->syncLoadDepth++ == 0) {
+      state->parkWalksBefore = state->nextWalkSeq;
+    }
+  }
+}
+
+SyncModuleLoadScope::~SyncModuleLoadScope() {
+  auto* state = ModuleLoaderStateFor(isolate_);
+  if (state != nullptr && --state->syncLoadDepth == 0) {
+    ReleaseParkedWalks(isolate_, *state);
+  }
 }
 
 bool RunModuleGraphLoadPumped(v8::Isolate* isolate, v8::Local<v8::Context> context,
@@ -2880,22 +2910,9 @@ bool RunModuleGraphLoadPumped(v8::Isolate* isolate, v8::Local<v8::Context> conte
   // has given up on it.
   const CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + timeoutSeconds;
   auto done = std::make_shared<bool>(false);
-  struct PumpedWaitScope {
-    explicit PumpedWaitScope(v8::Isolate* isolate) : isolate(isolate) {
-      if (auto* state = ModuleLoaderStateFor(isolate)) {
-        state->pumpedWaitDepth++;
-      }
-    }
-    ~PumpedWaitScope() {
-      auto* state = ModuleLoaderStateFor(isolate);
-      if (state != nullptr && --state->pumpedWaitDepth == 0) {
-        ReleaseParkedWalks(isolate, *state);
-      }
-    }
-    v8::Isolate* isolate;
-  } pumpedWaitScope(isolate);
+  SyncModuleLoadScope syncLoad(isolate);
   const std::shared_ptr<AsyncGraphLoad> load =
-      BeginModuleGraphLoad(isolate, context, root, deadline, /*pumped=*/true,
+      BeginModuleGraphLoad(isolate, context, root, deadline,
                            [done](bool /*ok*/, const std::string& /*errorMessage*/,
                                   v8::Local<v8::Context>) { *done = true; });
   auto* moduleState = ModuleLoaderStateFor(isolate);
@@ -3766,11 +3783,11 @@ static void SettleFileDynamicImport(v8::Isolate* isolate, v8::Local<v8::Context>
       }
     }
 
-    // A kEvaluating module (TLA in flight, or a cycle re-entry) falls through
-    // deliberately: Evaluate() on an already-evaluating module returns its
-    // existing top-level capability promise, so the TLA chain below coalesces
-    // this import with the in-flight evaluation.
-    if (module->GetStatus() != v8::Module::kEvaluated) {
+    // Evaluate() even when V8 reports kEvaluated: a module whose top-level
+    // await is still pending reports that too, and Evaluate() hands back its
+    // existing top-level capability, so this import settles with the
+    // in-flight evaluation rather than ahead of it.
+    {
       v8::Local<v8::Value> evalResult;
       if (!module->Evaluate(context).ToLocal(&evalResult)) {
         TNS_DEBUG(Esm, "[dyn-import] ✗ evaluation failed %s", normalizedSpec.c_str());

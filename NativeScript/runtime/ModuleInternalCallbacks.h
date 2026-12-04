@@ -189,6 +189,21 @@ void StartModuleGraphLoad(
                        v8::Local<v8::Context> context)>
         onComplete);
 
+// Held across a synchronous module load (require() of an ES module, a boot or
+// Worker entry), including its evaluation. Graph walks started before the
+// outermost scope opened neither continue nor evaluate inside it; they resume
+// as event-loop tasks once it closes. Isolate thread only.
+class SyncModuleLoadScope {
+ public:
+  explicit SyncModuleLoadScope(v8::Isolate* isolate);
+  ~SyncModuleLoadScope();
+  SyncModuleLoadScope(const SyncModuleLoadScope&) = delete;
+  SyncModuleLoadScope& operator=(const SyncModuleLoadScope&) = delete;
+
+ private:
+  v8::Isolate* isolate_;
+};
+
 // Synchronous wrapper for callers that need the graph ready before
 // continuing: starts the walk, then pumps the current thread's runloop until
 // it settles or `timeoutSeconds` elapses. A graph with no http(s) edges

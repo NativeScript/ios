@@ -89,6 +89,46 @@ describe("Large file modules", function () {
         return name + String((error && error.message) || error);
     }
 
+    function modifiedSeconds(path) {
+        var attributes = fileManager.attributesOfItemAtPathError(path, null);
+        // NSDate arrives as a JS Date.
+        var date = attributes && attributes.objectForKey("NSFileModificationDate");
+        return date ? Math.floor(date.getTime() / 1000) : -1;
+    }
+
+    // Resolves once a code cache stamped with `path`'s current modification
+    // time exists, the one the runtime treats as fresh.
+    function freshCodeCache(path) {
+        var deadline = Date.now() + 5000;
+        return new Promise(function (resolve, reject) {
+            (function poll() {
+                var source = modifiedSeconds(path);
+                if (codeCacheEntries(path).some(function (entry) {
+                        return modifiedSeconds(entry) === source;
+                    })) {
+                    resolve();
+                } else if (Date.now() > deadline) {
+                    reject(new Error("no fresh code cache for " + path));
+                } else {
+                    setTimeout(poll, 100);
+                }
+            })();
+        });
+    }
+
+    // How many requests the XCTest module server has received for `target`,
+    // read synchronously so the JS thread does not yield.
+    function serverRequestCount(origin, target) {
+        var url = NSURL.URLWithString(origin + "/esm/request-stats.json?target=" +
+                                      encodeURIComponent(target));
+        var data = NSData.dataWithContentsOfURL(url);
+        if (!data) {
+            return 0;
+        }
+        return JSON.parse(String(NSString.alloc().initWithDataEncoding(data, NSUTF8StringEncoding)))
+            .count;
+    }
+
     function hostOrigin() {
         try {
             var reportUrl = NSProcessInfo.processInfo.environment.objectForKey("REPORT_BASEURL");
@@ -292,6 +332,42 @@ describe("Large file modules", function () {
         });
     });
 
+    it("does not evaluate an earlier import() while a pumping require() awaits", function (done) {
+        var nsModule = require("ns:module");
+        if (typeof nsModule.createPumpingRequire !== "function") {
+            pending("createPumpingRequire is not available in this build");
+            done();
+            return;
+        }
+        var earlier = writeBig("pumping-earlier", "file-pumping-earlier", LINES);
+        writeBig("pumping-child", "file-pumping-child", LINES);
+        writeModule("pumping-parent",
+                    "const child = await import(\"./pumping-child.mjs\");\n" +
+                    "export const id = child.id;\n" +
+                    "export const total = child.total;\n" +
+                    "export const count = child.count;\n");
+        __ns__setTimeout(function () {
+            var loading;
+            try {
+                loading = import(earlier.spec);
+                // Holds the JS thread while the earlier load compiles, so its
+                // completion is queued when require() starts pumping.
+                var until = performance.now() + 300;
+                while (performance.now() < until) {}
+                var mod = nsModule.createPumpingRequire(fixtureDir + "/anything.js")(
+                    "./pumping-parent.mjs");
+                expectWholeBody(mod, "file-pumping-child", LINES);
+                expect(evaluations("file-pumping-earlier")).toBeUndefined();
+            } catch (e) {
+                expect("threw: " + formatError(e)).toBe("no exception");
+            }
+            loading.then(function (mod) {
+                expectWholeBody(mod, "file-pumping-earlier", LINES);
+                done();
+            }).catch(failWith(done));
+        }, 0);
+    });
+
     it("does not evaluate a pending import() inside a require() of another module",
        function (done) {
         var imported = writeBig("pending-import", "file-pending-import", LINES);
@@ -313,11 +389,16 @@ describe("Large file modules", function () {
             pending("needs the Debug build's HTTP loader and the XCTest module server");
         }
         var k = "file-pending-http-" + runId;
+        var target = "/esm/big.mjs?k=" + k + "&lines=10";
         var requiredModule = writeBig("pending-http-require", "file-pending-http-require", LINES);
-        var loading = import(origin + "/esm/big.mjs?k=" + k + "&lines=10");
-        // Holds the JS thread until the response has landed, so its completion
-        // is already queued when require() starts waiting.
-        var until = performance.now() + 1000;
+        var loading = import(origin + target);
+        // Holds the JS thread until the server has answered, plus a margin for
+        // the response to arrive, so its completion is already queued when
+        // require() starts waiting.
+        var deadline = performance.now() + 5000;
+        while (serverRequestCount(origin, target) === 0 && performance.now() < deadline) {}
+        expect(serverRequestCount(origin, target)).toBe(1);
+        var until = performance.now() + 250;
         while (performance.now() < until) {}
         var required = require(requiredModule.path);
         expectWholeBody(required, "file-pending-http-require", LINES);
@@ -347,6 +428,24 @@ describe("Large file modules", function () {
             }).catch(failWith(done));
     });
 
+    it("settles concurrent imports of a module after its top-level await", function (done) {
+        writeModule("tla-shared", bigModule("file-tla-shared", LINES).body +
+                    "await new Promise(function (resolve) { setTimeout(resolve, 50); });\n" +
+                    "export const settled = true;\n");
+        var spec = fixtureSpec + "/tla-shared.mjs";
+        // Reads the export as each import settles: one that settles early sees
+        // it in its temporal dead zone.
+        function settledExport() {
+            return import(spec).then(function (mod) {
+                return mod.settled;
+            });
+        }
+        Promise.all([settledExport(), settledExport()]).then(function (values) {
+            expect(values).toEqual([true, true]);
+            done();
+        }).catch(failWith(done));
+    });
+
     it("rejects a syntax error with the text a small module produces", function (done) {
         var small = writeBig("syntax-small", "file-syntax-small", 0, { error: true });
         var large = writeBig("syntax-large", "file-syntax-large", LINES, { error: true });
@@ -367,7 +466,8 @@ describe("Large file modules", function () {
     // Large enough that, outside the development flavor, the third load
     // consumes the code cache the second one left, on a background thread.
     it("loads an edited file's new source under a new query", function (done) {
-        var spec = writeBig("edited", "file-edited-1", CONSUME_LINES).spec;
+        var module = writeBig("edited", "file-edited-1", CONSUME_LINES);
+        var spec = module.spec;
         import(spec + "?v=1").then(function (mod) {
             expectWholeBody(mod, "file-edited-1", CONSUME_LINES);
             // Past the code cache's quiet period, so a cache of the first
@@ -380,7 +480,7 @@ describe("Large file modules", function () {
             return import(spec + "?v=2");
         }).then(function (mod) {
             expectWholeBody(mod, "file-edited-2", CONSUME_LINES + 7);
-            return delay(1500);
+            return isDebugBuild ? undefined : freshCodeCache(module.path);
         }).then(function () {
             return import(spec + "?v=3");
         }).then(function (mod) {
@@ -481,6 +581,7 @@ describe("Large file modules", function () {
                 if (msg.data === "loading") {
                     setTimeout(next, step * STEP_MS);
                 } else {
+                    expect(String(msg.data)).toMatch(/^ok:file-terminated:/);
                     next();
                 }
             };
