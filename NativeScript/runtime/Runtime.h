@@ -12,6 +12,7 @@
 #include "ModuleInternal.h"
 #include "SpinLock.h"
 #include "libplatform/libplatform.h"
+#include "ns/IsolateStateBag.h"
 
 // Declared rather than included: js_native_api_types.h pins NAPI_VERSION for
 // the whole translation unit, and Runtime.h reaches nearly all of them.
@@ -57,6 +58,12 @@ class Runtime {
    * entries run only on the runtime's home thread.
    */
   inline std::shared_ptr<EventLoop> GetEventLoop() const { return eventLoop_; }
+
+  // The runtime-common core's per-isolate state. Live through all of ~Runtime;
+  // closed as its last step under the Locker, while the isolate is alive.
+  inline nativescript::common::IsolateStateBag* StateBag() {
+    return &stateBag_;
+  }
 
   // Runs `moduleName` as an entry module; throws NativeScriptException on
   // failure (see ModuleInternal::RunModule).
@@ -182,6 +189,7 @@ class Runtime {
   CFRunLoopRef runtimeLoop_;
   pthread_t runtimeThread_;
   std::shared_ptr<EventLoop> eventLoop_;
+  nativescript::common::IsolateStateBag stateBag_;
   // Drains unhandled promise rejections once per runloop turn
   // (kCFRunLoopBeforeWaiting). Torn down before isolate disposal in ~Runtime.
   CFRunLoopObserverRef rejectionObserver_ = nullptr;

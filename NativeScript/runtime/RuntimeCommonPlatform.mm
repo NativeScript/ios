@@ -3,6 +3,8 @@
 // ns/Platform.h declares a function named Log, which Helpers.h defines as a
 // macro, so the core headers come before Helpers.h and the definition below
 // names it in parentheses.
+#include "ns/AppFiles.h"
+#include "ns/IsolateState.h"
 #include "ns/LoaderConfig.h"
 #include "ns/Loop.h"
 #include "ns/Platform.h"
@@ -11,8 +13,14 @@
 #include "ns/http/ModuleTransport.h"
 
 #import <Foundation/Foundation.h>
+#include <fcntl.h>
 #include <pthread/qos.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
+#include <cerrno>
+#include <cstdio>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -74,6 +82,54 @@ std::shared_ptr<Loop> LoopFor(v8::Isolate* isolate) {
 }
 
 bool IsRuntimeAlive(v8::Isolate* isolate) { return tns::Runtime::GetRuntime(isolate) != nullptr; }
+
+IsolateStateBag* StateBag(v8::Isolate* isolate) {
+  tns::Runtime* runtime = tns::Runtime::GetRuntime(isolate);
+  return runtime != nullptr ? runtime->StateBag() : nullptr;
+}
+
+std::optional<FileInfo> Stat(std::string_view logicalPath) {
+  const std::string path(logicalPath);
+  struct stat st;
+  if (stat(path.c_str(), &st) != 0) {
+    return std::nullopt;
+  }
+  FileInfo info;
+  info.isFile = S_ISREG(st.st_mode);
+  info.size = static_cast<uint64_t>(st.st_size);
+  char token[48];
+  snprintf(token, sizeof(token), "%lld.%09ld", static_cast<long long>(st.st_mtimespec.tv_sec),
+           static_cast<long>(st.st_mtimespec.tv_nsec));
+  info.freshnessToken = token;
+  return info;
+}
+
+bool ReadFile(std::string_view logicalPath, std::string& out) {
+  const std::string path(logicalPath);
+  int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return false;
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    close(fd);
+    return false;
+  }
+  out.resize(static_cast<size_t>(st.st_size));
+  size_t done = 0;
+  while (done < out.size()) {
+    const ssize_t got = read(fd, out.data() + done, out.size() - done);
+    if (got < 0 && errno == EINTR) {
+      continue;
+    }
+    if (got <= 0) {
+      break;
+    }
+    done += static_cast<size_t>(got);
+  }
+  close(fd);
+  return done == out.size();
+}
 
 v8::Local<v8::Context> MainContext(v8::Isolate* isolate) {
   return tns::Caches::Get(isolate)->GetContext();
@@ -144,7 +200,9 @@ void RefreshLoaderConfig() {
   config.codeCacheEnabled = !RuntimeConfig.IsDebug;
   @autoreleasepool {
     NSArray* caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
-    config.codeCacheDir = caches.count > 0 ? [caches[0] UTF8String] : "";
+    NSString* cachesDir = caches.count > 0 ? caches[0] : nil;
+    NSString* codeCacheDir = [cachesDir stringByAppendingPathComponent:@"NativeScript/CodeCache"];
+    config.codeCacheDir = codeCacheDir != nil ? [codeCacheDir UTF8String] : "";
   }
   config.v8Flags = Runtime::V8Flags();
 }

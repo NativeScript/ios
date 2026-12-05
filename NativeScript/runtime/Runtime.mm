@@ -298,6 +298,7 @@ Runtime::~Runtime() {
   if (!initialized_) {
     // Never published: no other thread can know this isolate, and it holds no
     // caches, gate or wrappers.
+    stateBag_.Close();
     isolate_->Dispose();
     NativeScriptPlatform::Instance()->IsolateDisposed(isolate_, eventLoop_);
     currentRuntime_ = nullptr;
@@ -381,6 +382,7 @@ Runtime::~Runtime() {
       Caches::Workers->Remove(this->workerId_);
     }
     Caches::Remove(this->isolate_);
+    stateBag_.Close();
 
     this->isolate_->SetData(Constants::RUNTIME_SLOT, nullptr);
 
