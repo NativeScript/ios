@@ -2908,6 +2908,9 @@ SyncModuleLoadScope::~SyncModuleLoadScope() {
 
 bool RunModuleGraphLoadPumped(v8::Isolate* isolate, v8::Local<v8::Context> context,
                               const ModuleGraphRoot& root, double timeoutSeconds) {
+  using nativescript::common::PumpMode;
+  using nativescript::common::PumpResult;
+
   if (timeoutSeconds <= 0.0) {
     timeoutSeconds = 60.0;
   }
@@ -2915,10 +2918,7 @@ bool RunModuleGraphLoadPumped(v8::Isolate* isolate, v8::Local<v8::Context> conte
   // issues: attempts clamp to the time remaining and retries stop once no
   // budget is left, so a fetch can never still be running after this wait
   // has given up on it.
-  const std::chrono::steady_clock::time_point deadline =
-      std::chrono::steady_clock::now() +
-      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-          std::chrono::duration<double>(timeoutSeconds));
+  const ModuleFetchDeadline deadline = nativescript::common::DeadlineAfterSeconds(timeoutSeconds);
   auto done = std::make_shared<bool>(false);
   SyncModuleLoadScope syncLoad(isolate);
   const std::shared_ptr<AsyncGraphLoad> load =
@@ -2930,58 +2930,50 @@ bool RunModuleGraphLoadPumped(v8::Isolate* isolate, v8::Local<v8::Context> conte
       moduleState != nullptr ? moduleState->fileJobSignal : nullptr;
 
   // Manual pump ("until either all is settled or UIApplicationMain is
-  // called"). Fetch completions are nestable v8 foreground tasks on the
-  // isolate's event loop, drained directly; the short RunInMode slice stays
-  // as the idle-wait and still services any other runloop-delivered work the
-  // walk indirectly depends on. If UIApplicationMain takes over later, its
-  // runloop services the remainder instead.
+  // called"). Fetch and file completions are nestable v8 foreground tasks on
+  // the isolate's event loop. With an HTTP fetch outstanding the walk takes
+  // runloop slices, which also service any other runloop-delivered work a
+  // fetch indirectly depends on. While only background file loads are
+  // outstanding it sleeps on their signal instead, which keeps timers, promise
+  // jobs and other event-loop work out of a synchronous require(); the wait is
+  // short because a background compile may be waiting on a GC it asked this
+  // thread for, which also arrives as a nestable task. A landed file can
+  // reveal HTTP edges, so the mode is chosen again whenever the other one's
+  // condition flips. If UIApplicationMain takes over later, its runloop
+  // services the remainder instead.
+  //
+  // Termination outranks completion: a walk that finished in the slice
+  // termination began must still report failure, since success sends the
+  // caller on to instantiate and evaluate the graph on an isolate V8 has been
+  // told to stop.
   Runtime* runtime = Runtime::GetRuntime(isolate);
   std::shared_ptr<EventLoop> eventLoop = runtime != nullptr ? runtime->GetEventLoop() : nullptr;
-  for (;;) {
-    // Termination outranks completion, which is why this precedes the `*done`
-    // test rather than sharing a loop condition with it. A walk that finished
-    // in the same slice termination began must still report failure: returning
-    // success sends the caller on to instantiate and evaluate the graph, which
-    // is more JS on an isolate V8 has been told to stop. No fetch completion
-    // can arrive after this point either, so the remaining budget would only be
-    // spent waiting for work that cannot come. The requested-flag is consulted
-    // too: V8 surfaces a termination only once it has materialized it, which
-    // takes JS this wait may never run.
-    if (isolate->IsExecutionTerminating() ||
-        (runtime != nullptr && runtime->IsTerminationRequested())) {
+  while (eventLoop != nullptr) {
+    PumpResult result;
+    if (load->pendingHttpFetches > 0 || fileJobSignal == nullptr) {
+      result = eventLoop->PumpUntil(
+          deadline,
+          [&]() { return *done || (fileJobSignal != nullptr && load->pendingHttpFetches == 0); },
+          PumpMode::kPlatformWork);
+    } else {
+      // Sampled before each drain, so a completion posted while the pump
+      // drains ends the next wait at once.
+      uint64_t seen = fileJobSignal->Generation();
+      result = eventLoop->PumpUntil(
+          deadline, [&]() { return *done || load->pendingHttpFetches > 0; },
+          PumpMode::kNestableOnly,
+          [&](int waitMs) {
+            fileJobSignal->WaitForChange(seen, std::chrono::milliseconds(waitMs));
+            seen = fileJobSignal->Generation();
+          });
+    }
+    if (result == PumpResult::kTerminated) {
       TNS_DEBUG(Esm, "[graph][pumped] execution terminating, abandoning wait for %s",
                 (root.http ? root.url : root.key).c_str());
       return false;
     }
-    if (*done) {
+    if (result == PumpResult::kDeadline || *done) {
       break;
-    }
-    if (std::chrono::steady_clock::now() >= deadline) {
-      break;
-    }
-    const uint64_t seen = fileJobSignal != nullptr ? fileJobSignal->Generation() : 0;
-    if (eventLoop != nullptr && load->pendingHttpFetches == 0) {
-      // Nothing the walk waits for needs a microtask, and running them here
-      // would run promise jobs inside a synchronous require().
-      v8::Isolate::SuppressMicrotaskExecutionScope noMicrotasks(isolate);
-      eventLoop->RunNestableV8Tasks();
-    } else if (eventLoop != nullptr) {
-      eventLoop->RunNestableV8Tasks();
-    }
-    if (*done) {
-      // Back to the loop head rather than breaking here: the termination check
-      // gets the last word on a completion the drain just produced.
-      continue;
-    }
-    if (load->pendingHttpFetches > 0 || fileJobSignal == nullptr || eventLoop == nullptr) {
-      CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
-    } else {
-      // Only background file loads are outstanding, and their completions
-      // are nestable V8 tasks: sleeping here instead of in the runloop keeps
-      // timers and other event-loop work out of a synchronous require(). The
-      // timeout bounds how long a background compile waits for a GC it asked
-      // this thread for, which also arrives as a nestable V8 task.
-      fileJobSignal->WaitForChange(seen, std::chrono::milliseconds(2));
     }
   }
   if (!*done) {

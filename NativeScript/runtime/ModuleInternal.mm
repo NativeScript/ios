@@ -22,6 +22,8 @@
 #include "ns/JsError.h"
 
 using namespace v8;
+using nativescript::common::PumpMode;
+using nativescript::common::PumpResult;
 
 namespace tns {
 
@@ -1363,41 +1365,21 @@ MaybeLocal<Promise> EvaluateModuleGraph(Isolate* isolate, Local<Context> context
   // An await whose resolution arrives as a v8 foreground task (e.g.
   // Atomics.waitAsync, streaming compilation) never settles from
   // checkpoints alone; JS frames are on the stack, so like the inspector
-  // pause loops only nestable tasks may run here.
+  // pause loops only nestable tasks may run here, unless the caller opted
+  // into runloop slices.
   Runtime* runtime = Runtime::GetRuntime(isolate);
   std::shared_ptr<EventLoop> eventLoop = runtime != nullptr ? runtime->GetEventLoop() : nullptr;
-
-  auto pumpAsyncProgress = [&]() {
-    if (eventLoop != nullptr) {
-      eventLoop->RunNestableV8Tasks();
-    }
-    isolate->PerformMicrotaskCheckpoint();
-    if (options.pumpRunLoop) {
-      @autoreleasepool {
-        NSRunLoop* runLoop =
-            [NSThread isMainThread] ? [NSRunLoop mainRunLoop] : [NSRunLoop currentRunLoop];
-        NSDate* sliceDeadline = [NSDate dateWithTimeIntervalSinceNow:0.01];
-        [runLoop runMode:NSDefaultRunLoopMode beforeDate:sliceDeadline];
-      }
-      isolate->PerformMicrotaskCheckpoint();
-    }
-  };
-
-  NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:options.deadlineSeconds];
-  bool settled = false;
 
   // Termination outranks a settled result and a timeout alike. Handing back a
   // namespace would send the caller on to run more JS — enabling a queue,
   // draining messages — on an isolate V8 has already been told to stop, and
   // reporting a timeout would name a reason that is not the real one.
   //
-  // Three signals are consulted: V8 only reports a termination it has already
-  // materialized, which needs JS to run, and a graph parked on a promise
-  // nothing settles never gives it any; one that materialized inside a
-  // checkpoint lands in promiseTc. Message-only exception: building a V8
-  // error on a terminating isolate is not allowed.
-  auto throwIfTerminating = [&]() {
-    if (!promiseTc.HasTerminated() && !isolate->IsExecutionTerminating() &&
+  // Besides the pump's verdict, a termination that materialized inside a
+  // checkpoint lands in promiseTc, which the pump cannot see. Message-only
+  // exception: building a V8 error on a terminating isolate is not allowed.
+  auto throwIfTerminating = [&](bool pumpTerminated) {
+    if (!pumpTerminated && !promiseTc.HasTerminated() && !isolate->IsExecutionTerminating() &&
         (runtime == nullptr || !runtime->IsTerminationRequested())) {
       return;
     }
@@ -1413,38 +1395,34 @@ MaybeLocal<Promise> EvaluateModuleGraph(Isolate* isolate, Local<Context> context
                                 canonicalPath);
   };
 
-  // State is checked before the first pump: a synchronous graph's
-  // evaluation promise is already settled when Evaluate() returns, so it
-  // exits here without paying for a runloop slice.
-  while (!promiseTc.HasCaught()) {
-    throwIfTerminating();
+  // Probed before the first slice: a synchronous graph's evaluation promise is
+  // already settled when Evaluate() returns, so it costs no slice. Anything
+  // promiseTc catches ends the wait as well.
+  auto settledOrCaught = [&]() {
+    return promiseTc.HasCaught() || promise->State() != Promise::kPending;
+  };
+  PumpResult pumpResult;
+  if (eventLoop != nullptr) {
+    pumpResult = eventLoop->PumpUntil(
+        nativescript::common::DeadlineAfterSeconds(options.deadlineSeconds), settledOrCaught,
+        options.pumpRunLoop ? PumpMode::kPlatformWork : PumpMode::kV8Tasks);
+  } else {
+    pumpResult = settledOrCaught() ? PumpResult::kSettled : PumpResult::kDeadline;
+  }
+  throwIfTerminating(pumpResult == PumpResult::kTerminated);
 
+  if (!promiseTc.HasCaught()) {
     Promise::PromiseState state = promise->State();
-    if (state != Promise::kPending) {
-      settled = true;
-      if (state == Promise::kRejected) {
-        ThrowModuleEvaluationRejection(isolate, promise, promiseTc, canonicalPath);
-      }
+    if (state == Promise::kRejected) {
+      ThrowModuleEvaluationRejection(isolate, promise, promiseTc, canonicalPath);
+    }
+    if (state == Promise::kFulfilled) {
       LogEsmPhase(canonicalPath, "evaluate", "promise-resolved");
-      break;
-    }
-
-    if ([deadline timeIntervalSinceNow] <= 0) {
-      break;
-    }
-
-    pumpAsyncProgress();
-    if (!options.pumpRunLoop) {
-      usleep(1000);  // 1ms delay for non-HTTP top-level await polling
+      return MaybeLocal<Promise>();
     }
   }
 
-  // The loop leaves through its condition when a pump materializes the
-  // termination, and through the deadline when the request arrived during the
-  // final slice.
-  throwIfTerminating();
-
-  if (!settled && promise->State() == Promise::kPending) {
+  if (promise->State() == Promise::kPending) {
     LogEsmPhase(canonicalPath, "evaluate", "promise-timeout");
     if (options.timeoutBehavior == ModuleEvaluationOptions::TimeoutBehavior::kThrow) {
       RemoveModuleFromRegistry(isolate, canonicalPath);
@@ -1467,14 +1445,15 @@ MaybeLocal<Promise> EvaluateModuleGraph(Isolate* isolate, Local<Context> context
   return MaybeLocal<Promise>();
 }
 
-// A pumped graph walk bails on a termination request but reports nothing;
-// what follows it would compile, fetch synchronously or evaluate on an
-// isolate that must not run anything more.
+// A pumped graph walk bails on a termination request (or a stopped loop) but
+// reports nothing; what follows it would compile, fetch synchronously or
+// evaluate on an isolate that must not run anything more.
 static void ThrowIfLoadInterruptedByTermination(Isolate* isolate,
                                                 const std::string& canonicalPath) {
   Runtime* runtime = Runtime::GetRuntime(isolate);
   if (!isolate->IsExecutionTerminating() &&
-      (runtime == nullptr || !runtime->IsTerminationRequested())) {
+      (runtime == nullptr ||
+       (!runtime->IsTerminationRequested() && !runtime->GetEventLoop()->IsStopped()))) {
     return;
   }
   LogEsmPhase(canonicalPath, "load", "terminated");

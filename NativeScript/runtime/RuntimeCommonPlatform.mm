@@ -4,6 +4,7 @@
 // macro, so the core headers come before Helpers.h and the definition below
 // names it in parentheses.
 #include "ns/LoaderConfig.h"
+#include "ns/Loop.h"
 #include "ns/Platform.h"
 #include "ns/RuntimeAccess.h"
 #include "ns/Thread.h"
@@ -19,6 +20,7 @@
 #include "Helpers.h"
 #include "HttpLoader.h"
 #include "ModuleUrl.h"
+#include "NativeScriptPlatform.h"
 #include "Runtime.h"
 #include "RuntimeConfig.h"
 
@@ -64,6 +66,11 @@ void RunJob(const std::function<void()>& job) {
   @autoreleasepool {
     job();
   }
+}
+
+std::shared_ptr<Loop> LoopFor(v8::Isolate* isolate) {
+  tns::NativeScriptPlatform* platform = tns::NativeScriptPlatform::Instance();
+  return platform != nullptr ? platform->LookupEventLoop(isolate) : nullptr;
 }
 
 bool IsRuntimeAlive(v8::Isolate* isolate) { return tns::Runtime::GetRuntime(isolate) != nullptr; }
