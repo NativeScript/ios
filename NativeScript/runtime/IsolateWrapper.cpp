@@ -23,7 +23,7 @@ bool IsolateWrapper::IsValid() const {
     return false;
   }
   std::shared_ptr<Caches> cache = GetCache();
-  return cache->IsValid() && cache->getGateId() == gateId_;
+  return !cache->IsTearingDown() && cache->getGateId() == gateId_;
 }
 
 namespace IsolateGates {

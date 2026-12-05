@@ -133,8 +133,8 @@ class WrapperLifetime {
   static void Forget(v8::Isolate* isolate, ObjectWeakCallbackState* state);
 
   // Teardown, before the registration walk: releases what the queue still
-  // holds. The isolate is already invalidated and its event loop stopped, so
-  // this releases inline on the tearing-down thread.
+  // holds. Teardown has already begun and the event loop stopped, so this
+  // releases inline on the tearing-down thread.
   static void DrainForTeardown(v8::Isolate* isolate);
 
   // Teardown: called before DisposeValue releases an adopted wrapper's object,

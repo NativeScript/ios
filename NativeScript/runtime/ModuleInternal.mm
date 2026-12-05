@@ -2104,7 +2104,7 @@ ScriptCacheQueue* ScriptCacheQueueFor(Isolate* isolate) {
 
 void QueuePendingScriptCache(Isolate* isolate, PendingScriptCache entry,
                              ModuleInternal::ScriptCacheKind kind) {
-  if (RuntimeConfig.IsDebug) {
+  if (RuntimeConfig.IsDebug || Caches::IsTearingDown(isolate)) {
     return;
   }
   auto* queue = ScriptCacheQueueFor(isolate);

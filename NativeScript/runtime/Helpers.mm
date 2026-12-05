@@ -689,7 +689,6 @@ void tns::InitReleasedMarkers(Isolate* isolate) {
 
 void tns::MarkReleased(Isolate* isolate, const Local<Object>& obj, ReleasedReason reason) {
   Local<Value> target = tns::UnwrapProxy(obj);
-  // Read without the validity check: teardown marks after InvalidateIsolate.
   ReleasedMarkers* markers = Caches::ExistingStateFor<ReleasedMarkers>(isolate);
   int index = static_cast<int>(reason) - 1;
   if (markers != nullptr && index >= 0 && index < kReleasedReasonCount &&

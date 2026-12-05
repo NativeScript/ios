@@ -456,7 +456,7 @@ void EventLoop::RunEntry(Entry& entry) {
     isolate_->PerformMicrotaskCheckpoint();
   };
   auto cache = Caches::Get(isolate_);
-  if (cache != nullptr && cache->IsValid() && cache->HasContext()) {
+  if (cache != nullptr && !cache->IsTearingDown() && cache->HasContext()) {
     Context::Scope context_scope(cache->GetContext());
     run();
   } else {

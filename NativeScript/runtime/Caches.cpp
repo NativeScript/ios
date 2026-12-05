@@ -12,7 +12,7 @@ namespace tns {
 Caches::Caches(Isolate* isolate, const int& isolateId)
     : PromiseRejections(std::make_unique<PromiseRejectionTracker>(isolate)),
       isolate_(isolate),
-      isolateId_(isolateId),
+      tearingDown_(isolateId == -1),
       gateId_(isolateId) {}
 
 Caches::~Caches() {

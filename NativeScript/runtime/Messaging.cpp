@@ -42,15 +42,18 @@ struct MessagingState {
   Global<Private> uncloneableBrand;
 };
 
-// The isolate's Caches is invalidated long before ~Runtime reaches the point
-// where ports must be force-closed, and Caches::StateFor answers null from
-// then on. This registry is the teardown sweep's way back to the state.
+// State() refuses from the start of teardown, long before ~Runtime reaches the
+// point where ports must be force-closed. This registry is the teardown
+// sweep's way back to the state.
 std::mutex g_statesMutex;
 std::unordered_map<Isolate*, MessagingState*> g_states;
 
-// Null once the isolate's Caches has been invalidated — callers bail rather
-// than recreate state that would never be destroyed.
+// Null once teardown has begun: no port is created, delivered to or tracked
+// from then on, so the ports CloseAllPorts orphans are all there will be.
 MessagingState* State(Isolate* isolate) {
+  if (Caches::IsTearingDown(isolate)) {
+    return nullptr;
+  }
   MessagingState* state = Caches::StateFor<MessagingState>(isolate);
   if (state == nullptr || state->isolate != nullptr) {
     return state;
@@ -547,7 +550,7 @@ void NativeMessagePort::Close() {
 void NativeMessagePort::EmitClose(Local<Object> wrapper) {
   Isolate* isolate = this->isolateWrapper_.Isolate();
   std::shared_ptr<Caches> cache = Caches::Get(isolate);
-  if (cache == nullptr || !cache->IsValid() || !cache->HasContext()) {
+  if (cache == nullptr || cache->IsTearingDown() || !cache->HasContext()) {
     return;
   }
   Local<Context> context = cache->GetContext();
@@ -649,7 +652,7 @@ void NativeMessagePort::Drain() {
   }
   Isolate* isolate = this->isolateWrapper_.Isolate();
   std::shared_ptr<Caches> cache = Caches::Get(isolate);
-  if (cache == nullptr || !cache->IsValid() || !cache->HasContext()) {
+  if (cache == nullptr || cache->IsTearingDown() || !cache->HasContext()) {
     return;
   }
   HandleScope handleScope(isolate);
