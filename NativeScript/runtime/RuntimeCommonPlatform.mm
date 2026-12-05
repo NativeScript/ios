@@ -13,6 +13,7 @@
 #include "ns/http/ModuleTransport.h"
 
 #import <Foundation/Foundation.h>
+#include <TargetConditionals.h>
 #include <fcntl.h>
 #include <pthread/qos.h>
 #include <sys/stat.h>
@@ -260,6 +261,17 @@ void DeleteLegacyCodeCachesOnce(NSString* cachesDir, NSString* codeCacheDir) {
   });
 }
 
+// A Mac Catalyst app outside the App Sandbox gets the user's ~/Library/Caches,
+// which every such app shares; a sandboxed one gets its container's, and iOS
+// always gives each app its own.
+bool IsSharedCachesDirectory(NSString* cachesDir) {
+#if TARGET_OS_MACCATALYST
+  return [cachesDir rangeOfString:@"/Library/Containers/"].location == NSNotFound;
+#else
+  return false;
+#endif
+}
+
 void StartBackgroundObserver() {
   static std::once_flag once;
   std::call_once(once, []() {
@@ -285,9 +297,23 @@ void RefreshLoaderConfig() {
   @autoreleasepool {
     NSArray* caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
     NSString* cachesDir = caches.count > 0 ? caches[0] : nil;
-    NSString* codeCacheDir = [cachesDir stringByAppendingPathComponent:@"NativeScript/CodeCache"];
+    const bool sharedCaches = cachesDir != nil && IsSharedCachesDirectory(cachesDir);
+    NSString* appCachesDir = cachesDir;
+    if (sharedCaches) {
+      // The macOS convention for an app's files in the shared directory.
+      NSString* bundleId = [[NSBundle mainBundle] bundleIdentifier];
+      appCachesDir = [cachesDir
+          stringByAppendingPathComponent:bundleId != nil
+                                             ? bundleId
+                                             : [[NSProcessInfo processInfo] processName]];
+    }
+    NSString* codeCacheDir =
+        [appCachesDir stringByAppendingPathComponent:@"NativeScript/CodeCache"];
     config.codeCacheDir = codeCacheDir != nil ? [codeCacheDir UTF8String] : "";
-    DeleteLegacyCodeCachesOnce(cachesDir, codeCacheDir);
+    // The top level of a shared Caches holds other apps' files too.
+    if (!sharedCaches) {
+      DeleteLegacyCodeCachesOnce(cachesDir, codeCacheDir);
+    }
   }
   config.v8Flags = Runtime::V8Flags();
   StartBackgroundObserver();
