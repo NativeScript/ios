@@ -956,9 +956,8 @@ Local<Value> ModuleInternal::LoadScript(Isolate* isolate, const std::string& pat
 Local<Script> ModuleInternal::LoadClassicScript(Isolate* isolate, const std::string& path) {
   std::string canonicalPath = NormalizePath(path);
 
-  // Ensure the resolved path maps to an actual regular file before attempting
-  // to read/compile it.  This prevents `ReadModule` from aborting the process
-  // when given a directory or non-existent path.
+  // A directory or missing path must report "Cannot find module", not the
+  // read failure ReadModule would raise for it.
   struct stat st;
   if (stat(canonicalPath.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
     throw NativeScriptException("Cannot find module " + canonicalPath);
