@@ -425,8 +425,12 @@ struct ModuleLoaderState {
 };
 
 // This isolate's loader state, or null once teardown has begun — callers must
-// bail, not recreate state.
+// bail: QuiesceModuleLoadsForIsolate kills only the loads that exist when it
+// runs, so none may start after it.
 ModuleLoaderState* ModuleLoaderStateFor(v8::Isolate* isolate) {
+  if (Caches::IsTearingDown(isolate)) {
+    return nullptr;
+  }
   return Caches::StateFor<ModuleLoaderState>(isolate);
 }
 
@@ -1691,7 +1695,7 @@ bool HasPendingAsyncModuleGraphWork() {
 // load's shared_ptr past teardown, so the slot destructor alone cannot cover
 // these. Called from QuiesceModuleLoadsForIsolate.
 static void KillAsyncGraphLoadsForIsolate(v8::Isolate* isolate) {
-  // Runtime invalidates the Caches before quiescing, so StateFor would be null.
+  // Teardown has begun, so ModuleLoaderStateFor would be null.
   auto* state = Caches::ExistingStateFor<ModuleLoaderState>(isolate);
   if (state == nullptr) {
     return;
@@ -3556,8 +3560,7 @@ v8::MaybeLocal<v8::Module> ResolveModuleCallback(v8::Local<v8::Context> context,
       return LoadHttpModuleForUrl(isolate, context, resolution.url);
     case ModuleResolution::Kind::kBlob:
     case ModuleResolution::Kind::kUnresolved: {
-      // Surfaced as an exception rather than left to ReadModule(), which would
-      // abort the process trying to open a directory.
+      // There is no file to read: report what failed to resolve.
       isolate->ThrowException(
           v8::Exception::Error(tns::ToV8String(isolate, UnresolvedModuleMessage(resolution))));
       return v8::MaybeLocal<v8::Module>();

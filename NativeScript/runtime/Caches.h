@@ -1,6 +1,7 @@
 #ifndef Caches_h
 #define Caches_h
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -102,9 +103,10 @@ class Caches {
   // across runtimes tearing down on their own threads). The first call
   // default-constructs T; it is destroyed with this Caches, under the teardown
   // Locker while the isolate is still alive, so T may hold v8::Persistent
-  // members. Returns null once teardown has begun (InvalidateIsolate) or the
-  // isolate's Caches is gone — callers must bail, not recreate state. Access
-  // from the isolate's thread only, like every other member.
+  // members. Live, and created on demand, through the whole teardown until
+  // Caches::Remove; null only once the isolate's Caches is gone. A caller that
+  // must not start new work during teardown checks IsTearingDown itself.
+  // Access from the isolate's thread only, like every other member.
   template <typename T>
   static T* StateFor(v8::Isolate* isolate) {
     auto raw = isolate->GetData(0);
@@ -112,15 +114,11 @@ class Caches {
       return nullptr;
     }
     Caches* cache = reinterpret_cast<std::shared_ptr<Caches>*>(raw)->get();
-    if (!cache->IsValid()) {
-      return nullptr;
-    }
     return cache->GetOrCreateState<T>();
   }
 
-  // The existing state, even after InvalidateIsolate, for a subsystem that
-  // must finish work its state still holds. Never creates, so a state made on
-  // the isolate's thread can be read from any thread holding the Locker.
+  // The existing state, or null. Never creates, so a state made on the
+  // isolate's thread can be read from any thread holding the Locker.
   template <typename T>
   static T* ExistingStateFor(v8::Isolate* isolate) {
     auto raw = isolate->GetData(0);
@@ -135,16 +133,31 @@ class Caches {
     return static_cast<T*>(cache->stateSlots_[index].get());
   }
 
-  inline int getIsolateId() { return isolateId_; }
-
-  // The id assigned at Init; unlike getIsolateId() it survives
-  // InvalidateIsolate, so it still names this isolate's gate during teardown.
-  // -1 for the stand-in Get() returns once the isolate's Caches is gone.
+  // The id assigned at Init; it names this isolate's gate for its whole life,
+  // teardown included. -1 for the stand-in Get() returns once the isolate's
+  // Caches is gone.
   inline int getGateId() const { return gateId_; }
 
-  inline void InvalidateIsolate() { isolateId_ = -1; }
-
-  inline bool IsValid() { return isolateId_ != -1; }
+  // Set at the start of ~Runtime: from then on nothing may start new work for
+  // this isolate (post tasks, build or adopt wrappers, register callbacks,
+  // dispatch events). Per-isolate state stays reachable meanwhile, so work
+  // already under way can finish. The stand-in Get() returns reads as tearing
+  // down. Read from any thread.
+  inline void BeginTeardown() {
+    tearingDown_.store(true, std::memory_order_release);
+  }
+  inline bool IsTearingDown() const {
+    return tearingDown_.load(std::memory_order_acquire);
+  }
+  // Also true once the isolate's Caches is gone.
+  static bool IsTearingDown(v8::Isolate* isolate) {
+    auto raw = isolate->GetData(0);
+    if (raw == nullptr) {
+      return true;
+    }
+    Caches* cache = reinterpret_cast<std::shared_ptr<Caches>*>(raw)->get();
+    return cache->IsTearingDown();
+  }
 
   void SetContext(v8::Local<v8::Context> context);
   v8::Local<v8::Context> GetContext();
@@ -336,7 +349,7 @@ class Caches {
   std::vector<StateSlot> stateSlots_;
   v8::Isolate* isolate_;
   std::shared_ptr<v8::Persistent<v8::Context>> context_;
-  int isolateId_;
+  std::atomic<bool> tearingDown_;
   const int gateId_;
 };
 

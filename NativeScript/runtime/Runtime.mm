@@ -326,7 +326,7 @@ Runtime::~Runtime() {
     Runtime::isolates_.erase(
         std::remove(Runtime::isolates_.begin(), Runtime::isolates_.end(), this->isolate_),
         Runtime::isolates_.end());
-    Caches::Get(isolate_)->InvalidateIsolate();
+    Caches::Get(isolate_)->BeginTeardown();
   }
   this->isolate_->TerminateExecution();
 
@@ -783,7 +783,7 @@ bool Runtime::IsAlive(const Isolate* isolate) {
   // created which could happen under some specific embedding scenarios
   if ((Isolate::TryGetCurrent() == isolate ||
        (currentRuntime_ != nullptr && currentRuntime_->GetIsolate() == isolate)) &&
-      Caches::Get((Isolate*)isolate)->IsValid()) {
+      !Caches::Get((Isolate*)isolate)->IsTearingDown()) {
     return true;
   }
   SpinLock lock(isolatesMutex_);

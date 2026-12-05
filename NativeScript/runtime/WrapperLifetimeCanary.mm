@@ -790,7 +790,7 @@ bool StateForWrite(Isolate* isolate, CanaryState* canaryState, Local<Object> hol
   if (canary->canaryRecord_ == nullptr ||
       canary->canaryRecord_->died.load(std::memory_order_acquire)) {
     // No new record once the isolate's teardown began.
-    if (Caches::StateFor<CanaryState>(isolate) == nullptr) {
+    if (Caches::IsTearingDown(isolate)) {
       return false;
     }
     std::shared_ptr<CanaryRegistry> registry = canaryState->registry;
@@ -1257,7 +1257,8 @@ Intercepted ForwardDescriptor(Local<v8::Name> property, const PropertyCallbackIn
 // collection queued: objects it released are gone by the time the sweep runs.
 // Only posts; the GC is no place to reset handles.
 void PostSweepAfterGC(Isolate* isolate, GCType, GCCallbackFlags) {
-  CanaryState* state = Caches::StateFor<CanaryState>(isolate);
+  CanaryState* state =
+      Caches::IsTearingDown(isolate) ? nullptr : Caches::StateFor<CanaryState>(isolate);
   if (state == nullptr) {
     return;
   }
