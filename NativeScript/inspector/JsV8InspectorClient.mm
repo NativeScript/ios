@@ -433,7 +433,7 @@ void JsV8InspectorClient::onFrontendDisconnected(uint64_t connectionId) {
   }
 
   // Its Network.setCacheDisabled lasts only as long as the connection.
-  tns::SetModuleHttpCacheDisabledByInspector(connectionId, false);
+  tns::SetModuleHttpCacheDisabledBy(connectionId, false);
 
   // Free the process-global trace controller for other frontends.
   {
@@ -520,15 +520,23 @@ void JsV8InspectorClient::onFrontendMessageReceived(uint64_t connectionId,
   // DispatchFrontendMessage answers it when there is none. Worker sessions
   // have no JS domain handlers, so they are answered here. A sessionId that
   // names no worker of this frontend changes nothing and is left to
-  // RouteToWorker's "Session not found".
+  // RouteToWorker's "Session not found". A clear that failed is answered here
+  // for every session, since the domain handler cannot tell.
   if ((method == "Network.setCacheDisabled" || method == "Network.clearBrowserCache") &&
       (sessionId.empty() || this->HasWorkerSession(connectionId, sessionId))) {
     const std::optional<bool> cacheDisabled = SetCacheDisabledParam(parsed);
     const bool valid = method == "Network.clearBrowserCache" || cacheDisabled.has_value();
     if (method == "Network.clearBrowserCache") {
-      tns::ClearModuleHttpCache();
+      const tns::CacheOpResult cleared = tns::ClearModuleHttpCache();
+      if (!cleared.ok) {
+        if (msgId >= 0) {
+          json error = {{"id", msgId}, {"error", {{"code", -32000}, {"message", cleared.error}}}};
+          this->SendRawToConnection(connectionId, WithSessionId(error, sessionId).dump());
+        }
+        return;
+      }
     } else if (valid) {
-      tns::SetModuleHttpCacheDisabledByInspector(connectionId, *cacheDisabled);
+      tns::SetModuleHttpCacheDisabledBy(connectionId, *cacheDisabled);
     }
     if (!sessionId.empty()) {
       if (msgId >= 0) {

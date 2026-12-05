@@ -1418,10 +1418,10 @@ struct AsyncGraphLoad {
   size_t fetchedCount = 0;
   size_t compiledCount = 0;
   uint64_t startUs = 0;
-  // Absolute CFAbsoluteTime bounding this load's fetch attempts and their
-  // retries — the same deadline the pumped wait enforces, so a bounded fetch
-  // can never outlive the wait pumping for it. 0 = unbounded.
-  CFAbsoluteTime fetchDeadline = 0;
+  // Bounds this load's fetch attempts and their retries — the same deadline
+  // the pumped wait enforces, so a bounded fetch can never outlive the wait
+  // pumping for it. nullopt = unbounded.
+  ModuleFetchDeadline fetchDeadline;
   std::atomic<bool> dead{false};  // set by isolate teardown (any thread)
   std::function<void(bool ok, const std::string& errorMessage, v8::Local<v8::Context> context)>
       onComplete;
@@ -2841,7 +2841,7 @@ static ModuleResolution ResolutionForRoot(const ModuleGraphRoot& root) {
 
 static std::shared_ptr<AsyncGraphLoad> BeginModuleGraphLoad(
     v8::Isolate* isolate, v8::Local<v8::Context> context, const ModuleGraphRoot& root,
-    double fetchDeadline,
+    ModuleFetchDeadline fetchDeadline,
     std::function<void(bool ok, const std::string& errorMessage, v8::Local<v8::Context> context)>
         onComplete) {
   const ModuleResolution rootResolution = ResolutionForRoot(root);
@@ -2878,7 +2878,7 @@ static std::shared_ptr<AsyncGraphLoad> BeginModuleGraphLoad(
 
 void StartModuleGraphLoad(
     v8::Isolate* isolate, v8::Local<v8::Context> context, const ModuleGraphRoot& root,
-    double fetchDeadline,
+    ModuleFetchDeadline fetchDeadline,
     std::function<void(bool ok, const std::string& errorMessage, v8::Local<v8::Context> context)>
         onComplete) {
   BeginModuleGraphLoad(isolate, context, root, fetchDeadline, std::move(onComplete));
@@ -2908,7 +2908,10 @@ bool RunModuleGraphLoadPumped(v8::Isolate* isolate, v8::Local<v8::Context> conte
   // issues: attempts clamp to the time remaining and retries stop once no
   // budget is left, so a fetch can never still be running after this wait
   // has given up on it.
-  const CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + timeoutSeconds;
+  const std::chrono::steady_clock::time_point deadline =
+      std::chrono::steady_clock::now() +
+      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+          std::chrono::duration<double>(timeoutSeconds));
   auto done = std::make_shared<bool>(false);
   SyncModuleLoadScope syncLoad(isolate);
   const std::shared_ptr<AsyncGraphLoad> load =
@@ -2946,7 +2949,7 @@ bool RunModuleGraphLoadPumped(v8::Isolate* isolate, v8::Local<v8::Context> conte
     if (*done) {
       break;
     }
-    if (CFAbsoluteTimeGetCurrent() >= deadline) {
+    if (std::chrono::steady_clock::now() >= deadline) {
       break;
     }
     const uint64_t seen = fileJobSignal != nullptr ? fileJobSignal->Generation() : 0;
@@ -4530,7 +4533,7 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
       // immediately — no synchronous fetch, no runloop pump.
       const std::string requestUrl = normalizedSpec;
       StartModuleGraphLoad(
-          isolate, context, ModuleGraphRoot::HttpUrl(requestUrl), /*fetchDeadline=*/0,
+          isolate, context, ModuleGraphRoot::HttpUrl(requestUrl), /*fetchDeadline=*/std::nullopt,
           [key, requestUrl, isolate](bool ok, const std::string& errorMessage,
                                      v8::Local<v8::Context> completionContext) {
             // JS thread; isolate entered and context scoped by the pipeline.
@@ -4559,7 +4562,10 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
     const uint64_t importId = moduleState->nextFileDynamicImportId++;
     moduleState->fileDynamicImports[importId].Reset(isolate, resolver);
     StartModuleGraphLoad(
-        isolate, context, root, CFAbsoluteTimeGetCurrent() + tns::kModuleEvaluateDeadlineSeconds,
+        isolate, context, root,
+        std::chrono::steady_clock::now() +
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(tns::kModuleEvaluateDeadlineSeconds)),
         [isolate, importId, resolution, normalizedSpec](bool ok, const std::string& errorMessage,
                                                         v8::Local<v8::Context> completionContext) {
           auto* state = ModuleLoaderStateFor(isolate);
@@ -4893,7 +4899,11 @@ void SetHttpCacheEnabledCallback(const v8::FunctionCallbackInfo<v8::Value>& info
 }
 
 void ClearHttpCacheCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
-  tns::ClearModuleHttpCache();
+  const tns::CacheOpResult cleared = tns::ClearModuleHttpCache();
+  if (!cleared.ok) {
+    v8::Isolate* isolate = info.GetIsolate();
+    isolate->ThrowException(v8::Exception::Error(tns::ToV8String(isolate, cleared.error)));
+  }
 }
 
 }  // namespace

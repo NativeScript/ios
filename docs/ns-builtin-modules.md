@@ -551,7 +551,7 @@ apply, worker teardown) belongs to whatever tooling drives it.
 | `invalidateModules(urls)` | Evicts the given URLs (canonicalized) from the module registry, so the next import of each requests it again. While the HTTP cache is on, that request goes through it, so the server's caching headers decide whether it reaches the network; see [HTTP caching](#http-caching). Takes an array of strings; throws `TypeError` otherwise. |
 | `getLoadedModuleUrls()` | The **URL-like** keys currently in the module registry, as an array of strings (used to compute full-reload eviction sets). A key qualifies when it starts with `blob:` or contains `://` — plain filesystem paths are deliberately excluded, because a reload computes its eviction set from what a server can re-serve. |
 | `setHttpCacheEnabled(enabled)` | Turns the loader's HTTP cache on or off for the whole process, workers included; see [Turning the cache off and clearing it](#turning-the-cache-off-and-clearing-it). Throws `TypeError` unless `enabled` is a boolean. |
-| `clearHttpCache()` | Empties the loader's HTTP cache for every origin, for the whole process and for later launches. |
+| `clearHttpCache()` | Empties the loader's HTTP cache for every origin, for the whole process and for later launches. Throws `Error` if the cache could not be removed from disk. |
 | `createRequire(filenameOrURL)` | A `require` resolving against `filenameOrURL`'s directory (a trailing slash names the directory itself). Accepts an absolute path string, a `file:` URL string, or a URL object; anything else throws `TypeError`, and an `http(s)` base is refused outright because `require()` of a dev-served module is not supported — import those. ES module graphs load under Node's `require(esm)` rule: a graph containing top-level await is refused before it evaluates. |
 | `createPumpingRequire(filenameOrURL, options?)` | Same argument contract and same resolution, but an ES module graph with top-level await is evaluated by driving the loop until it settles, instead of being refused. **Callable only from a task context.** See [Pumping requires](#pumping-requires). |
 
@@ -1397,7 +1397,9 @@ main one. On the main session they then still reach a `Network` domain
 handler the app registered (`@nativescript/core` registers one, and can clear
 its own state there), and that handler's reply is the one the frontend gets;
 without such a handler the runtime replies `{}`. A worker session's reply is
-always the runtime's `{}`.
+always the runtime's `{}`. A `Network.clearBrowserCache` that could not remove
+the cache from disk is answered by the runtime with error `-32000`, on any
+session, and does not reach the handler.
 
 ### App entries and bootstraps
 

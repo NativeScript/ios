@@ -369,6 +369,13 @@
 		4426A118ED82F704A1361CE0 /* Checks.h in Headers */ = {isa = PBXBuildFile; fileRef = A139A5040624EECB430D25A8 /* Checks.h */; };
 		5C0AA1C00000000000000005 /* Base64.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000001 /* Base64.cpp */; };
 		5C0AA1C00000000000000006 /* Base64Binding.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000002 /* Base64Binding.cpp */; };
+		5C0AA1C00000000000000020 /* Trace.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000010 /* Trace.cpp */; };
+		5C0AA1C00000000000000021 /* Canonicalize.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000011 /* Canonicalize.cpp */; };
+		5C0AA1C00000000000000022 /* HostClass.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000012 /* HostClass.cpp */; };
+		5C0AA1C00000000000000023 /* ModuleFetch.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000013 /* ModuleFetch.cpp */; };
+		5C0AA1C00000000000000024 /* ModuleResponse.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000014 /* ModuleResponse.cpp */; };
+		5C0AA1C00000000000000025 /* RemoteModuleAllowlist.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000015 /* RemoteModuleAllowlist.cpp */; };
+		5C0AA1C00000000000000031 /* RuntimeCommonPlatform.mm in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000030 /* RuntimeCommonPlatform.mm */; };
 		5C0AA1C00000000000000007 /* libRuntimeCommon.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000003 /* libRuntimeCommon.a */; };
 /* End PBXBuildFile section */
 
@@ -947,6 +954,13 @@
 		A139A5040624EECB430D25A8 /* Checks.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = Checks.h; sourceTree = "<group>"; };
 		5C0AA1C00000000000000001 /* Base64.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = Base64.cpp; path = src/Base64.cpp; sourceTree = "<group>"; };
 		5C0AA1C00000000000000002 /* Base64Binding.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = Base64Binding.cpp; path = src/Base64Binding.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000010 /* Trace.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = Trace.cpp; path = src/Trace.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000011 /* Canonicalize.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = Canonicalize.cpp; path = src/http/Canonicalize.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000012 /* HostClass.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = HostClass.cpp; path = src/http/HostClass.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000013 /* ModuleFetch.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = ModuleFetch.cpp; path = src/http/ModuleFetch.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000014 /* ModuleResponse.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = ModuleResponse.cpp; path = src/http/ModuleResponse.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000015 /* RemoteModuleAllowlist.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = RemoteModuleAllowlist.cpp; path = src/http/RemoteModuleAllowlist.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000030 /* RuntimeCommonPlatform.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = RuntimeCommonPlatform.mm; sourceTree = "<group>"; };
 		5C0AA1C00000000000000003 /* libRuntimeCommon.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libRuntimeCommon.a; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -1593,6 +1607,7 @@
 				C2DDEB7D229EAC8200345BFE /* Helpers.mm */,
 				AA5DBFD12EC191F8008D12F9 /* HttpLoader.h */,
 				AA5DBFD22EC191F8008D12F9 /* HttpLoader.mm */,
+				5C0AA1C00000000000000030 /* RuntimeCommonPlatform.mm */,
 				C2FEA16E22A3C75C00A5C0FC /* InlineFunctions.h */,
 				C2FEA16D22A3C75C00A5C0FC /* InlineFunctions.cpp */,
 				C2DDEB65229EAC8100345BFE /* Interop.h */,
@@ -1769,6 +1784,12 @@
 			children = (
 				5C0AA1C00000000000000001 /* Base64.cpp */,
 				5C0AA1C00000000000000002 /* Base64Binding.cpp */,
+				5C0AA1C00000000000000010 /* Trace.cpp */,
+				5C0AA1C00000000000000011 /* Canonicalize.cpp */,
+				5C0AA1C00000000000000012 /* HostClass.cpp */,
+				5C0AA1C00000000000000013 /* ModuleFetch.cpp */,
+				5C0AA1C00000000000000014 /* ModuleResponse.cpp */,
+				5C0AA1C00000000000000015 /* RemoteModuleAllowlist.cpp */,
 			);
 			path = "runtime-common";
 			sourceTree = "<group>";
@@ -2620,6 +2641,7 @@
 				3C78BA5C2A0D600100C20A88 /* ModuleBinding.cpp in Sources */,
 				C2F4D0AD232F85E20008A2EB /* SymbolIterator.mm in Sources */,
 				AA5DBFD32EC191F8008D12F9 /* HttpLoader.mm in Sources */,
+				5C0AA1C00000000000000031 /* RuntimeCommonPlatform.mm in Sources */,
 				C2DDEBA5229EAC8300345BFE /* Runtime.mm in Sources */,
 				6573B9CF291FE29F00B0ED7C /* V8Runtime.cpp in Sources */,
 				6573B9E3291FE2A700B0ED7C /* jsilib-posix.cpp in Sources */,
@@ -2678,6 +2700,12 @@
 			files = (
 				5C0AA1C00000000000000005 /* Base64.cpp in Sources */,
 				5C0AA1C00000000000000006 /* Base64Binding.cpp in Sources */,
+				5C0AA1C00000000000000020 /* Trace.cpp in Sources */,
+				5C0AA1C00000000000000021 /* Canonicalize.cpp in Sources */,
+				5C0AA1C00000000000000022 /* HostClass.cpp in Sources */,
+				5C0AA1C00000000000000023 /* ModuleFetch.cpp in Sources */,
+				5C0AA1C00000000000000024 /* ModuleResponse.cpp in Sources */,
+				5C0AA1C00000000000000025 /* RemoteModuleAllowlist.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -3688,7 +3716,10 @@
 				"EXCLUDED_ARCHS[sdk=xros*]" = x86_64;
 				"EXCLUDED_ARCHS[sdk=xrsimulator*]" = x86_64;
 				GCC_PREFIX_HEADER = "NativeScript/NativeScript-Prefix.pch";
-				HEADER_SEARCH_PATHS = "$(SRCROOT)/NativeScript/runtime-common/include";
+				HEADER_SEARCH_PATHS = (
+					"$(SRCROOT)/NativeScript/runtime-common/include",
+					"$(SRCROOT)/NativeScript/runtime-common/src",
+				);
 				IPHONEOS_DEPLOYMENT_TARGET = 13.0;
 				OTHER_CFLAGS = (
 					"-fno-rtti",
@@ -3723,7 +3754,10 @@
 				"EXCLUDED_ARCHS[sdk=xros*]" = x86_64;
 				"EXCLUDED_ARCHS[sdk=xrsimulator*]" = x86_64;
 				GCC_PREFIX_HEADER = "NativeScript/NativeScript-Prefix.pch";
-				HEADER_SEARCH_PATHS = "$(SRCROOT)/NativeScript/runtime-common/include";
+				HEADER_SEARCH_PATHS = (
+					"$(SRCROOT)/NativeScript/runtime-common/include",
+					"$(SRCROOT)/NativeScript/runtime-common/src",
+				);
 				IPHONEOS_DEPLOYMENT_TARGET = 13.0;
 				OTHER_CFLAGS = (
 					"-fno-rtti",
