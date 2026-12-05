@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <string>
 #include <thread>
@@ -34,7 +35,11 @@
 #include "NsBuiltinModules.h"
 #include "Runtime.h"  // for GetAppConfigValue
 #include "RuntimeConfig.h"
+#include "ns/AppFiles.h"
 #include "ns/JsError.h"
+#include "ns/loader/CodeCache.h"
+#include "ns/loader/CodeCacheQueue.h"
+#include "ns/loader/FileCompile.h"
 
 // Do NOT pull all v8 symbols into namespace here; String would clash with
 // other typedefs inside the NativeScript codebase. We refer to v8 symbols
@@ -313,9 +318,9 @@ struct FileModuleJob {
   std::string canonicalPath;
   std::string key;
   std::string query;
-  // kConsume: the fresh code cache found at dispatch.
-  std::string cachePath;
-  time_t sourceModifiedTime = 0;
+  // The code cache as dispatch decided it: fresh for kConsume. Null when
+  // caching is off, or once the pool found the source changed since.
+  std::optional<nativescript::common::loader::CodeCacheEntry> cache;
   // Valid between gate->TryEnter() and Leave() on the pool thread.
   FileModuleCompile* compile = nullptr;
 
@@ -2372,43 +2377,30 @@ static void AsyncGraphCompileLocalModule(const std::shared_ptr<AsyncGraphLoad>& 
   AsyncGraphWalkModuleRequests(load, context, mod, key);
 }
 
-// Pool thread: the whole file, or false when it cannot be read.
-static bool ReadFileBytes(const std::string& path, std::string& out) {
-  FILE* file = fopen(path.c_str(), "rb");
-  if (file == nullptr) {
-    return false;
-  }
-  struct stat st;
-  bool ok = fstat(fileno(file), &st) == 0;
-  if (ok) {
-    out.resize(static_cast<size_t>(st.st_size));
-    out.resize(fread(out.data(), 1, out.size(), file));
-    ok = ferror(file) == 0;
-  }
-  fclose(file);
-  return ok;
-}
-
 // Pool thread, inside the gate. Reads the source, then consumes the code cache
 // or runs the streamed compile. Leaves `ran` false when neither happened, and
 // the isolate thread then compiles `body` itself.
 static void RunFileModuleJob(FileModuleJob& job) {
-  job.readOk = ReadFileBytes(job.canonicalPath, job.body);
+  job.readOk = nativescript::common::platform::ReadFile(job.canonicalPath, job.body);
   if (!job.readOk) {
     return;
   }
   job.ascii = IsAscii(job.body);
   FileModuleCompile& compile = *job.compile;
   if (job.mode == FileModuleJob::Mode::kConsume) {
-    long length = 0;
-    uint8_t* data = tns::ReadBinary(job.cachePath, length);
-    if (data == nullptr) {
+    // V8 checks a cache against the source's length alone, so the bytes just
+    // read must still be the ones dispatch chose the cache for.
+    if (!nativescript::common::loader::SourceUnchanged(job.canonicalPath, job.cache->source)) {
+      job.cache.reset();
       return;
     }
-    auto cached = std::make_unique<v8::ScriptCompiler::CachedData>(
-        data, static_cast<int>(length), v8::ScriptCompiler::CachedData::BufferOwned);
-    compile.consumeTask.reset(
-        v8::ScriptCompiler::StartConsumingCodeCacheOnBackground(job.isolate, std::move(cached)));
+    std::optional<nativescript::common::loader::CodeCacheBytes> bytes =
+        nativescript::common::loader::LoadCodeCache(*job.cache);
+    if (!bytes) {
+      return;
+    }
+    compile.consumeTask.reset(v8::ScriptCompiler::StartConsumingCodeCacheOnBackground(
+        job.isolate, nativescript::common::loader::ToCachedData(std::move(*bytes))));
     if (compile.consumeTask != nullptr) {
       compile.consumeTask->Run();
       job.ran = true;
@@ -2441,15 +2433,16 @@ static std::shared_ptr<FileModuleJob> DispatchFileModuleJob(v8::Isolate* isolate
   if (canonicalPath.size() < 4 || canonicalPath.compare(canonicalPath.size() - 4, 4, ".mjs") != 0) {
     return nullptr;
   }
-  struct stat st;
-  if (stat(canonicalPath.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
-      static_cast<size_t>(st.st_size) < kStreamingCompileThresholdBytes) {
+  const std::optional<nativescript::common::FileInfo> info =
+      nativescript::common::platform::Stat(canonicalPath);
+  if (!info || !info->isFile || info->size < kStreamingCompileThresholdBytes) {
     return nullptr;
   }
-  const std::string cachePath = tns::ModuleInternal::FreshScriptCachePath(
-      canonicalPath, tns::ModuleInternal::ScriptCacheKind::kEsModule, st.st_mtime);
-  if (!cachePath.empty() &&
-      static_cast<size_t>(st.st_size) < kOffThreadCacheConsumeThresholdBytes) {
+  std::optional<nativescript::common::loader::CodeCacheEntry> cache =
+      nativescript::common::loader::CodeCacheEntryFor(
+          canonicalPath, nativescript::common::loader::CodeCacheKind::kEsModule, *info);
+  const bool freshCache = cache && nativescript::common::loader::HasFreshCodeCache(*cache);
+  if (freshCache && info->size < kOffThreadCacheConsumeThresholdBytes) {
     return nullptr;
   }
   // Without a loop the completion could not be delivered, and the walk would
@@ -2467,11 +2460,10 @@ static std::shared_ptr<FileModuleJob> DispatchFileModuleJob(v8::Isolate* isolate
   job->canonicalPath = canonicalPath;
   job->key = resolution.key;
   job->query = resolution.query;
-  job->sourceModifiedTime = st.st_mtime;
-  job->cachePath = cachePath;
+  job->cache = std::move(cache);
 
   auto compile = std::make_unique<FileModuleCompile>();
-  if (!job->cachePath.empty()) {
+  if (freshCache) {
     job->mode = FileModuleJob::Mode::kConsume;
   } else {
     compile->feed = std::make_shared<StreamFeed>();
@@ -2604,9 +2596,9 @@ static void FinalizeFileModuleJob(v8::Isolate* isolate, v8::Local<v8::Context> c
     return;
   }
   SetRegisteredFileModule(state, isolate, job.key, job.path, mod);
-  if (!cacheConsumed) {
-    tns::ModuleInternal::QueueScriptCache(isolate, mod->GetUnboundModuleScript(), job.canonicalPath,
-                                          job.sourceModifiedTime);
+  if (!cacheConsumed && job.cache && !Caches::IsTearingDown(isolate)) {
+    nativescript::common::loader::QueueCodeCache(isolate, mod->GetUnboundModuleScript(),
+                                                 std::move(*job.cache));
   }
 }
 

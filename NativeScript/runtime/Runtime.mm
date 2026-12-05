@@ -30,6 +30,7 @@
 #include "Worker.h"
 #include "generated/Version.h"
 #include "ns/JsError.h"
+#include "ns/loader/CodeCacheQueue.h"
 
 #include "IsolateWrapper.h"
 
@@ -807,6 +808,23 @@ void Runtime::NotifyMemoryPressure(MemoryPressureLevel level) {
   for (auto& [isolate, gateId] : targets) {
     if (IsolateGates::TryPin(gateId)) {
       isolate->MemoryPressureNotification(level);
+      IsolateGates::Unpin(gateId);
+    }
+  }
+}
+
+void Runtime::NotifyAppBackgrounded() {
+  std::vector<std::pair<Isolate*, int>> targets;
+  {
+    SpinLock lock(isolatesMutex_);
+    targets.reserve(Runtime::isolates_.size());
+    for (Isolate* isolate : Runtime::isolates_) {
+      targets.emplace_back(isolate, Caches::Get(isolate)->getGateId());
+    }
+  }
+  for (auto& [isolate, gateId] : targets) {
+    if (IsolateGates::TryPin(gateId)) {
+      nativescript::common::loader::NotifyAppBackgrounded(isolate);
       IsolateGates::Unpin(gateId);
     }
   }

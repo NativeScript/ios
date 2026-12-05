@@ -129,6 +129,10 @@ class Runtime {
   // any thread.
   static void NotifyMemoryPressure(v8::MemoryPressureLevel level);
 
+  // Has every live runtime create the code caches it has queued, before the
+  // app may be suspended. Safe from any thread.
+  static void NotifyAppBackgrounded();
+
   // Resolves the env while holding the registry lock, so a possibly-stale
   // pointer (e.g. a thread-local left behind when a Runtime was destroyed on
   // another thread) is never dereferenced outside it. The returned env's

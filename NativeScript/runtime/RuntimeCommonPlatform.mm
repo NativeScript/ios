@@ -20,6 +20,7 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -191,6 +192,23 @@ http::ModuleTransport& HttpTransport() { return tns::ModuleHttpTransport(); }
 
 namespace tns {
 
+namespace {
+
+void StartBackgroundObserver() {
+  static std::once_flag once;
+  std::call_once(once, []() {
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:@"UIApplicationDidEnterBackgroundNotification"
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification* note) {
+                  Runtime::NotifyAppBackgrounded();
+                }];
+  });
+}
+
+}  // namespace
+
 void RefreshLoaderConfig() {
   nativescript::common::LoaderConfig& config =
       nativescript::common::platform::LoaderConfigStorage();
@@ -205,6 +223,7 @@ void RefreshLoaderConfig() {
     config.codeCacheDir = codeCacheDir != nil ? [codeCacheDir UTF8String] : "";
   }
   config.v8Flags = Runtime::V8Flags();
+  StartBackgroundObserver();
 }
 
 }  // namespace tns
