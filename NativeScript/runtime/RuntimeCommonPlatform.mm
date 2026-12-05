@@ -194,6 +194,72 @@ namespace tns {
 
 namespace {
 
+bool EndsWith(std::string_view text, std::string_view suffix) {
+  return text.size() >= suffix.size() &&
+         text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+bool IsFlattenedCodeCacheName(std::string_view name) {
+  for (std::string_view kind : {".cache", ".mcache"}) {
+    if (!EndsWith(name, kind)) {
+      continue;
+    }
+    std::string_view source = name.substr(0, name.size() - kind.size());
+    for (std::string_view extension : {".js", ".mjs", ".cjs"}) {
+      if (source.size() > extension.size() && EndsWith(source, extension)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// The names code caches had before they moved to codeCacheDir: the source's
+// path relative to the app, '/' flattened to '-', plus `.cache` or `.mcache`,
+// in the top level of Caches; and the `.XXXXXX` temporaries an interrupted
+// write left beside them. Caches is shared with the app, so nothing else may
+// match.
+bool IsLegacyCodeCacheName(std::string_view name) {
+  constexpr size_t kTemporarySuffix = 7;
+  return IsFlattenedCodeCacheName(name) ||
+         (name.size() > kTemporarySuffix && name[name.size() - kTemporarySuffix] == '.' &&
+          IsFlattenedCodeCacheName(name.substr(0, name.size() - kTemporarySuffix)));
+}
+
+// Old caches are never read again, so they are deleted once: on the first
+// launch that finds no codeCacheDir. The sweep creates it when it is done.
+void DeleteLegacyCodeCachesOnce(NSString* cachesDir, NSString* codeCacheDir) {
+  static std::once_flag once;
+  std::call_once(once, [cachesDir, codeCacheDir]() {
+    struct stat st;
+    // Decided here, before anything can write a cache and so create the
+    // directory.
+    if (cachesDir == nil || stat([codeCacheDir fileSystemRepresentation], &st) == 0) {
+      return;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+      @autoreleasepool {
+        NSFileManager* fileManager = [NSFileManager defaultManager];
+        for (NSString* name in [fileManager contentsOfDirectoryAtPath:cachesDir error:nil]) {
+          if (!IsLegacyCodeCacheName([name UTF8String])) {
+            continue;
+          }
+          const char* path =
+              [[cachesDir stringByAppendingPathComponent:name] fileSystemRepresentation];
+          struct stat entry;
+          if (lstat(path, &entry) == 0 && S_ISREG(entry.st_mode)) {
+            unlink(path);
+          }
+        }
+        [fileManager createDirectoryAtPath:codeCacheDir
+               withIntermediateDirectories:YES
+                                attributes:nil
+                                     error:nil];
+      }
+    });
+  });
+}
+
 void StartBackgroundObserver() {
   static std::once_flag once;
   std::call_once(once, []() {
@@ -221,6 +287,7 @@ void RefreshLoaderConfig() {
     NSString* cachesDir = caches.count > 0 ? caches[0] : nil;
     NSString* codeCacheDir = [cachesDir stringByAppendingPathComponent:@"NativeScript/CodeCache"];
     config.codeCacheDir = codeCacheDir != nil ? [codeCacheDir UTF8String] : "";
+    DeleteLegacyCodeCachesOnce(cachesDir, codeCacheDir);
   }
   config.v8Flags = Runtime::V8Flags();
   StartBackgroundObserver();
