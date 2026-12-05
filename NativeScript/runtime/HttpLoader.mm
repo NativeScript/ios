@@ -17,6 +17,7 @@
 #include "Helpers.h"
 #include "ModuleInternalCallbacks.h"
 #include "ModuleUrl.h"
+#include "RuntimeConfig.h"
 #include "ns/http/ModuleTransport.h"
 
 namespace tns {
@@ -70,7 +71,7 @@ std::optional<std::vector<std::optional<std::string>>> RemoteModuleAllowlistItem
 // queue, so a thread blocked waiting on one of its tasks does not hold up the
 // completion it waits for.
 //
-// On disk, under Library/Caches/ns-module-http-cache:
+// On disk, under AppCachesDirectory()/ns-module-http-cache:
 //   origins/<percent-encoded origin>/<generation>/   one NSURLCache directory
 //   trash/                                           deleted in the background
 // A cache is dropped by moving its directory into trash, which is atomic; its
@@ -258,9 +259,12 @@ void InitializeModuleHttpCacheLocked(ModuleHttpCacheState& state) {
   }
   state.initialized = true;
 
-  NSURL* caches = [[NSFileManager defaultManager] URLsForDirectory:NSCachesDirectory
-                                                         inDomains:NSUserDomainMask]
-                      .firstObject;
+  const std::string cachesDir = AppCachesDirectory();
+  NSURL* caches = cachesDir.empty()
+                      ? nil
+                      : [NSURL fileURLWithFileSystemRepresentation:cachesDir.c_str()
+                                                       isDirectory:YES
+                                                     relativeToURL:nil];
   state.root = [[caches URLByAppendingPathComponent:@"ns-module-http-cache"
                                         isDirectory:YES] retain];
 

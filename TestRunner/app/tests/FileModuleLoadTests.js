@@ -206,10 +206,13 @@ describe("Large file modules", function () {
 
     // The ES module code caches whose header names `path`.
     function codeCacheEntries(path) {
-        // NSCachesDirectory in NSUserDomainMask, under which the runtime keeps
-        // them.
-        var dir = String(fileManager.URLsForDirectoryInDomains(13, 1).firstObject.path) +
-                  "/NativeScript/CodeCache";
+        // NSCachesDirectory in NSUserDomainMask, the same AppCachesDirectory()
+        // the runtime resolves.
+        var caches = String(fileManager.URLsForDirectoryInDomains(13, 1).firstObject.path);
+        if (NSProcessInfo.processInfo.macCatalystApp && caches.indexOf("/Library/Containers/") < 0) {
+            caches += "/" + NSBundle.mainBundle.bundleIdentifier;
+        }
+        var dir = caches + "/NativeScript/CodeCache";
         var found = [];
         var names = fileManager.contentsOfDirectoryAtPathError(dir, null);
         for (var i = 0; names && i < names.count; i++) {

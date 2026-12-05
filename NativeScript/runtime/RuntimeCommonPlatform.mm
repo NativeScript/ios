@@ -272,6 +272,30 @@ bool IsSharedCachesDirectory(NSString* cachesDir) {
 #endif
 }
 
+struct CachesLocation {
+  // Nil when the system gives no Caches directory.
+  NSString* caches = nil;
+  NSString* app = nil;
+  bool shared = false;
+};
+
+// Autoreleased strings: use them inside the caller's pool.
+CachesLocation ResolveCachesLocation() {
+  CachesLocation location;
+  NSArray* caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+  location.caches = caches.count > 0 ? caches[0] : nil;
+  location.app = location.caches;
+  location.shared = location.caches != nil && IsSharedCachesDirectory(location.caches);
+  if (location.shared) {
+    // The macOS convention for an app's files in the shared directory.
+    NSString* bundleId = [[NSBundle mainBundle] bundleIdentifier];
+    location.app = [location.caches
+        stringByAppendingPathComponent:bundleId != nil ? bundleId
+                                                       : [[NSProcessInfo processInfo] processName]];
+  }
+  return location;
+}
+
 void StartBackgroundObserver() {
   static std::once_flag once;
   std::call_once(once, []() {
@@ -295,28 +319,24 @@ void RefreshLoaderConfig() {
   config.isDebug = RuntimeConfig.IsDebug;
   config.codeCacheEnabled = !RuntimeConfig.IsDebug;
   @autoreleasepool {
-    NSArray* caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
-    NSString* cachesDir = caches.count > 0 ? caches[0] : nil;
-    const bool sharedCaches = cachesDir != nil && IsSharedCachesDirectory(cachesDir);
-    NSString* appCachesDir = cachesDir;
-    if (sharedCaches) {
-      // The macOS convention for an app's files in the shared directory.
-      NSString* bundleId = [[NSBundle mainBundle] bundleIdentifier];
-      appCachesDir = [cachesDir
-          stringByAppendingPathComponent:bundleId != nil
-                                             ? bundleId
-                                             : [[NSProcessInfo processInfo] processName]];
-    }
+    const CachesLocation location = ResolveCachesLocation();
     NSString* codeCacheDir =
-        [appCachesDir stringByAppendingPathComponent:@"NativeScript/CodeCache"];
+        [location.app stringByAppendingPathComponent:@"NativeScript/CodeCache"];
     config.codeCacheDir = codeCacheDir != nil ? [codeCacheDir UTF8String] : "";
     // The top level of a shared Caches holds other apps' files too.
-    if (!sharedCaches) {
-      DeleteLegacyCodeCachesOnce(cachesDir, codeCacheDir);
+    if (!location.shared) {
+      DeleteLegacyCodeCachesOnce(location.caches, codeCacheDir);
     }
   }
   config.v8Flags = Runtime::V8Flags();
   StartBackgroundObserver();
+}
+
+std::string AppCachesDirectory() {
+  @autoreleasepool {
+    NSString* app = ResolveCachesLocation().app;
+    return app != nil ? std::string([app fileSystemRepresentation]) : std::string();
+  }
 }
 
 }  // namespace tns

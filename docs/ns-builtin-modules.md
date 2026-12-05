@@ -1573,7 +1573,8 @@ driving it needs the rejection reason synchronously.
 Module fetches use ephemeral `NSURLSession`s (no persistent cookies or
 credentials). With the cache on, each origin has an on-disk `NSURLCache` of
 its own (8 MB memory, 256 MB disk) in
-`Library/Caches/ns-module-http-cache/origins/<origin>/<generation>`, shared by
+`Library/Caches/ns-module-http-cache/origins/<origin>/<generation>` (on a Mac
+Catalyst app outside the App Sandbox, under `Library/Caches/<bundle id>/`), shared by
 two sessions configured alike: one for the graph walk and one, created on
 first use, for the synchronous fallback, so a blocking fallback fetch never
 waits for a connection held by the walk. Opening
