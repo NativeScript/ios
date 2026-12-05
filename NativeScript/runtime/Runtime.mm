@@ -31,6 +31,8 @@
 #include "generated/Version.h"
 #include "ns/JsError.h"
 #include "ns/loader/CodeCacheQueue.h"
+#include "ns/loader/LoaderState.h"
+#include "ns/loader/ModuleRegistry.h"
 
 #include "IsolateWrapper.h"
 
@@ -60,10 +62,12 @@ static void InitializeImportMetaObject(Local<Context> context, Local<Module> mod
                                        Local<Object> meta) {
   Isolate* isolate = v8::Isolate::GetCurrent();
 
-  const std::string key = tns::LookupModuleKeyForModule(isolate, module);
+  const std::string key = nativescript::common::loader::FindKeyForModule(isolate, module);
   const std::string filePath =
-      key.empty() ? std::string() : tns::ModuleFilePathForKey(isolate, key);
-  const tns::ImportMetaStrings strings = tns::ImportMetaFor(key, filePath, tns::Loader());
+      key.empty() ? std::string()
+                  : nativescript::common::loader::ModuleFilePathForKey(isolate, key);
+  const tns::ImportMetaStrings strings =
+      tns::ImportMetaFor(key, filePath, nativescript::common::loader::LoaderConfigFor(isolate));
 
   auto set = [&](const char* name, const std::string& value) {
     meta->CreateDataProperty(context, tns::ToV8String(isolate, name),
@@ -373,9 +377,10 @@ Runtime* Runtime::GetRuntime(v8::Isolate* isolate) {
   return static_cast<Runtime*>(isolate->GetData(Constants::RUNTIME_SLOT));
 }
 
-void Runtime::Init() {
+void Runtime::Init(std::shared_ptr<const nativescript::common::LoaderConfig> loaderConfig) {
   Isolate* isolate = isolate_;
   bool isWorker = IsRuntimeWorker();
+  nativescript::common::loader::InstallLoader(isolate, std::move(loaderConfig));
   std::shared_ptr<Caches> cache =
       Caches::Init(isolate, nextIsolateId.fetch_add(1, std::memory_order_relaxed));
   {

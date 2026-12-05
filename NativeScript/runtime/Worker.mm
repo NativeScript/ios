@@ -16,6 +16,7 @@
 #include "Runtime.h"
 #include "RuntimeConfig.h"
 #include "ns/JsError.h"
+#include "ns/loader/LoaderState.h"
 
 using namespace v8;
 
@@ -405,8 +406,8 @@ void Worker::ConstructorCallback(const FunctionCallbackInfo<Value>& info) {
                                       "\" against the calling module's URL " + callerScript);
         }
         workerPath = resolved.href;
-      } else if (const std::optional<std::string> callerPath =
-                     OriginToPath(callerScript, Loader())) {
+      } else if (const std::optional<std::string> callerPath = OriginToPath(
+                     callerScript, nativescript::common::loader::LoaderConfigFor(isolate))) {
         NSString* callerDir =
             [[NSString stringWithUTF8String:callerPath->c_str()] stringByDeletingLastPathComponent];
         NSString* candidate = [[callerDir
@@ -449,15 +450,18 @@ void Worker::ConstructorCallback(const FunctionCallbackInfo<Value>& info) {
     tns::SetValue(isolate, thiz, worker);
     std::shared_ptr<Persistent<Value>> poWorker = ObjectManager::Register(context, thiz);
 
-    // The loader vocabulary is per-isolate, so the worker gets a COPY taken
-    // here, on the parent's thread, and installed on the worker's isolate
-    // before it loads anything. Nothing is shared, so nothing needs
-    // synchronizing — and a live worker deliberately does not observe a later
-    // configureLoader on the parent (the dev client restarts workers on
-    // vocabulary updates).
-    tns::LoaderVocabulary inheritedVocabulary = tns::CaptureLoaderVocabulary(isolate);
+    // The loader configuration and vocabulary are per-isolate, so the worker
+    // gets what the parent has, taken here on the parent's thread and
+    // installed on the worker's isolate before it loads anything. A live
+    // worker deliberately does not observe a later configureLoader on the
+    // parent (the dev client restarts workers on vocabulary updates).
+    std::shared_ptr<const nativescript::common::LoaderConfig> inheritedConfig =
+        nativescript::common::loader::CaptureLoaderConfig(isolate);
+    nativescript::common::loader::LoaderVocabulary inheritedVocabulary =
+        nativescript::common::loader::CaptureLoaderVocabulary(isolate);
 
-    std::function<void()> func([worker, workerPath, inheritedVocabulary, resourceLimits]() {
+    std::function<void()> func([worker, workerPath, inheritedConfig, inheritedVocabulary,
+                                resourceLimits]() {
       // Name the looper thread after its entry script so a crash report
       // identifies which worker died instead of an anonymous NSOperationQueue
       // thread. Darwin caps thread names at 63 bytes; keep the basename only.
@@ -490,9 +494,9 @@ void Worker::ConstructorCallback(const FunctionCallbackInfo<Value>& info) {
       // Armed for every worker isolate, capped or not: without it V8 aborts the
       // whole process when a worker exhausts its heap.
       worker->WatchHeapLimit(isolate, resolvedPath, resourceLimits.maxOldGenerationSizeBytes);
-      runtime->Init();
+      runtime->Init(inheritedConfig);
       // Before any module load runs in this isolate.
-      tns::InstallLoaderVocabulary(isolate, inheritedVocabulary);
+      nativescript::common::loader::InstallLoaderVocabulary(isolate, inheritedVocabulary);
       Worker::SetWorkerId(isolate, workerId);
 
       // Expose this worker to an attached Chrome DevTools frontend as a

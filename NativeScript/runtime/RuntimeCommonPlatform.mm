@@ -22,10 +22,12 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "Caches.h"
 #include "Helpers.h"
@@ -52,14 +54,16 @@ tns::LogCategory ToLogCategory(TraceCategory category) {
   return tns::LogCategory::Esm;
 }
 
-LoaderConfig& LoaderConfigStorage() {
-  static LoaderConfig config;
-  return config;
+std::shared_ptr<const LoaderConfig>& LoaderSnapshotStorage() {
+  static std::shared_ptr<const LoaderConfig> snapshot = std::make_shared<const LoaderConfig>();
+  return snapshot;
 }
 
 }  // namespace
 
-const LoaderConfig& Loader() { return LoaderConfigStorage(); }
+std::shared_ptr<const LoaderConfig> LoaderSnapshot() {
+  return std::atomic_load(&LoaderSnapshotStorage());
+}
 
 void ApplyThreadPriority(ThreadPriority priority) {
   qos_class_t qos = QOS_CLASS_USER_INITIATED;
@@ -155,12 +159,6 @@ void Trace(TraceCategory category, std::string_view message) {
     tns::EmitDebugLog(logCategory, "%s", line.c_str());
   }
 }
-
-std::string NormalizeHttpModuleUrl(const std::string& input) {
-  return tns::NormalizeHttpModuleUrl(input);
-}
-
-std::string HttpUrlOrigin(const std::string& url) { return tns::HttpUrlOrigin(url); }
 
 std::optional<UrlParts> ParseUrl(std::string_view input, std::string_view base) {
   ada::result<ada::url_aggregator> url;
@@ -355,8 +353,7 @@ void StartBackgroundObserver() {
 }  // namespace
 
 void RefreshLoaderConfig() {
-  nativescript::common::LoaderConfig& config =
-      nativescript::common::platform::LoaderConfigStorage();
+  nativescript::common::LoaderConfig config;
   config.appRootAliases = {{"/private/var", "/var"}};
   @autoreleasepool {
     // stringByStandardizingPath drops /private only when the shorter path
@@ -383,6 +380,8 @@ void RefreshLoaderConfig() {
     }
   }
   config.v8Flags = Runtime::V8Flags();
+  std::atomic_store(&nativescript::common::platform::LoaderSnapshotStorage(),
+                    std::make_shared<const nativescript::common::LoaderConfig>(std::move(config)));
   StartBackgroundObserver();
 }
 

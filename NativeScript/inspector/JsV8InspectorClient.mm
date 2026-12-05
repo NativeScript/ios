@@ -13,6 +13,7 @@
 #include "src/inspector/v8-stack-trace-impl.h"
 
 #include "ns/JsError.h"
+#include "ns/loader/LoaderState.h"
 
 #include "Caches.h"
 #include "Helpers.h"
@@ -71,7 +72,8 @@ bool ShouldRewriteSourceMapURLs() {
 // Debugger.scriptFailedToParse events from a file url (or a url relative to
 // the script's file url) to an absolute nsruntime:// url, so DevTools
 // requests the map through the target instead of the frontend host.
-std::string MaybeRewriteSourceMapURL(const std::string& message) {
+std::string MaybeRewriteSourceMapURL(const std::string& message,
+                                     const nativescript::common::LoaderConfig& config) {
   if (!ShouldRewriteSourceMapURLs()) {
     return message;
   }
@@ -96,16 +98,16 @@ std::string MaybeRewriteSourceMapURL(const std::string& message) {
 
   std::optional<std::string> path;
   if (sourceMapURL.rfind("file://", 0) == 0) {
-    path = tns::OriginToPath(sourceMapURL, tns::Loader());
+    path = tns::OriginToPath(sourceMapURL, config);
   } else if (sourceMapURL[0] == '/') {
-    path = tns::OriginToPath("file://" + sourceMapURL, tns::Loader());
+    path = tns::OriginToPath("file://" + sourceMapURL, config);
   } else {
     // Relative to the script url, e.g. "bundle.js.map".
     const std::optional<std::string> scriptPath =
-        tns::OriginToPath(params.value("url", ""), tns::Loader());
+        tns::OriginToPath(params.value("url", ""), config);
     if (scriptPath) {
       path = tns::CanonicalFilePath(
-          scriptPath->substr(0, scriptPath->rfind('/') + 1) + sourceMapURL, tns::Loader());
+          scriptPath->substr(0, scriptPath->rfind('/') + 1) + sourceMapURL, config);
     }
   }
 
@@ -115,7 +117,7 @@ std::string MaybeRewriteSourceMapURL(const std::string& message) {
 
   // Spelled as the script's own origin is (file:///app/... for an app file),
   // which does not change between installs.
-  const std::string origin = tns::ReportedModuleUrl(*path, tns::Loader());
+  const std::string origin = tns::ReportedModuleUrl(*path, config);
   if (origin.rfind("file://", 0) != 0) {
     return message;
   }
@@ -239,6 +241,7 @@ JsV8InspectorClient::JsV8InspectorClient(tns::Runtime* runtime)
     : runtime_(runtime),
       isolate_(runtime_->GetIsolate()),
       isolateWrapper_(isolate_),
+      loaderConfig_(nativescript::common::loader::CaptureLoaderConfig(isolate_)),
       eventLoop_(runtime_->GetEventLoop()) {
   instance_ = this;
 }
@@ -851,7 +854,7 @@ double JsV8InspectorClient::currentTimeMS() {
 }
 
 void JsV8InspectorClient::SendToConnection(uint64_t connectionId, const std::string& message) {
-  this->SendRawToConnection(connectionId, MaybeRewriteSourceMapURL(message));
+  this->SendRawToConnection(connectionId, MaybeRewriteSourceMapURL(message, *loaderConfig_));
 }
 
 void JsV8InspectorClient::SendRawToConnection(uint64_t connectionId, const std::string& message) {
@@ -1254,11 +1257,11 @@ void JsV8InspectorClient::HandleLoadNetworkResource(uint64_t connectionId, int m
   const bool sourceMap = url.rfind(kSourceMapScheme, 0) == 0;
   if (sourceMap || url.rfind("file://", 0) == 0) {
     const std::string fileUrl = sourceMap ? "file://" + url.substr(strlen(kSourceMapScheme)) : url;
-    std::optional<std::string> verbatim = tns::OriginToPath(fileUrl, tns::Loader());
+    std::optional<std::string> verbatim = tns::OriginToPath(fileUrl, *loaderConfig_);
     if (verbatim) {
       candidates.push_back(*verbatim);
     }
-    std::optional<std::string> decoded = tns::FileUrlToPath(fileUrl, tns::Loader());
+    std::optional<std::string> decoded = tns::FileUrlToPath(fileUrl, *loaderConfig_);
     if (decoded && (!verbatim || *decoded != *verbatim)) {
       candidates.push_back(*decoded);
     }

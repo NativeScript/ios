@@ -272,7 +272,7 @@ static void DestroyMainRuntime() {
     runtime_ = new Runtime();
     Isolate* isolate = runtime_->GetIsolate();
     v8::Locker l(isolate);
-    runtime_->Init();
+    runtime_->Init(nativescript::common::platform::LoaderSnapshot());
     std::chrono::high_resolution_clock::time_point t2 = std::chrono::high_resolution_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1).count();
     printf("Runtime initialization took %llims (version %s, V8 version %s)\n", duration,

@@ -20,12 +20,16 @@
 #include "napi/NapiModules.h"
 #include "ns/JsError.h"
 #include "ns/loader/FileCompile.h"
+#include "ns/loader/LoaderState.h"
+#include "ns/loader/ModuleRegistry.h"
 
 using namespace v8;
 using nativescript::common::PumpMode;
 using nativescript::common::PumpResult;
 
 namespace tns {
+
+namespace loader = nativescript::common::loader;
 
 // Helper function to check if a file path is an ES module (.mjs) but not a source map (.mjs.map)
 bool IsESModule(const std::string& path) {
@@ -83,13 +87,19 @@ static bool IsHttpModulePath(const std::string& path) {
   return !NormalizeHttpModuleUrl(path).empty();
 }
 
-static std::string CanonicalizeModulePath(const std::string& path) {
+static std::string CanonicalizeModulePath(Isolate* isolate, const std::string& path) {
   const std::string url = NormalizeHttpModuleUrl(path);
   if (!url.empty()) {
     return CanonicalizeNormalizedHttpUrlKey(url);
   }
 
-  return CanonicalFilePath(path, Loader());
+  return CanonicalFilePath(path, loader::LoaderConfigFor(isolate));
+}
+
+// No module may be loaded or looked up once the runtime has begun tearing the
+// isolate down.
+static bool IsModuleLoaderClosed(Isolate* isolate) {
+  return Caches::IsTearingDown(isolate) || loader::IsClosing(isolate);
 }
 
 // Helper function to resolve main entry from package.json with proper extension handling
@@ -690,15 +700,10 @@ static bool NamespaceHasOwn(Isolate* isolate, Local<Context> context, Local<Obje
 
 // The live compiled module behind a registry key, or empty.
 static Local<Module> RegisteredModuleForPath(Isolate* isolate, const std::string& canonicalPath) {
-  auto* registryPtr = ModuleRegistryFor(isolate);
-  if (registryPtr == nullptr) {
+  if (IsModuleLoaderClosed(isolate)) {
     return Local<Module>();
   }
-  auto it = registryPtr->find(canonicalPath);
-  if (it == registryPtr->end()) {
-    return Local<Module>();
-  }
-  return it->second.Get(isolate);
+  return loader::FindRegisteredModule(isolate, canonicalPath);
 }
 
 // What `require()` of an ES module hands back, per Node's
@@ -792,8 +797,8 @@ Local<Object> ModuleInternal::LoadModule(Isolate* isolate, const std::string& mo
       throw NativeScriptException(isolate, "Failed to load ES module " + modulePath);
     }
 
-    Local<Value> esmExports = RequireExportsForNamespace(isolate, context, scriptValue.As<Object>(),
-                                                         CanonicalizeModulePath(modulePath));
+    Local<Value> esmExports = RequireExportsForNamespace(
+        isolate, context, scriptValue.As<Object>(), CanonicalizeModulePath(isolate, modulePath));
 
     bool succ =
         moduleObj->Set(context, tns::ToV8String(isolate, "exports"), esmExports).FromMaybe(false);
@@ -912,7 +917,7 @@ Local<Object> ModuleInternal::LoadData(Isolate* isolate, const std::string& modu
 
 Local<Value> ModuleInternal::LoadScript(Isolate* isolate, const std::string& path,
                                         const ModuleEvaluationOptions& options) {
-  std::string canonicalPath = CanonicalFilePath(path, Loader());
+  std::string canonicalPath = CanonicalFilePath(path, loader::LoaderConfigFor(isolate));
 
   if (IsESModule(canonicalPath)) {
     // Treat all .mjs files as standard ES modules. require()'s default route
@@ -959,9 +964,10 @@ static nativescript::common::loader::SourceWrap ModuleSourceWrap(const std::stri
 }
 
 Local<Script> ModuleInternal::LoadClassicScript(Isolate* isolate, const std::string& path) {
-  std::string canonicalPath = CanonicalFilePath(path, Loader());
+  const nativescript::common::LoaderConfig& config = loader::LoaderConfigFor(isolate);
+  std::string canonicalPath = CanonicalFilePath(path, config);
   auto context = isolate->GetCurrentContext();
-  const std::string url = ReportedModuleUrl(canonicalPath, Loader());
+  const std::string url = ReportedModuleUrl(canonicalPath, config);
 
   TryCatch tc(isolate);
   Local<Script> script;
@@ -983,9 +989,10 @@ Local<Script> ModuleInternal::LoadClassicScript(Isolate* isolate, const std::str
 
 MaybeLocal<Module> ModuleInternal::CompileFileEsModule(Isolate* isolate, const std::string& path,
                                                        const std::string& query) {
-  std::string canonicalPath = CanonicalFilePath(path, Loader());
+  const nativescript::common::LoaderConfig& config = loader::LoaderConfigFor(isolate);
+  std::string canonicalPath = CanonicalFilePath(path, config);
   return nativescript::common::loader::CompileFileEsModule(
-      isolate, canonicalPath, ReportedModuleUrl(canonicalPath + query, Loader()),
+      isolate, canonicalPath, ReportedModuleUrl(canonicalPath + query, config),
       ModuleSourceWrap(canonicalPath));
 }
 
@@ -996,16 +1003,10 @@ static MaybeLocal<Promise> EntryEvaluationPromise(Isolate* isolate, const std::s
   if (!IsESModule(path) && !IsHttpModulePath(path)) {
     return MaybeLocal<Promise>();
   }
-  auto* registryPtr = ModuleRegistryFor(isolate);
-  if (registryPtr == nullptr) {
+  if (IsModuleLoaderClosed(isolate)) {
     return MaybeLocal<Promise>();
   }
-  std::string canonicalPath = CanonicalizeModulePath(path);
-  auto it = registryPtr->find(canonicalPath);
-  if (it == registryPtr->end()) {
-    return MaybeLocal<Promise>();
-  }
-  Local<Module> mod = it->second.Get(isolate);
+  Local<Module> mod = loader::FindRegisteredModule(isolate, CanonicalizeModulePath(isolate, path));
   // A TLA-parked module reports kEvaluated while its promise is still
   // pending, so the status is the gate to *having* a promise, never to its
   // state.
@@ -1381,16 +1382,15 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
                                           const ModuleEvaluationOptions& options) {
   const std::string httpUrl = NormalizeHttpModuleUrl(path);
   bool isHttpModule = !httpUrl.empty();
-  std::string canonicalPath =
-      isHttpModule ? CanonicalizeNormalizedHttpUrlKey(httpUrl) : CanonicalFilePath(path, Loader());
+  if (IsModuleLoaderClosed(isolate)) {
+    return Local<Value>();
+  }
+  std::string canonicalPath = isHttpModule
+                                  ? CanonicalizeNormalizedHttpUrlKey(httpUrl)
+                                  : CanonicalFilePath(path, loader::LoaderConfigFor(isolate));
   std::string requestPath = isHttpModule ? httpUrl : canonicalPath;
   auto context = isolate->GetCurrentContext();
   SyncModuleLoadScope syncLoad(isolate);
-  auto* registryPtr = ModuleRegistryFor(isolate);
-  if (registryPtr == nullptr) {
-    return Local<Value>();
-  }
-  auto& registry = *registryPtr;
 
   auto describeModuleStatus = [](Module::Status status) -> const char* {
     switch (status) {
@@ -1412,13 +1412,9 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
   };
 
   Local<Module> reusedModule;
-  auto existingIt = registry.find(canonicalPath);
-  if (existingIt != registry.end()) {
-    Local<Module> existing = existingIt->second.Get(isolate);
-    if (existing.IsEmpty()) {
-      TNS_DEBUG(Esm, "[cache] dropping empty registry entry %s", canonicalPath.c_str());
-      RemoveModuleFromRegistry(isolate, canonicalPath);
-    } else {
+  {
+    Local<Module> existing = loader::FindRegisteredModule(isolate, canonicalPath);
+    if (!existing.IsEmpty()) {
       Module::Status existingStatus = existing->GetStatus();
       TNS_DEBUG(Esm, "[cache] hit %s status=%s", canonicalPath.c_str(),
                 describeModuleStatus(existingStatus));
@@ -1484,15 +1480,12 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
     // settle window: a strict require refuses an async EVALUATION, not an
     // async fetch, so it legitimately waits here and then evaluates
     // synchronously.
-    RunModuleGraphLoadPumped(isolate, context, ModuleGraphRoot::FilePath(canonicalPath),
+    RunModuleGraphLoadPumped(isolate, context, ModuleGraphRoot::FilePath(isolate, canonicalPath),
                              kModuleEvaluateDeadlineSeconds);
     ThrowIfLoadInterruptedByTermination(isolate, canonicalPath);
-    auto walkedIt = registry.find(canonicalPath);
-    if (walkedIt != registry.end()) {
-      Local<Module> walked = walkedIt->second.Get(isolate);
-      if (!walked.IsEmpty() && walked->GetStatus() != Module::kErrored) {
-        module = walked;
-      }
+    Local<Module> walked = loader::FindRegisteredModule(isolate, canonicalPath);
+    if (!walked.IsEmpty() && walked->GetStatus() != Module::kErrored) {
+      module = walked;
     }
 
     if (module.IsEmpty()) {
@@ -1531,13 +1524,12 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
     logPhase("compile", "ok");
 
     // Register for resolution callback
-    auto it = registry.find(canonicalPath);
     if (requestPath != canonicalPath || path != canonicalPath) {
       TNS_DEBUG(Esm, "[register] raw=%s request=%s canonical=%s existing=%s", path.c_str(),
-                requestPath.c_str(), canonicalPath.c_str(), it != registry.end() ? "yes" : "no");
+                requestPath.c_str(), canonicalPath.c_str(),
+                loader::IsModuleRegistered(isolate, canonicalPath) ? "yes" : "no");
     }
-    registry[canonicalPath].Reset(isolate, module);
-    IndexModuleForIsolate(isolate, canonicalPath, module, canonicalPath);
+    loader::SetRegisteredModule(isolate, canonicalPath, module, canonicalPath);
   }
 
   // 5) Instantiate (link) with its own TryCatch

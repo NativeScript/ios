@@ -2,6 +2,7 @@
 #define Runtime_h
 
 #include <pthread.h>
+
 #include <atomic>
 #include <optional>
 
@@ -13,6 +14,7 @@
 #include "SpinLock.h"
 #include "libplatform/libplatform.h"
 #include "ns/IsolateStateBag.h"
+#include "ns/LoaderConfig.h"
 
 // Declared rather than included: js_native_api_types.h pins NAPI_VERSION for
 // the whole translation unit, and Runtime.h reaches nearly all of them.
@@ -43,7 +45,11 @@ class Runtime {
   // published to other threads until then.
   explicit Runtime(const RuntimeOptions& options = {});
   ~Runtime();
-  void Init();
+  // `loaderConfig` is what the isolate loads modules with for its whole life:
+  // platform::LoaderSnapshot() for a main runtime, the parent's
+  // (loader::CaptureLoaderConfig) for a worker.
+  void Init(
+      std::shared_ptr<const nativescript::common::LoaderConfig> loaderConfig);
   void RunMainScript();
   v8::Isolate* GetIsolate();
 

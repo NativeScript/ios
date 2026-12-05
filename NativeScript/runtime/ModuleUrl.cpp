@@ -1,17 +1,14 @@
+// The URL functions of ns/Platform.h, over the runtime's ada.
 #include "ModuleUrl.h"
 
 #include <string_view>
+#include <utility>
 
 #include "ada/ada.h"
 
-namespace tns {
+namespace nativescript::common::platform {
 
 namespace {
-
-bool StartsWith(const std::string& s, const char* prefix) {
-  const size_t n = std::char_traits<char>::length(prefix);
-  return s.size() >= n && s.compare(0, n, prefix) == 0;
-}
 
 bool HasHttpScheme(const ada::url_aggregator& url) {
   return url.type == ada::scheme::type::HTTP ||
@@ -20,26 +17,51 @@ bool HasHttpScheme(const ada::url_aggregator& url) {
 
 // The authority (userinfo, host, port) of an absolute or scheme-relative URL
 // exactly as written, or empty when `url` does not spell one plainly.
-std::string WrittenAuthority(const std::string& url) {
+std::string_view WrittenAuthority(std::string_view url) {
   size_t start = 0;
-  if (StartsWith(url, "//")) {
+  if (url.substr(0, 2) == "//") {
     start = 2;
   } else {
     const size_t colon = url.find(':');
-    if (colon == std::string::npos || url.compare(colon, 3, "://") != 0) {
-      return std::string();
+    if (colon == std::string_view::npos || url.substr(colon, 3) != "://") {
+      return std::string_view();
     }
     start = colon + 3;
   }
   const size_t end = url.find_first_of("/?#", start);
-  std::string authority =
-      url.substr(start, end == std::string::npos ? end : end - start);
+  const std::string_view authority =
+      url.substr(start, end == std::string_view::npos ? end : end - start);
   for (const char c : authority) {
     if (static_cast<unsigned char>(c) <= 0x20 || c == '\\') {
-      return std::string();
+      return std::string_view();
     }
   }
   return authority;
+}
+
+// A fast reject before the parse, which allocates: whether `input` starts
+// with "blob:" as the parser reads a scheme, after leading C0 controls and
+// spaces, in any ASCII case, with tabs and newlines anywhere ignored.
+bool StartsWithBlobScheme(std::string_view input) {
+  size_t i = 0;
+  while (i < input.size() && static_cast<unsigned char>(input[i]) <= 0x20) {
+    i++;
+  }
+  for (const char want : std::string_view("blob:")) {
+    while (i < input.size() &&
+           (input[i] == '\t' || input[i] == '\n' || input[i] == '\r')) {
+      i++;
+    }
+    if (i == input.size()) {
+      return false;
+    }
+    const char c = input[i++];
+    if ((c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c) !=
+        want) {
+      return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace
@@ -52,7 +74,7 @@ std::string HttpUrlOrigin(const std::string& url) {
   return parsed->get_origin();
 }
 
-ModuleUrl ParseModuleUrl(const std::string& input, const std::string& base) {
+ModuleUrl ParseModuleUrl(std::string_view input, std::string_view base) {
   ModuleUrl result;
   ada::result<ada::url_aggregator> url;
   if (base.empty()) {
@@ -74,8 +96,8 @@ ModuleUrl ParseModuleUrl(const std::string& input, const std::string& base) {
     return result;
   }
 
-  const std::string authority =
-      WrittenAuthority(base.empty() || StartsWith(input, "//") ? input : base);
+  const std::string_view authority = WrittenAuthority(
+      base.empty() || input.substr(0, 2) == "//" ? input : base);
   if (authority.empty()) {
     return result;
   }
@@ -88,12 +110,11 @@ ModuleUrl ParseModuleUrl(const std::string& input, const std::string& base) {
   }
   // Everything after the authority comes from the parser's own href: its
   // getters drop an empty query's '?' and an empty fragment's '#'.
-  const std::string written = std::string(url->get_protocol()) + "//" +
-                              authority +
-                              std::string(href.substr(pathnameStart));
+  std::string written(url->get_protocol());
+  written.append("//").append(authority).append(href.substr(pathnameStart));
   auto reparsed = ada::parse<ada::url_aggregator>(written, nullptr);
   if (reparsed && reparsed->get_href() == href) {
-    result.href = written;
+    result.href = std::move(written);
   }
   return result;
 }
@@ -109,21 +130,15 @@ std::string NormalizeHttpModuleUrl(const std::string& input) {
   if (first == input.size() || (input[first] != 'h' && input[first] != 'H')) {
     return std::string();
   }
-  const ModuleUrl url = ParseModuleUrl(input, std::string());
+  const ModuleUrl url = ParseModuleUrl(input, std::string_view());
   if (url.parsed) {
     return url.http ? url.href : std::string();
   }
-  return IsHttpRegistryKey(input) ? input : std::string();
+  return loader::IsHttpRegistryKey(input) ? input : std::string();
 }
 
-std::string BlobStoreUrl(const std::string& input) {
-  // Fast reject only, as in NormalizeHttpModuleUrl.
-  size_t first = 0;
-  while (first < input.size() &&
-         static_cast<unsigned char>(input[first]) <= 0x20) {
-    first++;
-  }
-  if (first == input.size() || (input[first] != 'b' && input[first] != 'B')) {
+std::string BlobStoreUrl(std::string_view input) {
+  if (!StartsWithBlobScheme(input)) {
     return std::string();
   }
   auto url = ada::parse<ada::url_aggregator>(input, nullptr);
@@ -134,4 +149,4 @@ std::string BlobStoreUrl(const std::string& input) {
   return std::string(url->get_href());
 }
 
-}  // namespace tns
+}  // namespace nativescript::common::platform

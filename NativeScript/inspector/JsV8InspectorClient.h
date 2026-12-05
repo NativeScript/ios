@@ -105,6 +105,9 @@ class JsV8InspectorClient : V8InspectorClient {
   tns::Runtime* runtime_;
   v8::Isolate* isolate_;
   tns::IsolateWrapper isolateWrapper_;
+  // The main isolate's loader configuration, for the threads that read file
+  // URLs without its Locker.
+  std::shared_ptr<const nativescript::common::LoaderConfig> loaderConfig_;
   // The runtime's loop. Outlives the runtime, after which it drops posts.
   std::shared_ptr<tns::EventLoop> eventLoop_;
   // Work for the main isolate. Connect and disconnect go through the same

@@ -19,6 +19,7 @@
 #include "ModuleUrl.h"
 #include "RuntimeConfig.h"
 #include "ns/http/ModuleTransport.h"
+#include "ns/loader/LoaderState.h"
 
 namespace tns {
 
@@ -37,7 +38,8 @@ std::string CanonicalizeHttpUrlKey(const std::string& url) {
 
 std::string CanonicalizeNormalizedHttpUrlKey(const std::string& normalizedUrl) {
   return nativescript::common::http::CanonicalizeNormalizedHttpUrlKey(
-      normalizedUrl, CanonicalizationConfigForCurrentIsolate());
+      normalizedUrl,
+      nativescript::common::loader::CanonicalizationConfigFor(v8::Isolate::TryGetCurrent()));
 }
 
 std::optional<std::vector<std::optional<std::string>>> RemoteModuleAllowlistItems(id value) {
