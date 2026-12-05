@@ -30,7 +30,7 @@ Local<Private> BrandOf(Isolate* isolate, DomExceptionBrandState* state) {
   return state->brand.Get(isolate);
 }
 
-// Empty once teardown has begun — callers bail to their fallback.
+// Empty once the isolate's Caches is gone — callers bail to their fallback.
 Local<Private> DomExceptionBrand(Isolate* isolate) {
   auto* state = Caches::StateFor<DomExceptionBrandState>(isolate);
   if (state == nullptr) {

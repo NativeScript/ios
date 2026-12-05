@@ -43,7 +43,9 @@ class InspectorSessions::Channel final : public V8Inspector::Channel {
 
 InspectorSessions::InspectorSessions(Isolate* isolate, int contextGroupId, Output output)
     : isolate_(isolate), contextGroupId_(contextGroupId), output_(std::move(output)) {
-  if (auto* slot = tns::Caches::StateFor<SessionsSlot>(isolate_)) {
+  auto* slot = tns::Caches::IsTearingDown(isolate_) ? nullptr
+                                                    : tns::Caches::StateFor<SessionsSlot>(isolate_);
+  if (slot != nullptr) {
     slot->sessions = this;
     isolate_->AddBeforeCallEnteredCallback(OnCallEntered);
     isolate_->AddCallCompletedCallback(OnCallCompleted);

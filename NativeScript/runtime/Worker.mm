@@ -757,6 +757,9 @@ void Worker::OnMessageCallback(Isolate* isolate, Local<Object> receiver,
   // Callers drain a whole batch under one scope; without this the handles of
   // every message in the batch stay alive until the batch ends.
   HandleScope handleScope(isolate);
+  if (Caches::IsTearingDown(isolate)) {
+    return;
+  }
   WorkerEventsState* state = Caches::StateFor<WorkerEventsState>(isolate);
   if (state == nullptr || state->emitMessage.IsEmpty()) {
     return;
@@ -801,6 +804,9 @@ MaybeLocal<Value> Worker::EmitError(Isolate* isolate, Local<Object> receiver,
                                     const std::string& message, const std::string& source,
                                     const std::string& stackTrace, int lineNumber,
                                     Local<v8::String> errorName, Local<v8::String> errorMessage) {
+  if (Caches::IsTearingDown(isolate)) {
+    return MaybeLocal<Value>();
+  }
   WorkerEventsState* state = Caches::StateFor<WorkerEventsState>(isolate);
   if (state == nullptr || state->emitError.IsEmpty()) {
     return MaybeLocal<Value>();
@@ -817,6 +823,9 @@ MaybeLocal<Value> Worker::EmitError(Isolate* isolate, Local<Object> receiver,
 }
 
 void Worker::EmitEnded(Isolate* isolate, Local<Object> receiver) {
+  if (Caches::IsTearingDown(isolate)) {
+    return;
+  }
   WorkerEventsState* state = Caches::StateFor<WorkerEventsState>(isolate);
   if (state == nullptr || state->emitEnded.IsEmpty()) {
     return;

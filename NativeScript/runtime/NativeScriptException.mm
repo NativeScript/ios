@@ -613,7 +613,7 @@ void PromiseRejectionTracker::DrainIfPending(Isolate* isolate) {
   // HasPending is an atomic read: OnReject can run on any thread holding the
   // v8::Locker, so pending_ itself must only be touched under the lock below.
   // The event loop runs v8 tasks before Runtime::Init creates the context.
-  if (cache == nullptr || !cache->IsValid() || !cache->HasContext() ||
+  if (cache == nullptr || cache->IsTearingDown() || !cache->HasContext() ||
       cache->PromiseRejections == nullptr || !cache->PromiseRejections->HasPending()) {
     return;
   }

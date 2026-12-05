@@ -83,6 +83,11 @@ bool NativelyOwnedWithoutJS(Isolate* isolate, id obj) {
 }
 
 void ReconcileOwnershipBeforeGC(Isolate* isolate, GCType, GCCallbackFlags) {
+  // The teardown walk deletes registrations without forgetting them, so
+  // `managed` can hold freed states from then on.
+  if (Caches::IsTearingDown(isolate)) {
+    return;
+  }
   OwnershipTracking* tracking = Caches::StateFor<OwnershipTracking>(isolate);
   if (tracking == nullptr) {
     return;
@@ -199,7 +204,8 @@ void NoteStateLostCandidate(Isolate* isolate, Local<Object> obj, id target) {
     return;
   }
 
-  auto* state = Caches::StateFor<WrapperLifetimeState>(isolate);
+  auto* state =
+      Caches::IsTearingDown(isolate) ? nullptr : Caches::StateFor<WrapperLifetimeState>(isolate);
   if (state == nullptr) {
     discardSlot();
     return;
@@ -312,9 +318,9 @@ void DrainDeferredReleases(DeferredReleases* pending) {
 }
 
 // The queue to hand a release to, or null when the caller releases inline.
-// Created by Init, so a collection on another thread never creates it; read
-// without the validity check because a collection can still run on another
-// thread between InvalidateIsolate and teardown, which drains it.
+// Created by Init, so a collection on another thread never creates it. A
+// collection can still run on another thread once teardown has begun, which
+// drains the queue.
 DeferredReleases* DeferralQueue(Isolate* isolate, bool bornOnRuntimeThread) {
   if (!bornOnRuntimeThread || OnRuntimeThreadOf(isolate)) {
     return nullptr;
@@ -491,6 +497,9 @@ void ObjectManager::DisposeAllRegistered(Isolate* isolate) {
 
 void ObjectManager::ManageOwnership(Isolate* isolate, ObjCDataWrapper* wrapper,
                                     ObjectWeakCallbackState* state) {
+  if (Caches::IsTearingDown(isolate)) {
+    return;
+  }
   OwnershipTracking* tracking = Caches::StateFor<OwnershipTracking>(isolate);
   if (tracking == nullptr || state == nullptr) {
     return;

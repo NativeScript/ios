@@ -75,8 +75,8 @@ using ModuleHandleMap =
 // v8::Module handles for `isolate`. Keyed by v8::Isolate* (not thread) because
 // v8::Global<Module> handles are isolate-bound; see the long-form comment above
 // the definition in ModuleInternalCallbacks.mm for the cross-isolate-handle bug
-// this prevents. The map lives in a Caches state slot, so this returns null
-// once the isolate's teardown has begun — callers must bail.
+// this prevents. Null once the isolate's teardown has begun — callers must
+// bail.
 ModuleHandleMap* ModuleRegistryFor(v8::Isolate* isolate);
 
 // Mark every in-flight async graph load owned by `isolate` dead and Reset

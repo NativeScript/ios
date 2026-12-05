@@ -50,8 +50,8 @@ Interop::JSBlock::JSBlockDescriptor Interop::JSBlock::kJSBlockDescriptor = {
             // deadlocks if this isolate is waiting for that Locker in turn.
             // Blocks shared between isolates carry that risk.
             //
-            // Validity is not the test here: the slot stays reachable after
-            // the isolate is invalidated, by JS still running under the Locker
+            // The teardown flag is not the test here: the slot stays reachable
+            // once teardown has begun, by JS still running under the Locker
             // and by the teardown's own walk of registered objects. Until the
             // gate closes, the wrapper is only freed once the slot is cleared.
             {

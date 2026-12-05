@@ -51,7 +51,7 @@ struct ProbeState {
 bool ForEachInstance(Isolate* isolate, void* context,
                      void (*visit)(void* context, const Instance& instance)) {
   std::shared_ptr<Caches> cache = Caches::Get(isolate);
-  if (cache == nullptr || !cache->IsValid()) {
+  if (cache == nullptr || cache->IsTearingDown()) {
     return false;
   }
   // A wrapper built for an object whose previous wrapper's release is still
@@ -117,12 +117,16 @@ void DrainReleases(Isolate* isolate) {
 }
 
 void* IsolateState(Isolate* isolate) {
+  if (Caches::IsTearingDown(isolate)) {
+    return nullptr;
+  }
   ProbeState* probe = Caches::StateFor<ProbeState>(isolate);
   return probe != nullptr ? probe->state : nullptr;
 }
 
 bool SetIsolateState(Isolate* isolate, void* state, void (*destroy)(void*)) {
-  ProbeState* probe = Caches::StateFor<ProbeState>(isolate);
+  ProbeState* probe =
+      Caches::IsTearingDown(isolate) ? nullptr : Caches::StateFor<ProbeState>(isolate);
   if (probe == nullptr) {
     return false;
   }

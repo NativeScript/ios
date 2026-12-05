@@ -424,8 +424,12 @@ struct ModuleLoaderState {
 };
 
 // This isolate's loader state, or null once teardown has begun — callers must
-// bail, not recreate state.
+// bail: QuiesceModuleLoadsForIsolate kills only the loads that exist when it
+// runs, so none may start after it.
 ModuleLoaderState* ModuleLoaderStateFor(v8::Isolate* isolate) {
+  if (Caches::IsTearingDown(isolate)) {
+    return nullptr;
+  }
   return Caches::StateFor<ModuleLoaderState>(isolate);
 }
 
@@ -1690,7 +1694,7 @@ bool HasPendingAsyncModuleGraphWork() {
 // load's shared_ptr past teardown, so the slot destructor alone cannot cover
 // these. Called from QuiesceModuleLoadsForIsolate.
 static void KillAsyncGraphLoadsForIsolate(v8::Isolate* isolate) {
-  // Runtime invalidates the Caches before quiescing, so StateFor would be null.
+  // Teardown has begun, so ModuleLoaderStateFor would be null.
   auto* state = Caches::ExistingStateFor<ModuleLoaderState>(isolate);
   if (state == nullptr) {
     return;
