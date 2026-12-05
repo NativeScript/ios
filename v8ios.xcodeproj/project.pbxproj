@@ -386,6 +386,7 @@
 		5C0AA1C00000000000000070 /* CodeCache.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000060 /* CodeCache.cpp */; };
 		5C0AA1C00000000000000071 /* CodeCacheQueue.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000061 /* CodeCacheQueue.cpp */; };
 		5C0AA1C00000000000000072 /* FileCompile.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000062 /* FileCompile.cpp */; };
+		5C0AA1C00000000000000073 /* ModuleIdentity.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000063 /* ModuleIdentity.cpp */; };
 		5C0AA1C00000000000000031 /* RuntimeCommonPlatform.mm in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000030 /* RuntimeCommonPlatform.mm */; };
 		5C0AA1C00000000000000007 /* libRuntimeCommon.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000003 /* libRuntimeCommon.a */; };
 /* End PBXBuildFile section */
@@ -982,6 +983,7 @@
 		5C0AA1C00000000000000060 /* CodeCache.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = CodeCache.cpp; path = src/loader/CodeCache.cpp; sourceTree = "<group>"; };
 		5C0AA1C00000000000000061 /* CodeCacheQueue.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = CodeCacheQueue.cpp; path = src/loader/CodeCacheQueue.cpp; sourceTree = "<group>"; };
 		5C0AA1C00000000000000062 /* FileCompile.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = FileCompile.cpp; path = src/loader/FileCompile.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000063 /* ModuleIdentity.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = ModuleIdentity.cpp; path = src/loader/ModuleIdentity.cpp; sourceTree = "<group>"; };
 		5C0AA1C00000000000000030 /* RuntimeCommonPlatform.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = RuntimeCommonPlatform.mm; sourceTree = "<group>"; };
 		5C0AA1C00000000000000003 /* libRuntimeCommon.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libRuntimeCommon.a; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -1823,6 +1825,7 @@
 				5C0AA1C00000000000000060 /* CodeCache.cpp */,
 				5C0AA1C00000000000000061 /* CodeCacheQueue.cpp */,
 				5C0AA1C00000000000000062 /* FileCompile.cpp */,
+				5C0AA1C00000000000000063 /* ModuleIdentity.cpp */,
 			);
 			path = "runtime-common";
 			sourceTree = "<group>";
@@ -2750,6 +2753,7 @@
 				5C0AA1C00000000000000070 /* CodeCache.cpp in Sources */,
 				5C0AA1C00000000000000071 /* CodeCacheQueue.cpp in Sources */,
 				5C0AA1C00000000000000072 /* FileCompile.cpp in Sources */,
+				5C0AA1C00000000000000073 /* ModuleIdentity.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

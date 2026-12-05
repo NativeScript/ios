@@ -33,6 +33,7 @@
 #include "NativeScriptPlatform.h"
 #include "Runtime.h"
 #include "RuntimeConfig.h"
+#include "ada/ada.h"
 
 namespace nativescript::common::platform {
 
@@ -159,6 +160,32 @@ std::string NormalizeHttpModuleUrl(const std::string& input) {
 }
 
 std::string HttpUrlOrigin(const std::string& url) { return tns::HttpUrlOrigin(url); }
+
+std::optional<UrlParts> ParseUrl(std::string_view input, std::string_view base) {
+  ada::result<ada::url_aggregator> url;
+  if (base.empty()) {
+    url = ada::parse<ada::url_aggregator>(input, nullptr);
+  } else {
+    auto baseUrl = ada::parse<ada::url_aggregator>(base, nullptr);
+    if (!baseUrl) {
+      return std::nullopt;
+    }
+    url = ada::parse<ada::url_aggregator>(input, &baseUrl.value());
+  }
+  if (!url) {
+    return std::nullopt;
+  }
+  UrlParts parts;
+  parts.href = std::string(url->get_href());
+  parts.protocol = std::string(url->get_protocol());
+  parts.host = std::string(url->get_host());
+  parts.pathname = std::string(url->get_pathname());
+  if (url->has_search()) {
+    const std::string_view search = url->get_search();
+    parts.query = search.empty() ? std::string() : std::string(search.substr(1));
+  }
+  return parts;
+}
 
 // Runs once, under the core's state mutex, on whichever thread first needs the
 // loader; it reads app config and launch arguments only.
