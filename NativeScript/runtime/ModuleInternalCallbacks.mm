@@ -34,6 +34,7 @@
 #include "NsBuiltinModules.h"
 #include "Runtime.h"  // for GetAppConfigValue
 #include "RuntimeConfig.h"
+#include "ns/JsError.h"
 
 // Do NOT pull all v8 symbols into namespace here; String would clash with
 // other typedefs inside the NativeScript codebase. We refer to v8 symbols
@@ -2348,6 +2349,12 @@ static void AsyncGraphCompileLocalModule(const std::shared_ptr<AsyncGraphLoad>& 
       TNS_DEBUG(Esm, "[graph][local-compile-fail] %s %s (left to the resolver)", path.c_str(),
                 ex.getMessage().c_str());
       return;
+    } catch (nativescript::common::JsError& ex) {
+      TNS_DEBUG(Esm, "[graph][local-compile-fail] %s %s (left to the resolver)", path.c_str(),
+                ex.what());
+      return;
+    } catch (nativescript::common::Terminated&) {
+      return;
     }
     if (!compiled) {
       TNS_DEBUG(Esm, "[graph][local-compile-fail] %s %s (left to the resolver)", path.c_str(),
@@ -3505,6 +3512,12 @@ static v8::MaybeLocal<v8::Module> LoadResolvedFileModule(v8::Isolate* isolate,
   } catch (NativeScriptException& ex) {
     ex.ReThrowToV8(isolate);
     return v8::MaybeLocal<v8::Module>();
+  } catch (nativescript::common::JsError& ex) {
+    ex.ThrowToV8(isolate);
+    return v8::MaybeLocal<v8::Module>();
+  } catch (nativescript::common::Terminated& ex) {
+    ex.ThrowToV8(isolate);
+    return v8::MaybeLocal<v8::Module>();
   }
 }
 
@@ -3736,6 +3749,37 @@ static std::string DynamicImportReferrerKey(v8::Isolate* isolate,
   return CanonicalizeRegistryKey(resourceName);
 }
 
+// Delivers `error` through an import() promise; on a terminating isolate,
+// which can build no reason, the promise stays pending.
+static void RejectWithJsError(v8::Isolate* isolate, v8::Local<v8::Context> context,
+                              v8::Local<v8::Promise::Resolver> resolver,
+                              const nativescript::common::JsError& error) {
+  v8::Local<v8::Value> reason = error.ToV8(isolate);
+  if (!reason.IsEmpty()) {
+    resolver->Reject(context, reason).FromMaybe(false);
+  }
+}
+
+// Rejects an import() promise with the error Terminated::ThrowToV8 builds
+// while the termination is only requested; once V8 is terminating it builds
+// none and the promise stays pending.
+static void RejectWithTerminated(v8::Isolate* isolate, v8::Local<v8::Context> context,
+                                 v8::Local<v8::Promise::Resolver> resolver,
+                                 const nativescript::common::Terminated& terminated) {
+  v8::Local<v8::Value> reason;
+  {
+    v8::TryCatch tc(isolate);
+    terminated.ThrowToV8(isolate);
+    if (tc.HasCaught() && !tc.HasTerminated()) {
+      reason = tc.Exception();
+    }
+    tc.Reset();
+  }
+  if (!reason.IsEmpty()) {
+    resolver->Reject(context, reason).FromMaybe(false);
+  }
+}
+
 // Links and evaluates the file module `resolution` names once its graph walk
 // has ended, and settles `resolver` with the outcome. The walk leaves JSON,
 // and any module it could not compile, to the load below, which also replaces
@@ -3913,6 +3957,11 @@ static void SettleFileDynamicImport(v8::Isolate* isolate, v8::Local<v8::Context>
       nativeTc.Reset();
     }
     resolver->Reject(context, reason).FromMaybe(false);
+  } catch (nativescript::common::JsError& ex) {
+    TNS_DEBUG(Esm, "[dyn-import] ✗ native failed %s", normalizedSpec.c_str());
+    RejectWithJsError(isolate, context, resolver, ex);
+  } catch (nativescript::common::Terminated& ex) {
+    RejectWithTerminated(isolate, context, resolver, ex);
   }
 }
 
@@ -4606,6 +4655,11 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
       nativeTc.Reset();
     }
     resolver->Reject(context, reason).FromMaybe(false);
+  } catch (nativescript::common::JsError& ex) {
+    TNS_DEBUG(Esm, "[dyn-import] ✗ native failed %s", [specStr UTF8String]);
+    RejectWithJsError(isolate, context, resolver, ex);
+  } catch (nativescript::common::Terminated& ex) {
+    RejectWithTerminated(isolate, context, resolver, ex);
   }
 
   return scope.Escape(resolver->GetPromise());

@@ -12,6 +12,8 @@
 #include "src/inspector/v8-runtime-agent-impl.h"
 #include "src/inspector/v8-stack-trace-impl.h"
 
+#include "ns/JsError.h"
+
 #include "Caches.h"
 #include "Helpers.h"
 #include "HttpLoader.h"
@@ -1567,6 +1569,9 @@ void JsV8InspectorClient::registerModules() {
       // Inspector modules are optional tooling; a failure must not take the
       // app down, but it must be visible.
       Log(@"Inspector modules failed to load: %s", ex.getMessage().c_str());
+    } catch (nativescript::common::JsError& ex) {
+      Log(@"Inspector modules failed to load: %s", ex.what());
+    } catch (nativescript::common::Terminated&) {
     }
     // FIXME: This triggers some DCHECK failures, due to the entered v8::Context in
     // Runtime::init().

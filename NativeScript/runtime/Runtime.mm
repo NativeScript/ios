@@ -1,5 +1,4 @@
 #include "Runtime.h"
-#include "DataWrapper.h"
 #include <chrono>
 #include <string>
 #include "ArgConverter.h"
@@ -7,6 +6,7 @@
 #include "Caches.h"
 #include "Console.h"
 #include "Constants.h"
+#include "DataWrapper.h"
 #include "ErrorEvents.h"
 #include "Events.h"
 #include "ExternalMemory.h"
@@ -29,6 +29,7 @@
 #include "WeakRef.h"
 #include "Worker.h"
 #include "generated/Version.h"
+#include "ns/JsError.h"
 
 #include "IsolateWrapper.h"
 
@@ -216,6 +217,21 @@ static bool ShouldEnableJit() {
 }
 #endif
 
+const std::string& Runtime::V8Flags() {
+  // Computed once: V8 freezes its flags at V8::Initialize(), so a later
+  // restartWithConfig with another IsDebug keeps running under these.
+  static const std::string flags = [] {
+    std::string result = RuntimeConfig.IsDebug ? "--expose_gc" : "--expose_gc --no-lazy";
+#if TARGET_OS_MACCATALYST
+    if (!ShouldEnableJit()) {
+      result += " --jitless";
+    }
+#endif
+    return result;
+  }();
+  return flags;
+}
+
 Runtime::Runtime(const RuntimeOptions& options) : workerId_(options.workerId) {
   currentRuntime_ = this;
   workerCache_ = Caches::Workers;
@@ -229,12 +245,7 @@ Runtime::Runtime(const RuntimeOptions& options) : workerId_(options.workerId) {
     // Flags must be set before V8::Initialize(), which freezes them; changing a
     // flag afterwards aborts the process. iOS V8 is built in lite mode, which
     // already implies --jitless; only Mac Catalyst decides at launch.
-    std::string flags = RuntimeConfig.IsDebug ? "--expose_gc" : "--expose_gc --no-lazy";
-#if TARGET_OS_MACCATALYST
-    if (!ShouldEnableJit()) {
-      flags += " --jitless";
-    }
-#endif
+    const std::string& flags = V8Flags();
     V8::SetFlagsFromString(flags.c_str(), flags.size());
 
     // wrap the default platform so foreground tasks ride each runtime
@@ -531,6 +542,12 @@ void Runtime::RunMainScript() {
     // before unwinding so it survives even if the terminate handler doesn't
     // print exception details.
     Log(@"Fatal: the main module failed to run: %s", ex.getMessage().c_str());
+    throw;
+  } catch (nativescript::common::JsError& ex) {
+    Log(@"Fatal: the main module failed to run: %s", ex.what());
+    throw;
+  } catch (nativescript::common::Terminated& ex) {
+    Log(@"Fatal: the main module failed to run: %s", ex.what());
     throw;
   }
 }

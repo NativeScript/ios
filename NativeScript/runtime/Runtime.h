@@ -103,6 +103,10 @@ class Runtime {
 
   static void Initialize();
 
+  // The string passed to v8::V8::SetFlagsFromString, which the first runtime
+  // of the process applies. Reads app config, so RuntimeConfig must be set.
+  static const std::string& V8Flags();
+
   static Runtime* GetCurrentRuntime() { return currentRuntime_; }
 
   static Runtime* GetRuntime(v8::Isolate* isolate);

@@ -15,6 +15,7 @@
 #include "ObjectManager.h"
 #include "Runtime.h"
 #include "RuntimeConfig.h"
+#include "ns/JsError.h"
 
 using namespace v8;
 
@@ -545,6 +546,14 @@ void Worker::ConstructorCallback(const FunctionCallbackInfo<Value>& info) {
           HandleScope handle_scope(isolate);
           ex.ReThrowToV8(isolate);
         }
+      } catch (nativescript::common::JsError& ex) {
+        if (!worker->IsTerminating()) {
+          Isolate::Scope isolate_scope(isolate);
+          HandleScope handle_scope(isolate);
+          ex.ThrowToV8(isolate);
+        }
+      } catch (nativescript::common::Terminated&) {
+        // nothing may be thrown on a terminating isolate
       }
 
       // The entry was cut short — by terminate(), or by the near-heap-limit

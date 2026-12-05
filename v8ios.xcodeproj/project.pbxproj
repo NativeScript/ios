@@ -375,6 +375,14 @@
 		5C0AA1C00000000000000023 /* ModuleFetch.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000013 /* ModuleFetch.cpp */; };
 		5C0AA1C00000000000000024 /* ModuleResponse.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000014 /* ModuleResponse.cpp */; };
 		5C0AA1C00000000000000025 /* RemoteModuleAllowlist.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000015 /* RemoteModuleAllowlist.cpp */; };
+		5C0AA1C00000000000000050 /* HeaderCheck.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000040 /* HeaderCheck.cpp */; };
+		5C0AA1C00000000000000051 /* IsolateStateBag.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000041 /* IsolateStateBag.cpp */; };
+		5C0AA1C00000000000000052 /* JsError.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000042 /* JsError.cpp */; };
+		5C0AA1C00000000000000053 /* Loop.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000043 /* Loop.cpp */; };
+		5C0AA1C00000000000000054 /* Thread.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000044 /* Thread.cpp */; };
+		5C0AA1C00000000000000055 /* Utf8.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000045 /* Utf8.cpp */; };
+		5C0AA1C00000000000000056 /* V8Flags.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000046 /* V8Flags.cpp */; };
+		5C0AA1C00000000000000057 /* V8Helpers.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000047 /* V8Helpers.cpp */; };
 		5C0AA1C00000000000000031 /* RuntimeCommonPlatform.mm in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000030 /* RuntimeCommonPlatform.mm */; };
 		5C0AA1C00000000000000007 /* libRuntimeCommon.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000003 /* libRuntimeCommon.a */; };
 /* End PBXBuildFile section */
@@ -960,6 +968,14 @@
 		5C0AA1C00000000000000013 /* ModuleFetch.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = ModuleFetch.cpp; path = src/http/ModuleFetch.cpp; sourceTree = "<group>"; };
 		5C0AA1C00000000000000014 /* ModuleResponse.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = ModuleResponse.cpp; path = src/http/ModuleResponse.cpp; sourceTree = "<group>"; };
 		5C0AA1C00000000000000015 /* RemoteModuleAllowlist.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = RemoteModuleAllowlist.cpp; path = src/http/RemoteModuleAllowlist.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000040 /* HeaderCheck.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = HeaderCheck.cpp; path = src/HeaderCheck.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000041 /* IsolateStateBag.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = IsolateStateBag.cpp; path = src/IsolateStateBag.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000042 /* JsError.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = JsError.cpp; path = src/JsError.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000043 /* Loop.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = Loop.cpp; path = src/Loop.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000044 /* Thread.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = Thread.cpp; path = src/Thread.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000045 /* Utf8.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = Utf8.cpp; path = src/Utf8.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000046 /* V8Flags.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = V8Flags.cpp; path = src/V8Flags.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000047 /* V8Helpers.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = V8Helpers.cpp; path = src/V8Helpers.cpp; sourceTree = "<group>"; };
 		5C0AA1C00000000000000030 /* RuntimeCommonPlatform.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = RuntimeCommonPlatform.mm; sourceTree = "<group>"; };
 		5C0AA1C00000000000000003 /* libRuntimeCommon.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libRuntimeCommon.a; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -1790,6 +1806,14 @@
 				5C0AA1C00000000000000013 /* ModuleFetch.cpp */,
 				5C0AA1C00000000000000014 /* ModuleResponse.cpp */,
 				5C0AA1C00000000000000015 /* RemoteModuleAllowlist.cpp */,
+				5C0AA1C00000000000000040 /* HeaderCheck.cpp */,
+				5C0AA1C00000000000000041 /* IsolateStateBag.cpp */,
+				5C0AA1C00000000000000042 /* JsError.cpp */,
+				5C0AA1C00000000000000043 /* Loop.cpp */,
+				5C0AA1C00000000000000044 /* Thread.cpp */,
+				5C0AA1C00000000000000045 /* Utf8.cpp */,
+				5C0AA1C00000000000000046 /* V8Flags.cpp */,
+				5C0AA1C00000000000000047 /* V8Helpers.cpp */,
 			);
 			path = "runtime-common";
 			sourceTree = "<group>";
@@ -2706,6 +2730,14 @@
 				5C0AA1C00000000000000023 /* ModuleFetch.cpp in Sources */,
 				5C0AA1C00000000000000024 /* ModuleResponse.cpp in Sources */,
 				5C0AA1C00000000000000025 /* RemoteModuleAllowlist.cpp in Sources */,
+				5C0AA1C00000000000000050 /* HeaderCheck.cpp in Sources */,
+				5C0AA1C00000000000000051 /* IsolateStateBag.cpp in Sources */,
+				5C0AA1C00000000000000052 /* JsError.cpp in Sources */,
+				5C0AA1C00000000000000053 /* Loop.cpp in Sources */,
+				5C0AA1C00000000000000054 /* Thread.cpp in Sources */,
+				5C0AA1C00000000000000055 /* Utf8.cpp in Sources */,
+				5C0AA1C00000000000000056 /* V8Flags.cpp in Sources */,
+				5C0AA1C00000000000000057 /* V8Helpers.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -246,6 +246,7 @@ static void DestroyMainRuntime() {
     Runtime::Initialize();
     StartStdioForwarding();
     DestroyMainRuntime();
+    RefreshLoaderConfig();
     std::chrono::high_resolution_clock::time_point t1 = std::chrono::high_resolution_clock::now();
     runtime_ = new Runtime();
     Isolate* isolate = runtime_->GetIsolate();

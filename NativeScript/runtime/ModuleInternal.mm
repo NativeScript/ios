@@ -19,6 +19,7 @@
 #include "Runtime.h"
 #include "RuntimeConfig.h"
 #include "napi/NapiModules.h"
+#include "ns/JsError.h"
 
 using namespace v8;
 
@@ -244,6 +245,13 @@ void ModuleInternal::RunModule(Isolate* isolate, std::string path) {
         Log(@"***** JavaScript exception occurred *****");
         Log(@"Error loading ES module: %s", path.c_str());
         Log(@"Exception: %s", ex.getMessage().c_str());
+      }
+      throw;
+    } catch (const nativescript::common::JsError& ex) {
+      if (RuntimeConfig.IsDebug) {
+        Log(@"***** JavaScript exception occurred *****");
+        Log(@"Error loading ES module: %s", path.c_str());
+        Log(@"Exception: %s", ex.what());
       }
       throw;
     }
@@ -626,6 +634,13 @@ void ModuleInternal::RequireCallback(const FunctionCallbackInfo<Value>& info) {
               callingModuleDirName.c_str(),
               fullPath != nil ? [fullPath UTF8String] : "<unresolved>", ex.getMessage().c_str());
     ex.ReThrowToV8(isolate);
+  } catch (nativescript::common::JsError& ex) {
+    TNS_DEBUG(Esm, "[require][fail] module=%s from=%s resolved=%s: %s", moduleName.c_str(),
+              callingModuleDirName.c_str(),
+              fullPath != nil ? [fullPath UTF8String] : "<unresolved>", ex.what());
+    ex.ThrowToV8(isolate);
+  } catch (nativescript::common::Terminated& ex) {
+    ex.ThrowToV8(isolate);
   }
 }
 

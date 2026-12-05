@@ -1,5 +1,7 @@
 #include "EventLoop.h"
 
+#include "ns/JsError.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -29,6 +31,10 @@ void RunGuarded(F&& body) {
   } catch (tns::NativeScriptException& ex) {
     Log(@"NativeScript: uncaught NativeScriptException in event loop task: %s",
         ex.getMessage().c_str());
+  } catch (nativescript::common::JsError& ex) {
+    Log(@"NativeScript: uncaught error in event loop task: %s", ex.what());
+  } catch (nativescript::common::Terminated&) {
+    // the isolate is terminating; there is nothing left to report to
   } catch (std::exception& ex) {
     Log(@"NativeScript: c++ exception in event loop task: %s", ex.what());
   }

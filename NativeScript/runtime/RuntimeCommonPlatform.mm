@@ -1,16 +1,21 @@
 // The link-time platform functions of the runtime-common core.
 //
 // ns/Platform.h declares a function named Log, which Helpers.h defines as a
-// macro, so it is included first and the definition below names it in
-// parentheses.
+// macro, so the core headers come before Helpers.h and the definition below
+// names it in parentheses.
+#include "ns/LoaderConfig.h"
 #include "ns/Platform.h"
+#include "ns/RuntimeAccess.h"
+#include "ns/Thread.h"
 #include "ns/http/ModuleTransport.h"
 
 #import <Foundation/Foundation.h>
+#include <pthread/qos.h>
 
 #include <string>
 #include <string_view>
 
+#include "Caches.h"
 #include "Helpers.h"
 #include "HttpLoader.h"
 #include "ModuleUrl.h"
@@ -27,11 +32,45 @@ tns::LogCategory ToLogCategory(TraceCategory category) {
       return tns::LogCategory::Esm;
     case TraceCategory::kFetch:
       return tns::LogCategory::Fetch;
+    case TraceCategory::kRegistry:
+      return tns::LogCategory::Registry;
   }
   return tns::LogCategory::Esm;
 }
 
+LoaderConfig& LoaderConfigStorage() {
+  static LoaderConfig config;
+  return config;
+}
+
 }  // namespace
+
+const LoaderConfig& Loader() { return LoaderConfigStorage(); }
+
+void ApplyThreadPriority(ThreadPriority priority) {
+  qos_class_t qos = QOS_CLASS_USER_INITIATED;
+  switch (priority) {
+    case ThreadPriority::kUserInitiated:
+      qos = QOS_CLASS_USER_INITIATED;
+      break;
+    case ThreadPriority::kUtility:
+      qos = QOS_CLASS_UTILITY;
+      break;
+  }
+  pthread_set_qos_class_self_np(qos, 0);
+}
+
+void RunJob(const std::function<void()>& job) {
+  @autoreleasepool {
+    job();
+  }
+}
+
+bool IsRuntimeAlive(v8::Isolate* isolate) { return tns::Runtime::GetRuntime(isolate) != nullptr; }
+
+v8::Local<v8::Context> MainContext(v8::Isolate* isolate) {
+  return tns::Caches::Get(isolate)->GetContext();
+}
 
 void(Log)(std::string_view message) {
   const std::string line(message);
@@ -86,3 +125,21 @@ http::HttpLoaderConfig ReadHttpLoaderConfig() {
 http::ModuleTransport& HttpTransport() { return tns::ModuleHttpTransport(); }
 
 }  // namespace nativescript::common::platform
+
+namespace tns {
+
+void RefreshLoaderConfig() {
+  nativescript::common::LoaderConfig& config =
+      nativescript::common::platform::LoaderConfigStorage();
+  config.appRoot = RuntimeConfig.ApplicationPath;
+  config.reportedPathPrefix = RuntimeConfig.BaseDir;
+  config.isDebug = RuntimeConfig.IsDebug;
+  config.codeCacheEnabled = !RuntimeConfig.IsDebug;
+  @autoreleasepool {
+    NSArray* caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+    config.codeCacheDir = caches.count > 0 ? [caches[0] UTF8String] : "";
+  }
+  config.v8Flags = Runtime::V8Flags();
+}
+
+}  // namespace tns
