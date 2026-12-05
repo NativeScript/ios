@@ -3548,8 +3548,7 @@ v8::MaybeLocal<v8::Module> ResolveModuleCallback(v8::Local<v8::Context> context,
       return LoadHttpModuleForUrl(isolate, context, resolution.url);
     case ModuleResolution::Kind::kBlob:
     case ModuleResolution::Kind::kUnresolved: {
-      // Surfaced as an exception rather than left to ReadModule(), which would
-      // abort the process trying to open a directory.
+      // There is no file to read: report what failed to resolve.
       isolate->ThrowException(
           v8::Exception::Error(tns::ToV8String(isolate, UnresolvedModuleMessage(resolution))));
       return v8::MaybeLocal<v8::Module>();

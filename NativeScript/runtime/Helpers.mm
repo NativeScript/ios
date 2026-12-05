@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -69,38 +70,46 @@ bool tns::Exists(const char* fullPath) {
 }
 
 Local<v8::String> tns::ReadModule(Isolate* isolate, const std::string& filePath) {
-  struct stat finfo;
+  static constexpr char prefix[] = "(function(module, exports, require, __filename, __dirname) { ";
+  static constexpr char suffix[] = "\n})";
+  constexpr size_t prefixLength = sizeof(prefix) - 1;
+  constexpr size_t suffixLength = sizeof(suffix) - 1;
 
   int file = open(filePath.c_str(), O_RDONLY);
   if (file < 0) {
     throw NativeScriptException(isolate, "Cannot read module " + filePath);
   }
 
-  fstat(file, &finfo);
-  long length = finfo.st_size;
+  struct stat finfo;
+  if (fstat(file, &finfo) != 0) {
+    close(file);
+    throw NativeScriptException(isolate, "Cannot read module " + filePath);
+  }
+  size_t length = finfo.st_size;
 
-  char* newBuffer = new char[length + 128];
-  strcpy(newBuffer,
-         "(function(module, exports, require, __filename, __dirname) { ");  // 61 Characters
-  read(file, &newBuffer[61], length);
+  size_t sourceLength = prefixLength + length + suffixLength;
+  std::unique_ptr<char[]> source(new char[sourceLength]);
+  memcpy(source.get(), prefix, prefixLength);
+  char* body = source.get() + prefixLength;
+  size_t bytesRead = 0;
+  while (bytesRead < length) {
+    ssize_t n = read(file, body + bytesRead, length - bytesRead);
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    if (n <= 0) {
+      break;
+    }
+    bytesRead += n;
+  }
   close(file);
-  length += 61;
+  if (bytesRead != length) {
+    throw NativeScriptException(isolate, "Cannot read module " + filePath);
+  }
+  memcpy(body + length, suffix, suffixLength);
 
-  // Add the closing "\n})"
-  newBuffer[length] = 10;
-  ++length;
-  newBuffer[length] = '}';
-  ++length;
-  newBuffer[length] = ')';
-  ++length;
-  newBuffer[length] = 0;
-
-  Local<v8::String> str =
-      v8::String::NewFromUtf8(isolate, newBuffer, NewStringType::kNormal, (int)length)
-          .ToLocalChecked();
-  delete[] newBuffer;
-
-  return str;
+  return v8::String::NewFromUtf8(isolate, source.get(), NewStringType::kNormal, (int)sourceLength)
+      .ToLocalChecked();
 }
 
 // The file readers below run on the main thread and on every worker's thread
