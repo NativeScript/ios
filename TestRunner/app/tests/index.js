@@ -174,6 +174,9 @@ require("./HttpEsmLoaderTests");
 // What import() settles with, per importer kind and specifier shape
 require("./DynamicImportTests");
 
+// Module keys, script origins and import.meta strings
+require("./ModuleIdentityTests");
+
 // File modules of 32 KiB or more load and compile off the JS thread
 require("./FileModuleLoadTests");
 

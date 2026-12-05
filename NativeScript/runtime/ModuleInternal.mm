@@ -44,8 +44,6 @@ static bool IsBareSpecifier(const std::string& specifier) {
   return specifier.find(':') == std::string::npos;
 }
 
-static std::string NormalizePath(const std::string& path);
-
 // How an entry module's graph settles. For local modules the bound is a yield,
 // not a timeout: only nestable V8 tasks can run while these JS frames are on
 // the stack, so a TLA parked on a non-nestable foreground task can never settle
@@ -91,27 +89,7 @@ static std::string CanonicalizeModulePath(const std::string& path) {
     return CanonicalizeNormalizedHttpUrlKey(url);
   }
 
-  return NormalizePath(path);
-}
-
-// Normalize file system paths to a canonical representation so lookups in
-// registry remain consistent regardless of how the path was provided.
-static std::string NormalizePath(const std::string& path) {
-  if (path.empty()) {
-    return path;
-  }
-
-  NSString* nsPath = [NSString stringWithUTF8String:path.c_str()];
-  if (nsPath == nil) {
-    return path;
-  }
-
-  NSString* standardized = [nsPath stringByStandardizingPath];
-  if (standardized == nil) {
-    return path;
-  }
-
-  return std::string([standardized UTF8String]);
+  return CanonicalFilePath(path, Loader());
 }
 
 // Helper function to resolve main entry from package.json with proper extension handling
@@ -934,7 +912,7 @@ Local<Object> ModuleInternal::LoadData(Isolate* isolate, const std::string& modu
 
 Local<Value> ModuleInternal::LoadScript(Isolate* isolate, const std::string& path,
                                         const ModuleEvaluationOptions& options) {
-  std::string canonicalPath = NormalizePath(path);
+  std::string canonicalPath = CanonicalFilePath(path, Loader());
 
   if (IsESModule(canonicalPath)) {
     // Treat all .mjs files as standard ES modules. require()'s default route
@@ -981,9 +959,9 @@ static nativescript::common::loader::SourceWrap ModuleSourceWrap(const std::stri
 }
 
 Local<Script> ModuleInternal::LoadClassicScript(Isolate* isolate, const std::string& path) {
-  std::string canonicalPath = NormalizePath(path);
+  std::string canonicalPath = CanonicalFilePath(path, Loader());
   auto context = isolate->GetCurrentContext();
-  const std::string url = ReportedModuleUrl(canonicalPath);
+  const std::string url = ReportedModuleUrl(canonicalPath, Loader());
 
   TryCatch tc(isolate);
   Local<Script> script;
@@ -1005,10 +983,10 @@ Local<Script> ModuleInternal::LoadClassicScript(Isolate* isolate, const std::str
 
 MaybeLocal<Module> ModuleInternal::CompileFileEsModule(Isolate* isolate, const std::string& path,
                                                        const std::string& query) {
-  std::string canonicalPath = NormalizePath(path);
-  return nativescript::common::loader::CompileFileEsModule(isolate, canonicalPath,
-                                                           ReportedModuleUrl(canonicalPath + query),
-                                                           ModuleSourceWrap(canonicalPath));
+  std::string canonicalPath = CanonicalFilePath(path, Loader());
+  return nativescript::common::loader::CompileFileEsModule(
+      isolate, canonicalPath, ReportedModuleUrl(canonicalPath + query, Loader()),
+      ModuleSourceWrap(canonicalPath));
 }
 
 // The shared probe behind both entry-evaluation queries: a registry hit plus
@@ -1404,7 +1382,7 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
   const std::string httpUrl = NormalizeHttpModuleUrl(path);
   bool isHttpModule = !httpUrl.empty();
   std::string canonicalPath =
-      isHttpModule ? CanonicalizeNormalizedHttpUrlKey(httpUrl) : NormalizePath(path);
+      isHttpModule ? CanonicalizeNormalizedHttpUrlKey(httpUrl) : CanonicalFilePath(path, Loader());
   std::string requestPath = isHttpModule ? httpUrl : canonicalPath;
   auto context = isolate->GetCurrentContext();
   SyncModuleLoadScope syncLoad(isolate);

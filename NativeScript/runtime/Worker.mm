@@ -405,26 +405,19 @@ void Worker::ConstructorCallback(const FunctionCallbackInfo<Value>& info) {
                                       "\" against the calling module's URL " + callerScript);
         }
         workerPath = resolved.href;
-      } else if (!callerScript.empty()) {
-        callerScript = FileModulePath(callerScript);
-        // Script origins are relative to the app bundle root (BaseDir)
-        if (!callerScript.empty() && callerScript[0] == '/' &&
-            callerScript.rfind(RuntimeConfig.BaseDir, 0) != 0) {
-          callerScript = RuntimeConfig.BaseDir + callerScript;
-        }
-        if (!callerScript.empty() && callerScript[0] == '/') {
-          NSString* callerDir = [[NSString stringWithUTF8String:callerScript.c_str()]
-              stringByDeletingLastPathComponent];
-          NSString* candidate = [[callerDir
-              stringByAppendingPathComponent:[NSString stringWithUTF8String:workerPath.c_str()]]
-              stringByStandardizingPath];
-          if (tns::Exists([candidate fileSystemRepresentation]) ||
-              tns::Exists(
-                  [[candidate stringByAppendingPathExtension:@"js"] fileSystemRepresentation]) ||
-              tns::Exists([[candidate stringByAppendingPathComponent:@"index.js"]
-                  fileSystemRepresentation])) {
-            workerPath = [candidate UTF8String];
-          }
+      } else if (const std::optional<std::string> callerPath =
+                     OriginToPath(callerScript, Loader())) {
+        NSString* callerDir =
+            [[NSString stringWithUTF8String:callerPath->c_str()] stringByDeletingLastPathComponent];
+        NSString* candidate = [[callerDir
+            stringByAppendingPathComponent:[NSString stringWithUTF8String:workerPath.c_str()]]
+            stringByStandardizingPath];
+        if (tns::Exists([candidate fileSystemRepresentation]) ||
+            tns::Exists(
+                [[candidate stringByAppendingPathExtension:@"js"] fileSystemRepresentation]) ||
+            tns::Exists([[candidate stringByAppendingPathComponent:@"index.js"]
+                fileSystemRepresentation])) {
+          workerPath = [candidate UTF8String];
         }
       }
 

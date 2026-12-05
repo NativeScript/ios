@@ -40,56 +40,13 @@
 #include "ns/loader/CodeCache.h"
 #include "ns/loader/CodeCacheQueue.h"
 #include "ns/loader/FileCompile.h"
+#include "ns/loader/ModuleIdentity.h"
 
 // Do NOT pull all v8 symbols into namespace here; String would clash with
 // other typedefs inside the NativeScript codebase. We refer to v8 symbols
 // with explicit `v8::` qualification to avoid ambiguities.
 
 namespace tns {
-
-// Normalize absolute paths so we avoid duplicate registry entries caused by
-// differing path representations (e.g. duplicate slashes, "./" segments).
-static std::string NormalizePath(const std::string& path) {
-  if (path.empty()) {
-    return path;
-  }
-
-  NSString* nsPath = [NSString stringWithUTF8String:path.c_str()];
-  if (nsPath == nil) {
-    return path;
-  }
-
-  NSString* standardized = [nsPath stringByStandardizingPath];
-  if (standardized == nil) {
-    return path;
-  }
-
-  return std::string([standardized UTF8String]);
-}
-
-// Convert a file:// URL to a filesystem path using NSURL for correct decoding.
-static std::string FileURLToPath(const std::string& url) {
-  if (url.empty()) {
-    return url;
-  }
-  if (url.rfind("file://", 0) != 0) {
-    return url;  // not a file URL; return as-is
-  }
-  @autoreleasepool {
-    NSString* ns = [NSString stringWithUTF8String:url.c_str()];
-    if (!ns) {
-      return url;
-    }
-    NSURL* u = [NSURL URLWithString:ns];
-    if (u && u.isFileURL) {
-      NSString* p = [u path];
-      if (p) {
-        return std::string([[p stringByStandardizingPath] UTF8String]);
-      }
-    }
-  }
-  return url;
-}
 
 static inline bool StartsWith(const std::string& s, const char* prefix) {
   size_t n = strlen(prefix);
@@ -594,7 +551,7 @@ std::string ModuleFilePathForKey(v8::Isolate* isolate, const std::string& key) {
       return it->second;
     }
   }
-  return FileModulePath(key);
+  return HasUrlScheme(key) ? std::string() : std::string(KeyPath(key));
 }
 
 static std::string FilePathForModuleKey(const std::string& key) {
@@ -926,60 +883,15 @@ static bool ShouldTraceRegistryKey(const std::string& rawKey, const std::string&
   return StartsWith(registryKey, "node:") || StartsWith(registryKey, "blob:");
 }
 
+// A registered key is already canonical, and its path may itself contain '?'.
 static std::string CanonicalizeRegistryKey(const std::string& key) {
-  if (key.empty()) {
+  v8::Isolate* isolate = v8::Isolate::GetCurrent();
+  auto* state = isolate != nullptr ? ModuleLoaderStateFor(isolate) : nullptr;
+  if (state != nullptr && state->filePathByKey.count(key) != 0) {
     return key;
   }
-
-  std::string registryKey;
-  const char* classification = "path";
-  bool traceEvenWithoutChange = false;
-
-  // Before any other scheme test: an http(s) URL in a spelling other than the
-  // key's (`HTTP://`, `http:/host`) must not fall through as a custom scheme
-  // and give the module a second identity.
-  const std::string httpUrl = NormalizeHttpModuleUrl(key);
-  if (!httpUrl.empty()) {
-    registryKey = CanonicalizeNormalizedHttpUrlKey(httpUrl);
-    classification = "http";
-  } else if (StartsWith(key, "file://")) {
-    registryKey = NormalizePath(FileURLToPath(key)) + ModuleQuery(key);
-    classification = "file-url";
-  } else if (StartsWith(key, "blob:")) {
-    registryKey = key;
-    classification = "blob";
-    traceEvenWithoutChange = true;
-  } else {
-    // Preserve non-filesystem module namespaces such as node: so
-    // synthetic/in-memory modules keep their exact registry identity.
-    size_t schemePos = key.find(':');
-    size_t slashPos = key.find('/');
-    if (schemePos != std::string::npos && (slashPos == std::string::npos || schemePos < slashPos)) {
-      registryKey = key;
-      classification = "custom-scheme";
-      traceEvenWithoutChange = true;
-    } else {
-      // Standardizing must not reach the query: its dot segments and
-      // slashes are not path syntax. A registered key is already canonical,
-      // and its path may itself contain '?'.
-      v8::Isolate* isolate = v8::Isolate::GetCurrent();
-      auto* state = isolate != nullptr ? ModuleLoaderStateFor(isolate) : nullptr;
-      if (state != nullptr && state->filePathByKey.count(key) != 0) {
-        registryKey = key;
-      } else {
-        const std::string path = FileModulePath(key);
-        registryKey = NormalizePath(path) + key.substr(path.size());
-      }
-    }
-  }
-
-  if (tns::LogCategoryEnabled(tns::LogCategory::Esm) &&
-      (traceEvenWithoutChange || registryKey != key)) {
-    TNS_DEBUG(Esm, "[resolver][registry-key][%s] raw=%s key=%s", classification, key.c_str(),
-              registryKey.c_str());
-  }
-
-  return registryKey;
+  return nativescript::common::loader::CanonicalizeModuleKey(
+      key, Loader(), CanonicalizationConfigForCurrentIsolate());
 }
 
 v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(v8::Isolate* isolate,
@@ -1838,7 +1750,7 @@ static std::string NulSpecifierMessage(v8::Isolate* isolate, v8::Local<v8::Strin
 }
 
 static bool IsRegularFile(const std::string& p) {
-  std::string normalized = NormalizePath(p);
+  const std::string normalized = nativescript::common::loader::NormalizePath(p);
   struct stat st;
   if (stat(normalized.c_str(), &st) != 0) {
     return false;
@@ -2024,20 +1936,10 @@ static ModuleResolution ResolveSpecifierToPath(
 
   if (specIsRelative) {
     std::string cleanSpec = spec.rfind("./", 0) == 0 ? spec.substr(2) : spec;
-    @autoreleasepool {
-      NSString* nsBase = [NSString stringWithUTF8String:baseDir.c_str()];
-      NSString* nsRel = [NSString stringWithUTF8String:cleanSpec.c_str()];
-      if (nsBase && nsRel) {
-        NSString* joined = [nsBase stringByAppendingPathComponent:nsRel];
-        NSString* standardized = [joined stringByStandardizingPath];
-        if (standardized) {
-          std::string candidate = NormalizePath(standardized.UTF8String);
-          candidateBases.push_back(candidate);
-          TNS_DEBUG(Esm, "[resolver][normalize-rel] %s + %s -> %s", baseDir.c_str(),
-                    cleanSpec.c_str(), candidate.c_str());
-        }
-      }
-    }
+    std::string candidate = CanonicalFilePath(baseDir + cleanSpec, Loader());
+    TNS_DEBUG(Esm, "[resolver][normalize-rel] %s + %s -> %s", baseDir.c_str(), cleanSpec.c_str(),
+              candidate.c_str());
+    candidateBases.push_back(std::move(candidate));
     TNS_DEBUG(Esm, "[resolver] Relative import: '%s' + '%s' -> '%s'", baseDir.c_str(),
               cleanSpec.c_str(), candidateBases.empty() ? "<none>" : candidateBases.back().c_str());
   } else if (spec.rfind("file://", 0) == 0) {
@@ -2050,28 +1952,31 @@ static ModuleResolution ResolveSpecifierToPath(
     if (tail.rfind(appPrefix, 0) == 0) {
       tailNoApp = tail.substr(appPrefix.size());
     }
-    candidateBases.push_back(NormalizePath(RuntimeConfig.ApplicationPath + "/" + tailNoApp));
-    candidateBases.push_back(NormalizePath(RuntimeConfig.ApplicationPath + tail));
+    candidateBases.push_back(
+        CanonicalFilePath(RuntimeConfig.ApplicationPath + "/" + tailNoApp, Loader()));
+    candidateBases.push_back(CanonicalFilePath(RuntimeConfig.ApplicationPath + tail, Loader()));
   } else if (spec[0] == '~') {
     std::string tail = spec.size() >= 2 && spec[1] == '/' ? spec.substr(2) : spec.substr(1);
-    std::string base = NormalizePath(RuntimeConfig.ApplicationPath + "/" + tail);
+    std::string base = CanonicalFilePath(RuntimeConfig.ApplicationPath + "/" + tail, Loader());
     candidateBases.push_back(base);
 
     // Projects that bundle JS under an app folder.
-    std::string baseApp = NormalizePath(RuntimeConfig.ApplicationPath + "/app/" + tail);
+    std::string baseApp =
+        CanonicalFilePath(RuntimeConfig.ApplicationPath + "/app/" + tail, Loader());
     if (baseApp != base) {
       candidateBases.push_back(baseApp);
     }
     TNS_DEBUG(Esm, "[resolver][tilde] spec=%s base=%s appBase=%s", spec.c_str(), base.c_str(),
               baseApp.c_str());
   } else if (specIsRootAbs) {
-    std::string base = NormalizePath(RuntimeConfig.ApplicationPath + spec);
+    std::string base = CanonicalFilePath(RuntimeConfig.ApplicationPath + spec, Loader());
     candidateBases.push_back(base);
 
     const std::string appPrefix = "/app/";
     if (spec.rfind(appPrefix, 0) == 0) {
       std::string tailNoApp = spec.substr(appPrefix.size() - 1);  // keeps the leading '/'
-      std::string baseNoApp = NormalizePath(RuntimeConfig.ApplicationPath + tailNoApp);
+      std::string baseNoApp =
+          CanonicalFilePath(RuntimeConfig.ApplicationPath + tailNoApp, Loader());
       if (baseNoApp != base) {
         candidateBases.push_back(baseNoApp);
       }
@@ -2081,7 +1986,8 @@ static ModuleResolution ResolveSpecifierToPath(
       TNS_DEBUG(Esm, "[resolver][abs] spec=%s base=%s", spec.c_str(), base.c_str());
     }
   } else {
-    candidateBases.push_back(NormalizePath(RuntimeConfig.ApplicationPath + "/" + spec));
+    candidateBases.push_back(
+        CanonicalFilePath(RuntimeConfig.ApplicationPath + "/" + spec, Loader()));
   }
 
   auto withExt = [](const std::string& p, const std::string& ext) -> std::string {
@@ -2093,7 +1999,7 @@ static ModuleResolution ResolveSpecifierToPath(
 
   std::string absPath;
   for (const std::string& baseCandidate : candidateBases) {
-    absPath = NormalizePath(baseCandidate);
+    absPath = CanonicalFilePath(baseCandidate, Loader());
 
     bool existsNow = IsRegularFile(absPath);
     TNS_DEBUG(Esm, "[resolver] %s -> %s", absPath.c_str(), existsNow ? "file" : "missing");
@@ -2101,7 +2007,7 @@ static ModuleResolution ResolveSpecifierToPath(
     if (!existsNow) {
       bool found = false;
       for (const char* ext : {".mjs", ".js"}) {
-        std::string cand = NormalizePath(withExt(absPath, ext));
+        std::string cand = CanonicalFilePath(withExt(absPath, ext), Loader());
         if (IsRegularFile(cand)) {
           absPath = cand;
           found = true;
@@ -2110,7 +2016,7 @@ static ModuleResolution ResolveSpecifierToPath(
       }
       if (!found) {
         for (const char* idx : {"/index.mjs", "/index.js"}) {
-          std::string cand = NormalizePath(absPath + idx);
+          std::string cand = CanonicalFilePath(absPath + idx, Loader());
           if (IsRegularFile(cand)) {
             absPath = cand;
             found = true;
@@ -2127,7 +2033,7 @@ static ModuleResolution ResolveSpecifierToPath(
     }
   }
 
-  absPath = NormalizePath(absPath);
+  absPath = CanonicalFilePath(absPath, Loader());
   result.attempted = absPath;
   if (IsRegularFile(absPath)) {
     result.kind = ModuleResolution::Kind::kFile;
@@ -2429,7 +2335,7 @@ static void OnFileModuleJobCompleted(const std::shared_ptr<FileModuleJob>& job);
 static std::shared_ptr<FileModuleJob> DispatchFileModuleJob(v8::Isolate* isolate,
                                                             ModuleLoaderState& state,
                                                             const ModuleResolution& resolution) {
-  const std::string canonicalPath = NormalizePath(resolution.path);
+  const std::string canonicalPath = CanonicalFilePath(resolution.path, Loader());
   if (canonicalPath.size() < 4 || canonicalPath.compare(canonicalPath.size() - 4, 4, ".mjs") != 0) {
     return nullptr;
   }
@@ -2549,7 +2455,7 @@ static void FinalizeFileModuleJob(v8::Isolate* isolate, v8::Local<v8::Context> c
   }
 
   v8::TryCatch tc(isolate);
-  const std::string url = ReportedModuleUrl(job.canonicalPath + job.query);
+  const std::string url = ReportedModuleUrl(job.canonicalPath + job.query, Loader());
   v8::Local<v8::String> urlString;
   if (!v8::String::NewFromUtf8(isolate, url.c_str(), v8::NewStringType::kNormal)
            .ToLocal(&urlString)) {
@@ -2807,7 +2713,7 @@ static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
 ModuleGraphRoot ModuleGraphRoot::FilePath(const std::string& path) {
   ModuleGraphRoot root;
   root.path = path;
-  root.key = NormalizePath(path);
+  root.key = CanonicalFilePath(path, Loader());
   return root;
 }
 
@@ -3062,7 +2968,7 @@ std::vector<std::string> GetLoadedModuleUrls() {
   for (const auto& entry : registry) {
     const std::string& key = entry.first;
     // A file module's key is a path, whatever its query contains.
-    if (key.empty() || !FileModulePath(key).empty()) continue;
+    if (!HasUrlScheme(key) || StartsWith(key, "file://")) continue;
     if (StartsWith(key, "blob:") || key.find("://") != std::string::npos) {
       urls.push_back(key);
     }
@@ -3423,7 +3329,7 @@ static v8::MaybeLocal<v8::Module> CompileJsonAsEsModule(v8::Isolate* isolate,
                                                         const std::string& absPath,
                                                         const std::string& registryKey) {
   const std::string jsonText = tns::ReadText(absPath);
-  const std::string url = ReportedModuleUrl(registryKey);
+  const std::string url = ReportedModuleUrl(registryKey, Loader());
   return CompileJsonTextAsEsModule(isolate, context, jsonText, registryKey, url);
 }
 

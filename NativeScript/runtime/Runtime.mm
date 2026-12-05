@@ -54,73 +54,29 @@
 using namespace v8;
 using namespace std;
 
-// Import meta callback to support import.meta.url
-//
-// `g_moduleRegistry` keys are normalized by `CanonicalizeRegistryKey`
-// (in ModuleInternalCallbacks.mm) to one of:
-//
-//   1. HTTP / HTTPS URL — `http://host:port/path` or `https://...`.
-//      The URL IS the module identity;
-//      `import.meta.url` should be the URL verbatim.
-//
-//   2. Custom scheme — `node:fs`, `blob:...`.
-//      Synthetic / built-in modules that aren't backed by the local
-//      filesystem. Their identity is the scheme + body itself;
-//      `import.meta.url` keeps that string unchanged.
-//
-//   3. Absolute filesystem path — `/Users/.../app/src/foo.js`, followed by
-//      the query the module was imported with, if any. The production /
-//      non-HMR dev shape. Strip the runtime base dir to recover the
-//      canonical "/app/<rel>" shape JS consumers see, then prepend
-//      `file://` so the result is a well-formed URL; the query stays on the
-//      url and never reaches dirname.
-//
+// import.meta of a module: `url` for every module, and `dirname` for one loaded
+// from the file system (see ImportMetaFor).
 static void InitializeImportMetaObject(Local<Context> context, Local<Module> module,
                                        Local<Object> meta) {
   Isolate* isolate = v8::Isolate::GetCurrent();
 
-  std::string modulePath = tns::LookupModuleKeyForModule(isolate, module);
+  const std::string key = tns::LookupModuleKeyForModule(isolate, module);
+  const std::string filePath =
+      key.empty() ? std::string() : tns::ModuleFilePathForKey(isolate, key);
+  const tns::ImportMetaStrings strings = tns::ImportMetaFor(key, filePath, tns::Loader());
 
-  const std::string moduleUrl = tns::ReportedModuleUrl(modulePath);
-
-  Local<String> url =
-      String::NewFromUtf8(isolate, moduleUrl.c_str(), NewStringType::kNormal).ToLocalChecked();
-
-  // Set import.meta.url property
-  meta->CreateDataProperty(
-          context, String::NewFromUtf8(isolate, "url", NewStringType::kNormal).ToLocalChecked(),
-          url)
-      .Check();
-
-  // As in Node, import.meta.dirname exists only for a module loaded from the
-  // filesystem: path.dirname(fileURLToPath(import.meta.url)), taken from the
-  // same base-stripped path the url reports. A module whose key carries a URL
-  // scheme (http(s), blob:, builtins) has no directory and gets no property.
-  if (tns::HasUrlScheme(modulePath)) {
-    return;
+  auto set = [&](const char* name, const std::string& value) {
+    meta->CreateDataProperty(context, tns::ToV8String(isolate, name),
+                             tns::ToV8String(isolate, value))
+        .Check();
+  };
+  set("url", strings.url);
+  if (strings.filename) {
+    set("filename", *strings.filename);
   }
-  std::string dirname;
-  if (modulePath.empty()) {
-    dirname = "/app";
-  } else {
-    const std::string appRelative =
-        tns::ReplaceAll(tns::ModuleFilePathForKey(isolate, modulePath), RuntimeConfig.BaseDir, "");
-    size_t lastSlash = appRelative.find_last_of("/\\");
-    if (lastSlash != std::string::npos && lastSlash > 0) {
-      dirname = appRelative.substr(0, lastSlash);
-    } else {
-      dirname = "/app";  // fallback
-    }
+  if (strings.dirname) {
+    set("dirname", *strings.dirname);
   }
-
-  Local<String> dirnameStr =
-      String::NewFromUtf8(isolate, dirname.c_str(), NewStringType::kNormal).ToLocalChecked();
-
-  // Set import.meta.dirname property
-  meta->CreateDataProperty(
-          context, String::NewFromUtf8(isolate, "dirname", NewStringType::kNormal).ToLocalChecked(),
-          dirnameStr)
-      .Check();
 }
 
 namespace tns {

@@ -107,7 +107,7 @@ void IndexModuleForIsolate(v8::Isolate* isolate,
 
 // The file a file module's registry key names: the path recorded when it was
 // registered, or, for a key never registered, the key read as a path plus a
-// query (FileModulePath). Empty for an http(s), blob: or other URL key.
+// query (KeyPath). Empty for an http(s), blob: or other URL key.
 std::string ModuleFilePathForKey(v8::Isolate* isolate, const std::string& key);
 
 // The require(esm) exports facade: a synthetic source-text module that

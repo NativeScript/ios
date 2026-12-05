@@ -2,7 +2,6 @@
 
 #include <string_view>
 
-#include "RuntimeConfig.h"
 #include "ada/ada.h"
 
 namespace tns {
@@ -44,14 +43,6 @@ std::string WrittenAuthority(const std::string& url) {
 }
 
 }  // namespace
-
-bool IsHttpRegistryKey(const std::string& key) {
-  if (key.compare(0, 4, "http") != 0) {
-    return false;
-  }
-  const size_t schemeEnd = key.size() > 4 && key[4] == 's' ? 5 : 4;
-  return key.compare(schemeEnd, 3, "://") == 0;
-}
 
 std::string HttpUrlOrigin(const std::string& url) {
   auto parsed = ada::parse<ada::url_aggregator>(url, nullptr);
@@ -141,95 +132,6 @@ std::string BlobStoreUrl(const std::string& input) {
   }
   url->set_hash("");
   return std::string(url->get_href());
-}
-
-bool HasUrlScheme(const std::string& s) {
-  const size_t colon = s.find(':');
-  if (colon == 0 || colon == std::string::npos) {
-    return false;
-  }
-  const size_t slash = s.find('/');
-  if (slash != std::string::npos && slash < colon) {
-    return false;
-  }
-  for (size_t i = 0; i < colon; i++) {
-    const char c = s[i];
-    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                    (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.';
-    if (!ok) {
-      return false;
-    }
-  }
-  return true;
-}
-
-std::string ReportedModuleUrl(const std::string& keyOrPath) {
-  if (keyOrPath.empty()) {
-    return "file:///app/";
-  }
-  // Before the scheme test: the loader reads strings as http(s) URLs that the
-  // scheme test rejects (leading whitespace), and those must never be
-  // prefixed with file://.
-  const std::string http = NormalizeHttpModuleUrl(keyOrPath);
-  if (!http.empty()) {
-    return http;
-  }
-  if (HasUrlScheme(keyOrPath)) {
-    return keyOrPath;
-  }
-  // Every occurrence, as tns::ReplaceAll removes it everywhere else; a
-  // file module key's query is not part of its path and is kept whole.
-  std::string path = FileModulePath(keyOrPath);
-  const std::string query = keyOrPath.substr(path.size());
-  const std::string& baseDir = RuntimeConfig.BaseDir;
-  if (!baseDir.empty()) {
-    for (size_t pos = path.find(baseDir); pos != std::string::npos;
-         pos = path.find(baseDir, pos)) {
-      path.erase(pos, baseDir.size());
-    }
-  }
-  return "file://" + path + query;
-}
-
-std::string ModuleQuery(const std::string& specifier) {
-  if (specifier.find('?') == std::string::npos) {
-    return std::string();
-  }
-  static const auto base = ada::parse<ada::url_aggregator>("file:///", nullptr);
-  auto url = ada::parse<ada::url_aggregator>(specifier, &base.value());
-  if (url) {
-    if (!url->has_search()) {
-      return std::string();
-    }
-    const std::string_view search = url->get_search();
-    return search.empty() ? std::string("?") : std::string(search);
-  }
-  // A specifier the parser rejects (`//host:port/x.mjs?v=1` against a file
-  // base) can still name a file; its query must not be lost, or two queries
-  // would share one instance.
-  const size_t query = specifier.find('?');
-  const size_t fragment = specifier.find('#');
-  if (fragment != std::string::npos && fragment < query) {
-    return std::string();
-  }
-  return specifier.substr(
-      query, fragment == std::string::npos ? fragment : fragment - query);
-}
-
-std::string FileModulePath(const std::string& keyOrUrl) {
-  // The inverse of ReportedModuleUrl's spelling, which writes the path
-  // verbatim (not percent-encoded, so a '#' is part of it) after `file://`
-  // and appends only a key's query.
-  if (StartsWith(keyOrUrl, "file://")) {
-    const std::string rest =
-        keyOrUrl.substr(std::char_traits<char>::length("file://"));
-    return rest.substr(0, rest.find('?'));
-  }
-  if (keyOrUrl.empty() || HasUrlScheme(keyOrUrl) ||
-      IsHttpRegistryKey(keyOrUrl)) {
-    return std::string();
-  }
-  return keyOrUrl.substr(0, keyOrUrl.find('?'));
 }
 
 }  // namespace tns

@@ -11,6 +11,7 @@
 #include "ns/RuntimeAccess.h"
 #include "ns/Thread.h"
 #include "ns/http/ModuleTransport.h"
+#include "ns/loader/ModuleIdentity.h"
 
 #import <Foundation/Foundation.h>
 #include <TargetConditionals.h>
@@ -323,6 +324,21 @@ CachesLocation ResolveCachesLocation() {
   return location;
 }
 
+// file:// plus the app root's path with every occurrence of BaseDir removed:
+// file:///app for the usual layout. Taken from the unstandardized strings,
+// which are spelled alike; on a device the standardized app root may not start
+// with BaseDir's spelling.
+std::string LegacyAppRootOrigin() {
+  std::string path = RuntimeConfig.ApplicationPath;
+  const std::string& baseDir = RuntimeConfig.BaseDir;
+  if (!baseDir.empty()) {
+    for (size_t pos = path.find(baseDir); pos != std::string::npos; pos = path.find(baseDir, pos)) {
+      path.erase(pos, baseDir.size());
+    }
+  }
+  return "file://" + path;
+}
+
 void StartBackgroundObserver() {
   static std::once_flag once;
   std::call_once(once, []() {
@@ -341,7 +357,18 @@ void StartBackgroundObserver() {
 void RefreshLoaderConfig() {
   nativescript::common::LoaderConfig& config =
       nativescript::common::platform::LoaderConfigStorage();
-  config.appRoot = RuntimeConfig.ApplicationPath;
+  config.appRootAliases = {{"/private/var", "/var"}};
+  @autoreleasepool {
+    // stringByStandardizingPath drops /private only when the shorter path
+    // exists; the alias makes the root's spelling that of every key either way.
+    NSString* appRoot = [[NSString stringWithUTF8String:RuntimeConfig.ApplicationPath.c_str()]
+        stringByStandardizingPath];
+    config.appRoot = nativescript::common::loader::CanonicalFilePath(
+        appRoot != nil ? std::string([appRoot UTF8String]) : RuntimeConfig.ApplicationPath, config);
+  }
+  config.virtualFileRoots = {"/app"};
+  config.appRootOrigin = LegacyAppRootOrigin();
+  config.legacyOrigins = true;
   config.reportedPathPrefix = RuntimeConfig.BaseDir;
   config.isDebug = RuntimeConfig.IsDebug;
   config.codeCacheEnabled = !RuntimeConfig.IsDebug;
