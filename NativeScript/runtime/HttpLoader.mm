@@ -260,11 +260,10 @@ void InitializeModuleHttpCacheLocked(ModuleHttpCacheState& state) {
   state.initialized = true;
 
   const std::string cachesDir = AppCachesDirectory();
-  NSURL* caches = cachesDir.empty()
-                      ? nil
-                      : [NSURL fileURLWithFileSystemRepresentation:cachesDir.c_str()
-                                                       isDirectory:YES
-                                                     relativeToURL:nil];
+  NSURL* caches = cachesDir.empty() ? nil
+                                    : [NSURL fileURLWithFileSystemRepresentation:cachesDir.c_str()
+                                                                     isDirectory:YES
+                                                                   relativeToURL:nil];
   state.root = [[caches URLByAppendingPathComponent:@"ns-module-http-cache"
                                         isDirectory:YES] retain];
 
