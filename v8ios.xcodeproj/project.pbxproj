@@ -387,6 +387,11 @@
 		5C0AA1C00000000000000071 /* CodeCacheQueue.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000061 /* CodeCacheQueue.cpp */; };
 		5C0AA1C00000000000000072 /* FileCompile.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000062 /* FileCompile.cpp */; };
 		5C0AA1C00000000000000073 /* ModuleIdentity.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000063 /* ModuleIdentity.cpp */; };
+		5C0AA1C00000000000000074 /* ImportMap.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000064 /* ImportMap.cpp */; };
+		5C0AA1C00000000000000075 /* ImportMapParse.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000065 /* ImportMapParse.cpp */; };
+		5C0AA1C00000000000000076 /* LoaderState.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000066 /* LoaderState.cpp */; };
+		5C0AA1C00000000000000077 /* ModuleRegistry.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000067 /* ModuleRegistry.cpp */; };
+		5C0AA1C00000000000000078 /* Resolver.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000068 /* Resolver.cpp */; };
 		5C0AA1C00000000000000031 /* RuntimeCommonPlatform.mm in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000030 /* RuntimeCommonPlatform.mm */; };
 		5C0AA1C00000000000000007 /* libRuntimeCommon.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000003 /* libRuntimeCommon.a */; };
 /* End PBXBuildFile section */
@@ -984,6 +989,11 @@
 		5C0AA1C00000000000000061 /* CodeCacheQueue.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = CodeCacheQueue.cpp; path = src/loader/CodeCacheQueue.cpp; sourceTree = "<group>"; };
 		5C0AA1C00000000000000062 /* FileCompile.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = FileCompile.cpp; path = src/loader/FileCompile.cpp; sourceTree = "<group>"; };
 		5C0AA1C00000000000000063 /* ModuleIdentity.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = ModuleIdentity.cpp; path = src/loader/ModuleIdentity.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000064 /* ImportMap.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = ImportMap.cpp; path = src/loader/ImportMap.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000065 /* ImportMapParse.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = ImportMapParse.cpp; path = src/loader/ImportMapParse.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000066 /* LoaderState.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = LoaderState.cpp; path = src/loader/LoaderState.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000067 /* ModuleRegistry.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = ModuleRegistry.cpp; path = src/loader/ModuleRegistry.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000068 /* Resolver.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = Resolver.cpp; path = src/loader/Resolver.cpp; sourceTree = "<group>"; };
 		5C0AA1C00000000000000030 /* RuntimeCommonPlatform.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = RuntimeCommonPlatform.mm; sourceTree = "<group>"; };
 		5C0AA1C00000000000000003 /* libRuntimeCommon.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libRuntimeCommon.a; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -1826,6 +1836,11 @@
 				5C0AA1C00000000000000061 /* CodeCacheQueue.cpp */,
 				5C0AA1C00000000000000062 /* FileCompile.cpp */,
 				5C0AA1C00000000000000063 /* ModuleIdentity.cpp */,
+				5C0AA1C00000000000000064 /* ImportMap.cpp */,
+				5C0AA1C00000000000000065 /* ImportMapParse.cpp */,
+				5C0AA1C00000000000000066 /* LoaderState.cpp */,
+				5C0AA1C00000000000000067 /* ModuleRegistry.cpp */,
+				5C0AA1C00000000000000068 /* Resolver.cpp */,
 			);
 			path = "runtime-common";
 			sourceTree = "<group>";
@@ -2754,6 +2769,11 @@
 				5C0AA1C00000000000000071 /* CodeCacheQueue.cpp in Sources */,
 				5C0AA1C00000000000000072 /* FileCompile.cpp in Sources */,
 				5C0AA1C00000000000000073 /* ModuleIdentity.cpp in Sources */,
+				5C0AA1C00000000000000074 /* ImportMap.cpp in Sources */,
+				5C0AA1C00000000000000075 /* ImportMapParse.cpp in Sources */,
+				5C0AA1C00000000000000076 /* LoaderState.cpp in Sources */,
+				5C0AA1C00000000000000077 /* ModuleRegistry.cpp in Sources */,
+				5C0AA1C00000000000000078 /* Resolver.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
