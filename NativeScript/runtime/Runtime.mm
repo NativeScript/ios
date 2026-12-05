@@ -1,5 +1,4 @@
 #include "Runtime.h"
-#include "DataWrapper.h"
 #include <chrono>
 #include <string>
 #include "ArgConverter.h"
@@ -7,6 +6,7 @@
 #include "Caches.h"
 #include "Console.h"
 #include "Constants.h"
+#include "DataWrapper.h"
 #include "ErrorEvents.h"
 #include "Events.h"
 #include "ExternalMemory.h"
@@ -29,6 +29,8 @@
 #include "WeakRef.h"
 #include "Worker.h"
 #include "generated/Version.h"
+#include "ns/JsError.h"
+#include "ns/loader/CodeCacheQueue.h"
 
 #include "IsolateWrapper.h"
 
@@ -52,73 +54,29 @@
 using namespace v8;
 using namespace std;
 
-// Import meta callback to support import.meta.url
-//
-// `g_moduleRegistry` keys are normalized by `CanonicalizeRegistryKey`
-// (in ModuleInternalCallbacks.mm) to one of:
-//
-//   1. HTTP / HTTPS URL — `http://host:port/path` or `https://...`.
-//      The URL IS the module identity;
-//      `import.meta.url` should be the URL verbatim.
-//
-//   2. Custom scheme — `node:fs`, `blob:...`.
-//      Synthetic / built-in modules that aren't backed by the local
-//      filesystem. Their identity is the scheme + body itself;
-//      `import.meta.url` keeps that string unchanged.
-//
-//   3. Absolute filesystem path — `/Users/.../app/src/foo.js`, followed by
-//      the query the module was imported with, if any. The production /
-//      non-HMR dev shape. Strip the runtime base dir to recover the
-//      canonical "/app/<rel>" shape JS consumers see, then prepend
-//      `file://` so the result is a well-formed URL; the query stays on the
-//      url and never reaches dirname.
-//
+// import.meta of a module: `url` for every module, and `dirname` for one loaded
+// from the file system (see ImportMetaFor).
 static void InitializeImportMetaObject(Local<Context> context, Local<Module> module,
                                        Local<Object> meta) {
   Isolate* isolate = v8::Isolate::GetCurrent();
 
-  std::string modulePath = tns::LookupModuleKeyForModule(isolate, module);
+  const std::string key = tns::LookupModuleKeyForModule(isolate, module);
+  const std::string filePath =
+      key.empty() ? std::string() : tns::ModuleFilePathForKey(isolate, key);
+  const tns::ImportMetaStrings strings = tns::ImportMetaFor(key, filePath, tns::Loader());
 
-  const std::string moduleUrl = tns::ReportedModuleUrl(modulePath);
-
-  Local<String> url =
-      String::NewFromUtf8(isolate, moduleUrl.c_str(), NewStringType::kNormal).ToLocalChecked();
-
-  // Set import.meta.url property
-  meta->CreateDataProperty(
-          context, String::NewFromUtf8(isolate, "url", NewStringType::kNormal).ToLocalChecked(),
-          url)
-      .Check();
-
-  // As in Node, import.meta.dirname exists only for a module loaded from the
-  // filesystem: path.dirname(fileURLToPath(import.meta.url)), taken from the
-  // same base-stripped path the url reports. A module whose key carries a URL
-  // scheme (http(s), blob:, builtins) has no directory and gets no property.
-  if (tns::HasUrlScheme(modulePath)) {
-    return;
+  auto set = [&](const char* name, const std::string& value) {
+    meta->CreateDataProperty(context, tns::ToV8String(isolate, name),
+                             tns::ToV8String(isolate, value))
+        .Check();
+  };
+  set("url", strings.url);
+  if (strings.filename) {
+    set("filename", *strings.filename);
   }
-  std::string dirname;
-  if (modulePath.empty()) {
-    dirname = "/app";
-  } else {
-    const std::string appRelative =
-        tns::ReplaceAll(tns::ModuleFilePathForKey(isolate, modulePath), RuntimeConfig.BaseDir, "");
-    size_t lastSlash = appRelative.find_last_of("/\\");
-    if (lastSlash != std::string::npos && lastSlash > 0) {
-      dirname = appRelative.substr(0, lastSlash);
-    } else {
-      dirname = "/app";  // fallback
-    }
+  if (strings.dirname) {
+    set("dirname", *strings.dirname);
   }
-
-  Local<String> dirnameStr =
-      String::NewFromUtf8(isolate, dirname.c_str(), NewStringType::kNormal).ToLocalChecked();
-
-  // Set import.meta.dirname property
-  meta->CreateDataProperty(
-          context, String::NewFromUtf8(isolate, "dirname", NewStringType::kNormal).ToLocalChecked(),
-          dirnameStr)
-      .Check();
 }
 
 namespace tns {
@@ -216,6 +174,21 @@ static bool ShouldEnableJit() {
 }
 #endif
 
+const std::string& Runtime::V8Flags() {
+  // Computed once: V8 freezes its flags at V8::Initialize(), so a later
+  // restartWithConfig with another IsDebug keeps running under these.
+  static const std::string flags = [] {
+    std::string result = RuntimeConfig.IsDebug ? "--expose_gc" : "--expose_gc --no-lazy";
+#if TARGET_OS_MACCATALYST
+    if (!ShouldEnableJit()) {
+      result += " --jitless";
+    }
+#endif
+    return result;
+  }();
+  return flags;
+}
+
 Runtime::Runtime(const RuntimeOptions& options) : workerId_(options.workerId) {
   currentRuntime_ = this;
   workerCache_ = Caches::Workers;
@@ -229,12 +202,7 @@ Runtime::Runtime(const RuntimeOptions& options) : workerId_(options.workerId) {
     // Flags must be set before V8::Initialize(), which freezes them; changing a
     // flag afterwards aborts the process. iOS V8 is built in lite mode, which
     // already implies --jitless; only Mac Catalyst decides at launch.
-    std::string flags = RuntimeConfig.IsDebug ? "--expose_gc" : "--expose_gc --no-lazy";
-#if TARGET_OS_MACCATALYST
-    if (!ShouldEnableJit()) {
-      flags += " --jitless";
-    }
-#endif
+    const std::string& flags = V8Flags();
     V8::SetFlagsFromString(flags.c_str(), flags.size());
 
     // wrap the default platform so foreground tasks ride each runtime
@@ -287,6 +255,7 @@ Runtime::~Runtime() {
   if (!initialized_) {
     // Never published: no other thread can know this isolate, and it holds no
     // caches, gate or wrappers.
+    stateBag_.Close();
     isolate_->Dispose();
     NativeScriptPlatform::Instance()->IsolateDisposed(isolate_, eventLoop_);
     currentRuntime_ = nullptr;
@@ -370,6 +339,7 @@ Runtime::~Runtime() {
       Caches::Workers->Remove(this->workerId_);
     }
     Caches::Remove(this->isolate_);
+    stateBag_.Close();
 
     this->isolate_->SetData(Constants::RUNTIME_SLOT, nullptr);
 
@@ -532,6 +502,12 @@ void Runtime::RunMainScript() {
     // print exception details.
     Log(@"Fatal: the main module failed to run: %s", ex.getMessage().c_str());
     throw;
+  } catch (nativescript::common::JsError& ex) {
+    Log(@"Fatal: the main module failed to run: %s", ex.what());
+    throw;
+  } catch (nativescript::common::Terminated& ex) {
+    Log(@"Fatal: the main module failed to run: %s", ex.what());
+    throw;
   }
 }
 
@@ -575,16 +551,6 @@ void Runtime::EvictMainEntry() {
   }
   Context::Scope context_scope(context);
   RemoveModuleFromRegistry(isolate, ResolveMainEntryFromPackageJson(RuntimeConfig.ApplicationPath));
-}
-
-bool Runtime::IsExecutionTerminating() {
-  Isolate* isolate = this->GetIsolate();
-  if (isolate == nullptr) {
-    return false;
-  }
-  v8::Locker locker(isolate);
-  Isolate::Scope isolate_scope(isolate);
-  return isolate->IsExecutionTerminating();
 }
 
 void Runtime::RunScript(const std::string script) {
@@ -798,6 +764,23 @@ void Runtime::NotifyMemoryPressure(MemoryPressureLevel level) {
   for (auto& [isolate, gateId] : targets) {
     if (IsolateGates::TryPin(gateId)) {
       isolate->MemoryPressureNotification(level);
+      IsolateGates::Unpin(gateId);
+    }
+  }
+}
+
+void Runtime::NotifyAppBackgrounded() {
+  std::vector<std::pair<Isolate*, int>> targets;
+  {
+    SpinLock lock(isolatesMutex_);
+    targets.reserve(Runtime::isolates_.size());
+    for (Isolate* isolate : Runtime::isolates_) {
+      targets.emplace_back(isolate, Caches::Get(isolate)->getGateId());
+    }
+  }
+  for (auto& [isolate, gateId] : targets) {
+    if (IsolateGates::TryPin(gateId)) {
+      nativescript::common::loader::NotifyAppBackgrounded(isolate);
       IsolateGates::Unpin(gateId);
     }
   }

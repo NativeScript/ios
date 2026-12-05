@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <string>
 #include <thread>
@@ -34,56 +35,18 @@
 #include "NsBuiltinModules.h"
 #include "Runtime.h"  // for GetAppConfigValue
 #include "RuntimeConfig.h"
+#include "ns/AppFiles.h"
+#include "ns/JsError.h"
+#include "ns/loader/CodeCache.h"
+#include "ns/loader/CodeCacheQueue.h"
+#include "ns/loader/FileCompile.h"
+#include "ns/loader/ModuleIdentity.h"
 
 // Do NOT pull all v8 symbols into namespace here; String would clash with
 // other typedefs inside the NativeScript codebase. We refer to v8 symbols
 // with explicit `v8::` qualification to avoid ambiguities.
 
 namespace tns {
-
-// Normalize absolute paths so we avoid duplicate registry entries caused by
-// differing path representations (e.g. duplicate slashes, "./" segments).
-static std::string NormalizePath(const std::string& path) {
-  if (path.empty()) {
-    return path;
-  }
-
-  NSString* nsPath = [NSString stringWithUTF8String:path.c_str()];
-  if (nsPath == nil) {
-    return path;
-  }
-
-  NSString* standardized = [nsPath stringByStandardizingPath];
-  if (standardized == nil) {
-    return path;
-  }
-
-  return std::string([standardized UTF8String]);
-}
-
-// Convert a file:// URL to a filesystem path using NSURL for correct decoding.
-static std::string FileURLToPath(const std::string& url) {
-  if (url.empty()) {
-    return url;
-  }
-  if (url.rfind("file://", 0) != 0) {
-    return url;  // not a file URL; return as-is
-  }
-  @autoreleasepool {
-    NSString* ns = [NSString stringWithUTF8String:url.c_str()];
-    if (!ns) {
-      return url;
-    }
-    NSURL* u = [NSURL URLWithString:ns];
-    if (u && u.isFileURL) {
-      NSString* p = [u path];
-      if (p) {
-        return std::string([[p stringByStandardizingPath] UTF8String]);
-      }
-    }
-  }
-  return url;
-}
 
 static inline bool StartsWith(const std::string& s, const char* prefix) {
   size_t n = strlen(prefix);
@@ -312,9 +275,9 @@ struct FileModuleJob {
   std::string canonicalPath;
   std::string key;
   std::string query;
-  // kConsume: the fresh code cache found at dispatch.
-  std::string cachePath;
-  time_t sourceModifiedTime = 0;
+  // The code cache as dispatch decided it: fresh for kConsume. Null when
+  // caching is off, or once the pool found the source changed since.
+  std::optional<nativescript::common::loader::CodeCacheEntry> cache;
   // Valid between gate->TryEnter() and Leave() on the pool thread.
   FileModuleCompile* compile = nullptr;
 
@@ -588,7 +551,7 @@ std::string ModuleFilePathForKey(v8::Isolate* isolate, const std::string& key) {
       return it->second;
     }
   }
-  return FileModulePath(key);
+  return HasUrlScheme(key) ? std::string() : std::string(KeyPath(key));
 }
 
 static std::string FilePathForModuleKey(const std::string& key) {
@@ -920,60 +883,15 @@ static bool ShouldTraceRegistryKey(const std::string& rawKey, const std::string&
   return StartsWith(registryKey, "node:") || StartsWith(registryKey, "blob:");
 }
 
+// A registered key is already canonical, and its path may itself contain '?'.
 static std::string CanonicalizeRegistryKey(const std::string& key) {
-  if (key.empty()) {
+  v8::Isolate* isolate = v8::Isolate::GetCurrent();
+  auto* state = isolate != nullptr ? ModuleLoaderStateFor(isolate) : nullptr;
+  if (state != nullptr && state->filePathByKey.count(key) != 0) {
     return key;
   }
-
-  std::string registryKey;
-  const char* classification = "path";
-  bool traceEvenWithoutChange = false;
-
-  // Before any other scheme test: an http(s) URL in a spelling other than the
-  // key's (`HTTP://`, `http:/host`) must not fall through as a custom scheme
-  // and give the module a second identity.
-  const std::string httpUrl = NormalizeHttpModuleUrl(key);
-  if (!httpUrl.empty()) {
-    registryKey = CanonicalizeNormalizedHttpUrlKey(httpUrl);
-    classification = "http";
-  } else if (StartsWith(key, "file://")) {
-    registryKey = NormalizePath(FileURLToPath(key)) + ModuleQuery(key);
-    classification = "file-url";
-  } else if (StartsWith(key, "blob:")) {
-    registryKey = key;
-    classification = "blob";
-    traceEvenWithoutChange = true;
-  } else {
-    // Preserve non-filesystem module namespaces such as node: so
-    // synthetic/in-memory modules keep their exact registry identity.
-    size_t schemePos = key.find(':');
-    size_t slashPos = key.find('/');
-    if (schemePos != std::string::npos && (slashPos == std::string::npos || schemePos < slashPos)) {
-      registryKey = key;
-      classification = "custom-scheme";
-      traceEvenWithoutChange = true;
-    } else {
-      // Standardizing must not reach the query: its dot segments and
-      // slashes are not path syntax. A registered key is already canonical,
-      // and its path may itself contain '?'.
-      v8::Isolate* isolate = v8::Isolate::GetCurrent();
-      auto* state = isolate != nullptr ? ModuleLoaderStateFor(isolate) : nullptr;
-      if (state != nullptr && state->filePathByKey.count(key) != 0) {
-        registryKey = key;
-      } else {
-        const std::string path = FileModulePath(key);
-        registryKey = NormalizePath(path) + key.substr(path.size());
-      }
-    }
-  }
-
-  if (tns::LogCategoryEnabled(tns::LogCategory::Esm) &&
-      (traceEvenWithoutChange || registryKey != key)) {
-    TNS_DEBUG(Esm, "[resolver][registry-key][%s] raw=%s key=%s", classification, key.c_str(),
-              registryKey.c_str());
-  }
-
-  return registryKey;
+  return nativescript::common::loader::CanonicalizeModuleKey(
+      key, Loader(), CanonicalizationConfigForCurrentIsolate());
 }
 
 v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(v8::Isolate* isolate,
@@ -1422,10 +1340,10 @@ struct AsyncGraphLoad {
   size_t fetchedCount = 0;
   size_t compiledCount = 0;
   uint64_t startUs = 0;
-  // Absolute CFAbsoluteTime bounding this load's fetch attempts and their
-  // retries — the same deadline the pumped wait enforces, so a bounded fetch
-  // can never outlive the wait pumping for it. 0 = unbounded.
-  CFAbsoluteTime fetchDeadline = 0;
+  // Bounds this load's fetch attempts and their retries — the same deadline
+  // the pumped wait enforces, so a bounded fetch can never outlive the wait
+  // pumping for it. nullopt = unbounded.
+  ModuleFetchDeadline fetchDeadline;
   std::atomic<bool> dead{false};  // set by isolate teardown (any thread)
   std::function<void(bool ok, const std::string& errorMessage, v8::Local<v8::Context> context)>
       onComplete;
@@ -1832,7 +1750,7 @@ static std::string NulSpecifierMessage(v8::Isolate* isolate, v8::Local<v8::Strin
 }
 
 static bool IsRegularFile(const std::string& p) {
-  std::string normalized = NormalizePath(p);
+  const std::string normalized = nativescript::common::loader::NormalizePath(p);
   struct stat st;
   if (stat(normalized.c_str(), &st) != 0) {
     return false;
@@ -2018,20 +1936,10 @@ static ModuleResolution ResolveSpecifierToPath(
 
   if (specIsRelative) {
     std::string cleanSpec = spec.rfind("./", 0) == 0 ? spec.substr(2) : spec;
-    @autoreleasepool {
-      NSString* nsBase = [NSString stringWithUTF8String:baseDir.c_str()];
-      NSString* nsRel = [NSString stringWithUTF8String:cleanSpec.c_str()];
-      if (nsBase && nsRel) {
-        NSString* joined = [nsBase stringByAppendingPathComponent:nsRel];
-        NSString* standardized = [joined stringByStandardizingPath];
-        if (standardized) {
-          std::string candidate = NormalizePath(standardized.UTF8String);
-          candidateBases.push_back(candidate);
-          TNS_DEBUG(Esm, "[resolver][normalize-rel] %s + %s -> %s", baseDir.c_str(),
-                    cleanSpec.c_str(), candidate.c_str());
-        }
-      }
-    }
+    std::string candidate = CanonicalFilePath(baseDir + cleanSpec, Loader());
+    TNS_DEBUG(Esm, "[resolver][normalize-rel] %s + %s -> %s", baseDir.c_str(), cleanSpec.c_str(),
+              candidate.c_str());
+    candidateBases.push_back(std::move(candidate));
     TNS_DEBUG(Esm, "[resolver] Relative import: '%s' + '%s' -> '%s'", baseDir.c_str(),
               cleanSpec.c_str(), candidateBases.empty() ? "<none>" : candidateBases.back().c_str());
   } else if (spec.rfind("file://", 0) == 0) {
@@ -2044,28 +1952,31 @@ static ModuleResolution ResolveSpecifierToPath(
     if (tail.rfind(appPrefix, 0) == 0) {
       tailNoApp = tail.substr(appPrefix.size());
     }
-    candidateBases.push_back(NormalizePath(RuntimeConfig.ApplicationPath + "/" + tailNoApp));
-    candidateBases.push_back(NormalizePath(RuntimeConfig.ApplicationPath + tail));
+    candidateBases.push_back(
+        CanonicalFilePath(RuntimeConfig.ApplicationPath + "/" + tailNoApp, Loader()));
+    candidateBases.push_back(CanonicalFilePath(RuntimeConfig.ApplicationPath + tail, Loader()));
   } else if (spec[0] == '~') {
     std::string tail = spec.size() >= 2 && spec[1] == '/' ? spec.substr(2) : spec.substr(1);
-    std::string base = NormalizePath(RuntimeConfig.ApplicationPath + "/" + tail);
+    std::string base = CanonicalFilePath(RuntimeConfig.ApplicationPath + "/" + tail, Loader());
     candidateBases.push_back(base);
 
     // Projects that bundle JS under an app folder.
-    std::string baseApp = NormalizePath(RuntimeConfig.ApplicationPath + "/app/" + tail);
+    std::string baseApp =
+        CanonicalFilePath(RuntimeConfig.ApplicationPath + "/app/" + tail, Loader());
     if (baseApp != base) {
       candidateBases.push_back(baseApp);
     }
     TNS_DEBUG(Esm, "[resolver][tilde] spec=%s base=%s appBase=%s", spec.c_str(), base.c_str(),
               baseApp.c_str());
   } else if (specIsRootAbs) {
-    std::string base = NormalizePath(RuntimeConfig.ApplicationPath + spec);
+    std::string base = CanonicalFilePath(RuntimeConfig.ApplicationPath + spec, Loader());
     candidateBases.push_back(base);
 
     const std::string appPrefix = "/app/";
     if (spec.rfind(appPrefix, 0) == 0) {
       std::string tailNoApp = spec.substr(appPrefix.size() - 1);  // keeps the leading '/'
-      std::string baseNoApp = NormalizePath(RuntimeConfig.ApplicationPath + tailNoApp);
+      std::string baseNoApp =
+          CanonicalFilePath(RuntimeConfig.ApplicationPath + tailNoApp, Loader());
       if (baseNoApp != base) {
         candidateBases.push_back(baseNoApp);
       }
@@ -2075,7 +1986,8 @@ static ModuleResolution ResolveSpecifierToPath(
       TNS_DEBUG(Esm, "[resolver][abs] spec=%s base=%s", spec.c_str(), base.c_str());
     }
   } else {
-    candidateBases.push_back(NormalizePath(RuntimeConfig.ApplicationPath + "/" + spec));
+    candidateBases.push_back(
+        CanonicalFilePath(RuntimeConfig.ApplicationPath + "/" + spec, Loader()));
   }
 
   auto withExt = [](const std::string& p, const std::string& ext) -> std::string {
@@ -2087,7 +1999,7 @@ static ModuleResolution ResolveSpecifierToPath(
 
   std::string absPath;
   for (const std::string& baseCandidate : candidateBases) {
-    absPath = NormalizePath(baseCandidate);
+    absPath = CanonicalFilePath(baseCandidate, Loader());
 
     bool existsNow = IsRegularFile(absPath);
     TNS_DEBUG(Esm, "[resolver] %s -> %s", absPath.c_str(), existsNow ? "file" : "missing");
@@ -2095,7 +2007,7 @@ static ModuleResolution ResolveSpecifierToPath(
     if (!existsNow) {
       bool found = false;
       for (const char* ext : {".mjs", ".js"}) {
-        std::string cand = NormalizePath(withExt(absPath, ext));
+        std::string cand = CanonicalFilePath(withExt(absPath, ext), Loader());
         if (IsRegularFile(cand)) {
           absPath = cand;
           found = true;
@@ -2104,7 +2016,7 @@ static ModuleResolution ResolveSpecifierToPath(
       }
       if (!found) {
         for (const char* idx : {"/index.mjs", "/index.js"}) {
-          std::string cand = NormalizePath(absPath + idx);
+          std::string cand = CanonicalFilePath(absPath + idx, Loader());
           if (IsRegularFile(cand)) {
             absPath = cand;
             found = true;
@@ -2121,7 +2033,7 @@ static ModuleResolution ResolveSpecifierToPath(
     }
   }
 
-  absPath = NormalizePath(absPath);
+  absPath = CanonicalFilePath(absPath, Loader());
   result.attempted = absPath;
   if (IsRegularFile(absPath)) {
     result.kind = ModuleResolution::Kind::kFile;
@@ -2352,6 +2264,12 @@ static void AsyncGraphCompileLocalModule(const std::shared_ptr<AsyncGraphLoad>& 
       TNS_DEBUG(Esm, "[graph][local-compile-fail] %s %s (left to the resolver)", path.c_str(),
                 ex.getMessage().c_str());
       return;
+    } catch (nativescript::common::JsError& ex) {
+      TNS_DEBUG(Esm, "[graph][local-compile-fail] %s %s (left to the resolver)", path.c_str(),
+                ex.what());
+      return;
+    } catch (nativescript::common::Terminated&) {
+      return;
     }
     if (!compiled) {
       TNS_DEBUG(Esm, "[graph][local-compile-fail] %s %s (left to the resolver)", path.c_str(),
@@ -2365,43 +2283,30 @@ static void AsyncGraphCompileLocalModule(const std::shared_ptr<AsyncGraphLoad>& 
   AsyncGraphWalkModuleRequests(load, context, mod, key);
 }
 
-// Pool thread: the whole file, or false when it cannot be read.
-static bool ReadFileBytes(const std::string& path, std::string& out) {
-  FILE* file = fopen(path.c_str(), "rb");
-  if (file == nullptr) {
-    return false;
-  }
-  struct stat st;
-  bool ok = fstat(fileno(file), &st) == 0;
-  if (ok) {
-    out.resize(static_cast<size_t>(st.st_size));
-    out.resize(fread(out.data(), 1, out.size(), file));
-    ok = ferror(file) == 0;
-  }
-  fclose(file);
-  return ok;
-}
-
 // Pool thread, inside the gate. Reads the source, then consumes the code cache
 // or runs the streamed compile. Leaves `ran` false when neither happened, and
 // the isolate thread then compiles `body` itself.
 static void RunFileModuleJob(FileModuleJob& job) {
-  job.readOk = ReadFileBytes(job.canonicalPath, job.body);
+  job.readOk = nativescript::common::platform::ReadFile(job.canonicalPath, job.body);
   if (!job.readOk) {
     return;
   }
   job.ascii = IsAscii(job.body);
   FileModuleCompile& compile = *job.compile;
   if (job.mode == FileModuleJob::Mode::kConsume) {
-    long length = 0;
-    uint8_t* data = tns::ReadBinary(job.cachePath, length);
-    if (data == nullptr) {
+    // V8 checks a cache against the source's length alone, so the bytes just
+    // read must still be the ones dispatch chose the cache for.
+    if (!nativescript::common::loader::SourceUnchanged(job.canonicalPath, job.cache->source)) {
+      job.cache.reset();
       return;
     }
-    auto cached = std::make_unique<v8::ScriptCompiler::CachedData>(
-        data, static_cast<int>(length), v8::ScriptCompiler::CachedData::BufferOwned);
-    compile.consumeTask.reset(
-        v8::ScriptCompiler::StartConsumingCodeCacheOnBackground(job.isolate, std::move(cached)));
+    std::optional<nativescript::common::loader::CodeCacheBytes> bytes =
+        nativescript::common::loader::LoadCodeCache(*job.cache);
+    if (!bytes) {
+      return;
+    }
+    compile.consumeTask.reset(v8::ScriptCompiler::StartConsumingCodeCacheOnBackground(
+        job.isolate, nativescript::common::loader::ToCachedData(std::move(*bytes))));
     if (compile.consumeTask != nullptr) {
       compile.consumeTask->Run();
       job.ran = true;
@@ -2430,19 +2335,20 @@ static void OnFileModuleJobCompleted(const std::shared_ptr<FileModuleJob>& job);
 static std::shared_ptr<FileModuleJob> DispatchFileModuleJob(v8::Isolate* isolate,
                                                             ModuleLoaderState& state,
                                                             const ModuleResolution& resolution) {
-  const std::string canonicalPath = NormalizePath(resolution.path);
+  const std::string canonicalPath = CanonicalFilePath(resolution.path, Loader());
   if (canonicalPath.size() < 4 || canonicalPath.compare(canonicalPath.size() - 4, 4, ".mjs") != 0) {
     return nullptr;
   }
-  struct stat st;
-  if (stat(canonicalPath.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
-      static_cast<size_t>(st.st_size) < kStreamingCompileThresholdBytes) {
+  const std::optional<nativescript::common::FileInfo> info =
+      nativescript::common::platform::Stat(canonicalPath);
+  if (!info || !info->isFile || info->size < kStreamingCompileThresholdBytes) {
     return nullptr;
   }
-  const std::string cachePath = tns::ModuleInternal::FreshScriptCachePath(
-      canonicalPath, tns::ModuleInternal::ScriptCacheKind::kEsModule, st.st_mtime);
-  if (!cachePath.empty() &&
-      static_cast<size_t>(st.st_size) < kOffThreadCacheConsumeThresholdBytes) {
+  std::optional<nativescript::common::loader::CodeCacheEntry> cache =
+      nativescript::common::loader::CodeCacheEntryFor(
+          canonicalPath, nativescript::common::loader::CodeCacheKind::kEsModule, *info);
+  const bool freshCache = cache && nativescript::common::loader::HasFreshCodeCache(*cache);
+  if (freshCache && info->size < kOffThreadCacheConsumeThresholdBytes) {
     return nullptr;
   }
   // Without a loop the completion could not be delivered, and the walk would
@@ -2460,11 +2366,10 @@ static std::shared_ptr<FileModuleJob> DispatchFileModuleJob(v8::Isolate* isolate
   job->canonicalPath = canonicalPath;
   job->key = resolution.key;
   job->query = resolution.query;
-  job->sourceModifiedTime = st.st_mtime;
-  job->cachePath = cachePath;
+  job->cache = std::move(cache);
 
   auto compile = std::make_unique<FileModuleCompile>();
-  if (!job->cachePath.empty()) {
+  if (freshCache) {
     job->mode = FileModuleJob::Mode::kConsume;
   } else {
     compile->feed = std::make_shared<StreamFeed>();
@@ -2550,7 +2455,7 @@ static void FinalizeFileModuleJob(v8::Isolate* isolate, v8::Local<v8::Context> c
   }
 
   v8::TryCatch tc(isolate);
-  const std::string url = ReportedModuleUrl(job.canonicalPath + job.query);
+  const std::string url = ReportedModuleUrl(job.canonicalPath + job.query, Loader());
   v8::Local<v8::String> urlString;
   if (!v8::String::NewFromUtf8(isolate, url.c_str(), v8::NewStringType::kNormal)
            .ToLocal(&urlString)) {
@@ -2597,9 +2502,9 @@ static void FinalizeFileModuleJob(v8::Isolate* isolate, v8::Local<v8::Context> c
     return;
   }
   SetRegisteredFileModule(state, isolate, job.key, job.path, mod);
-  if (!cacheConsumed) {
-    tns::ModuleInternal::QueueScriptCache(isolate, mod->GetUnboundModuleScript(), job.canonicalPath,
-                                          job.sourceModifiedTime);
+  if (!cacheConsumed && job.cache && !Caches::IsTearingDown(isolate)) {
+    nativescript::common::loader::QueueCodeCache(isolate, mod->GetUnboundModuleScript(),
+                                                 std::move(*job.cache));
   }
 }
 
@@ -2808,7 +2713,7 @@ static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
 ModuleGraphRoot ModuleGraphRoot::FilePath(const std::string& path) {
   ModuleGraphRoot root;
   root.path = path;
-  root.key = NormalizePath(path);
+  root.key = CanonicalFilePath(path, Loader());
   return root;
 }
 
@@ -2845,7 +2750,7 @@ static ModuleResolution ResolutionForRoot(const ModuleGraphRoot& root) {
 
 static std::shared_ptr<AsyncGraphLoad> BeginModuleGraphLoad(
     v8::Isolate* isolate, v8::Local<v8::Context> context, const ModuleGraphRoot& root,
-    double fetchDeadline,
+    ModuleFetchDeadline fetchDeadline,
     std::function<void(bool ok, const std::string& errorMessage, v8::Local<v8::Context> context)>
         onComplete) {
   const ModuleResolution rootResolution = ResolutionForRoot(root);
@@ -2882,7 +2787,7 @@ static std::shared_ptr<AsyncGraphLoad> BeginModuleGraphLoad(
 
 void StartModuleGraphLoad(
     v8::Isolate* isolate, v8::Local<v8::Context> context, const ModuleGraphRoot& root,
-    double fetchDeadline,
+    ModuleFetchDeadline fetchDeadline,
     std::function<void(bool ok, const std::string& errorMessage, v8::Local<v8::Context> context)>
         onComplete) {
   BeginModuleGraphLoad(isolate, context, root, fetchDeadline, std::move(onComplete));
@@ -2905,6 +2810,9 @@ SyncModuleLoadScope::~SyncModuleLoadScope() {
 
 bool RunModuleGraphLoadPumped(v8::Isolate* isolate, v8::Local<v8::Context> context,
                               const ModuleGraphRoot& root, double timeoutSeconds) {
+  using nativescript::common::PumpMode;
+  using nativescript::common::PumpResult;
+
   if (timeoutSeconds <= 0.0) {
     timeoutSeconds = 60.0;
   }
@@ -2912,7 +2820,7 @@ bool RunModuleGraphLoadPumped(v8::Isolate* isolate, v8::Local<v8::Context> conte
   // issues: attempts clamp to the time remaining and retries stop once no
   // budget is left, so a fetch can never still be running after this wait
   // has given up on it.
-  const CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + timeoutSeconds;
+  const ModuleFetchDeadline deadline = nativescript::common::DeadlineAfterSeconds(timeoutSeconds);
   auto done = std::make_shared<bool>(false);
   SyncModuleLoadScope syncLoad(isolate);
   const std::shared_ptr<AsyncGraphLoad> load =
@@ -2924,58 +2832,50 @@ bool RunModuleGraphLoadPumped(v8::Isolate* isolate, v8::Local<v8::Context> conte
       moduleState != nullptr ? moduleState->fileJobSignal : nullptr;
 
   // Manual pump ("until either all is settled or UIApplicationMain is
-  // called"). Fetch completions are nestable v8 foreground tasks on the
-  // isolate's event loop, drained directly; the short RunInMode slice stays
-  // as the idle-wait and still services any other runloop-delivered work the
-  // walk indirectly depends on. If UIApplicationMain takes over later, its
-  // runloop services the remainder instead.
+  // called"). Fetch and file completions are nestable v8 foreground tasks on
+  // the isolate's event loop. With an HTTP fetch outstanding the walk takes
+  // runloop slices, which also service any other runloop-delivered work a
+  // fetch indirectly depends on. While only background file loads are
+  // outstanding it sleeps on their signal instead, which keeps timers, promise
+  // jobs and other event-loop work out of a synchronous require(); the wait is
+  // short because a background compile may be waiting on a GC it asked this
+  // thread for, which also arrives as a nestable task. A landed file can
+  // reveal HTTP edges, so the mode is chosen again whenever the other one's
+  // condition flips. If UIApplicationMain takes over later, its runloop
+  // services the remainder instead.
+  //
+  // Termination outranks completion: a walk that finished in the slice
+  // termination began must still report failure, since success sends the
+  // caller on to instantiate and evaluate the graph on an isolate V8 has been
+  // told to stop.
   Runtime* runtime = Runtime::GetRuntime(isolate);
   std::shared_ptr<EventLoop> eventLoop = runtime != nullptr ? runtime->GetEventLoop() : nullptr;
-  for (;;) {
-    // Termination outranks completion, which is why this precedes the `*done`
-    // test rather than sharing a loop condition with it. A walk that finished
-    // in the same slice termination began must still report failure: returning
-    // success sends the caller on to instantiate and evaluate the graph, which
-    // is more JS on an isolate V8 has been told to stop. No fetch completion
-    // can arrive after this point either, so the remaining budget would only be
-    // spent waiting for work that cannot come. The requested-flag is consulted
-    // too: V8 surfaces a termination only once it has materialized it, which
-    // takes JS this wait may never run.
-    if (isolate->IsExecutionTerminating() ||
-        (runtime != nullptr && runtime->IsTerminationRequested())) {
+  while (eventLoop != nullptr) {
+    PumpResult result;
+    if (load->pendingHttpFetches > 0 || fileJobSignal == nullptr) {
+      result = eventLoop->PumpUntil(
+          deadline,
+          [&]() { return *done || (fileJobSignal != nullptr && load->pendingHttpFetches == 0); },
+          PumpMode::kPlatformWork);
+    } else {
+      // Sampled before each drain, so a completion posted while the pump
+      // drains ends the next wait at once.
+      uint64_t seen = fileJobSignal->Generation();
+      result = eventLoop->PumpUntil(
+          deadline, [&]() { return *done || load->pendingHttpFetches > 0; },
+          PumpMode::kNestableOnly,
+          [&](int waitMs) {
+            fileJobSignal->WaitForChange(seen, std::chrono::milliseconds(waitMs));
+            seen = fileJobSignal->Generation();
+          });
+    }
+    if (result == PumpResult::kTerminated) {
       TNS_DEBUG(Esm, "[graph][pumped] execution terminating, abandoning wait for %s",
                 (root.http ? root.url : root.key).c_str());
       return false;
     }
-    if (*done) {
+    if (result == PumpResult::kDeadline || *done) {
       break;
-    }
-    if (CFAbsoluteTimeGetCurrent() >= deadline) {
-      break;
-    }
-    const uint64_t seen = fileJobSignal != nullptr ? fileJobSignal->Generation() : 0;
-    if (eventLoop != nullptr && load->pendingHttpFetches == 0) {
-      // Nothing the walk waits for needs a microtask, and running them here
-      // would run promise jobs inside a synchronous require().
-      v8::Isolate::SuppressMicrotaskExecutionScope noMicrotasks(isolate);
-      eventLoop->RunNestableV8Tasks();
-    } else if (eventLoop != nullptr) {
-      eventLoop->RunNestableV8Tasks();
-    }
-    if (*done) {
-      // Back to the loop head rather than breaking here: the termination check
-      // gets the last word on a completion the drain just produced.
-      continue;
-    }
-    if (load->pendingHttpFetches > 0 || fileJobSignal == nullptr || eventLoop == nullptr) {
-      CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
-    } else {
-      // Only background file loads are outstanding, and their completions
-      // are nestable V8 tasks: sleeping here instead of in the runloop keeps
-      // timers and other event-loop work out of a synchronous require(). The
-      // timeout bounds how long a background compile waits for a GC it asked
-      // this thread for, which also arrives as a nestable V8 task.
-      fileJobSignal->WaitForChange(seen, std::chrono::milliseconds(2));
     }
   }
   if (!*done) {
@@ -3068,7 +2968,7 @@ std::vector<std::string> GetLoadedModuleUrls() {
   for (const auto& entry : registry) {
     const std::string& key = entry.first;
     // A file module's key is a path, whatever its query contains.
-    if (key.empty() || !FileModulePath(key).empty()) continue;
+    if (!HasUrlScheme(key) || StartsWith(key, "file://")) continue;
     if (StartsWith(key, "blob:") || key.find("://") != std::string::npos) {
       urls.push_back(key);
     }
@@ -3429,7 +3329,7 @@ static v8::MaybeLocal<v8::Module> CompileJsonAsEsModule(v8::Isolate* isolate,
                                                         const std::string& absPath,
                                                         const std::string& registryKey) {
   const std::string jsonText = tns::ReadText(absPath);
-  const std::string url = ReportedModuleUrl(registryKey);
+  const std::string url = ReportedModuleUrl(registryKey, Loader());
   return CompileJsonTextAsEsModule(isolate, context, jsonText, registryKey, url);
 }
 
@@ -3505,6 +3405,12 @@ static v8::MaybeLocal<v8::Module> LoadResolvedFileModule(v8::Isolate* isolate,
     return v8::MaybeLocal<v8::Module>(mod);
   } catch (NativeScriptException& ex) {
     ex.ReThrowToV8(isolate);
+    return v8::MaybeLocal<v8::Module>();
+  } catch (nativescript::common::JsError& ex) {
+    ex.ThrowToV8(isolate);
+    return v8::MaybeLocal<v8::Module>();
+  } catch (nativescript::common::Terminated& ex) {
+    ex.ThrowToV8(isolate);
     return v8::MaybeLocal<v8::Module>();
   }
 }
@@ -3736,6 +3642,37 @@ static std::string DynamicImportReferrerKey(v8::Isolate* isolate,
   return CanonicalizeRegistryKey(resourceName);
 }
 
+// Delivers `error` through an import() promise; on a terminating isolate,
+// which can build no reason, the promise stays pending.
+static void RejectWithJsError(v8::Isolate* isolate, v8::Local<v8::Context> context,
+                              v8::Local<v8::Promise::Resolver> resolver,
+                              const nativescript::common::JsError& error) {
+  v8::Local<v8::Value> reason = error.ToV8(isolate);
+  if (!reason.IsEmpty()) {
+    resolver->Reject(context, reason).FromMaybe(false);
+  }
+}
+
+// Rejects an import() promise with the error Terminated::ThrowToV8 builds
+// while the termination is only requested; once V8 is terminating it builds
+// none and the promise stays pending.
+static void RejectWithTerminated(v8::Isolate* isolate, v8::Local<v8::Context> context,
+                                 v8::Local<v8::Promise::Resolver> resolver,
+                                 const nativescript::common::Terminated& terminated) {
+  v8::Local<v8::Value> reason;
+  {
+    v8::TryCatch tc(isolate);
+    terminated.ThrowToV8(isolate);
+    if (tc.HasCaught() && !tc.HasTerminated()) {
+      reason = tc.Exception();
+    }
+    tc.Reset();
+  }
+  if (!reason.IsEmpty()) {
+    resolver->Reject(context, reason).FromMaybe(false);
+  }
+}
+
 // Links and evaluates the file module `resolution` names once its graph walk
 // has ended, and settles `resolver` with the outcome. The walk leaves JSON,
 // and any module it could not compile, to the load below, which also replaces
@@ -3913,6 +3850,11 @@ static void SettleFileDynamicImport(v8::Isolate* isolate, v8::Local<v8::Context>
       nativeTc.Reset();
     }
     resolver->Reject(context, reason).FromMaybe(false);
+  } catch (nativescript::common::JsError& ex) {
+    TNS_DEBUG(Esm, "[dyn-import] ✗ native failed %s", normalizedSpec.c_str());
+    RejectWithJsError(isolate, context, resolver, ex);
+  } catch (nativescript::common::Terminated& ex) {
+    RejectWithTerminated(isolate, context, resolver, ex);
   }
 }
 
@@ -4533,7 +4475,7 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
       // immediately — no synchronous fetch, no runloop pump.
       const std::string requestUrl = normalizedSpec;
       StartModuleGraphLoad(
-          isolate, context, ModuleGraphRoot::HttpUrl(requestUrl), /*fetchDeadline=*/0,
+          isolate, context, ModuleGraphRoot::HttpUrl(requestUrl), /*fetchDeadline=*/std::nullopt,
           [key, requestUrl, isolate](bool ok, const std::string& errorMessage,
                                      v8::Local<v8::Context> completionContext) {
             // JS thread; isolate entered and context scoped by the pipeline.
@@ -4562,7 +4504,10 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
     const uint64_t importId = moduleState->nextFileDynamicImportId++;
     moduleState->fileDynamicImports[importId].Reset(isolate, resolver);
     StartModuleGraphLoad(
-        isolate, context, root, CFAbsoluteTimeGetCurrent() + tns::kModuleEvaluateDeadlineSeconds,
+        isolate, context, root,
+        std::chrono::steady_clock::now() +
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(tns::kModuleEvaluateDeadlineSeconds)),
         [isolate, importId, resolution, normalizedSpec](bool ok, const std::string& errorMessage,
                                                         v8::Local<v8::Context> completionContext) {
           auto* state = ModuleLoaderStateFor(isolate);
@@ -4603,6 +4548,11 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
       nativeTc.Reset();
     }
     resolver->Reject(context, reason).FromMaybe(false);
+  } catch (nativescript::common::JsError& ex) {
+    TNS_DEBUG(Esm, "[dyn-import] ✗ native failed %s", [specStr UTF8String]);
+    RejectWithJsError(isolate, context, resolver, ex);
+  } catch (nativescript::common::Terminated& ex) {
+    RejectWithTerminated(isolate, context, resolver, ex);
   }
 
   return scope.Escape(resolver->GetPromise());
@@ -4896,7 +4846,11 @@ void SetHttpCacheEnabledCallback(const v8::FunctionCallbackInfo<v8::Value>& info
 }
 
 void ClearHttpCacheCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
-  tns::ClearModuleHttpCache();
+  const tns::CacheOpResult cleared = tns::ClearModuleHttpCache();
+  if (!cleared.ok) {
+    v8::Isolate* isolate = info.GetIsolate();
+    isolate->ThrowException(v8::Exception::Error(tns::ToV8String(isolate, cleared.error)));
+  }
 }
 
 }  // namespace

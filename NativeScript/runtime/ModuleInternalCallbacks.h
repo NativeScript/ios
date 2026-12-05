@@ -107,7 +107,7 @@ void IndexModuleForIsolate(v8::Isolate* isolate,
 
 // The file a file module's registry key names: the path recorded when it was
 // registered, or, for a key never registered, the key read as a path plus a
-// query (FileModulePath). Empty for an http(s), blob: or other URL key.
+// query (KeyPath). Empty for an http(s), blob: or other URL key.
 std::string ModuleFilePathForKey(v8::Isolate* isolate, const std::string& key);
 
 // The require(esm) exports facade: a synthetic source-text module that
@@ -153,11 +153,11 @@ v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(
 // Compilation runs no user code, so pre-compiling the closure cannot change
 // evaluation order: V8 still evaluates in spec order from the root.
 //
-// `fetchDeadline` bounds the walk's HTTP fetches as an absolute CFAbsoluteTime
-// (double; 0 = unbounded): each attempt clamps its request timeout to the
-// time remaining and transport-error retries stop once no budget is left.
-// Callers that pump for the load pass their own wait deadline so a fetch can
-// never outlive the wait; callers that simply queue work pass 0.
+// `fetchDeadline` bounds the walk's HTTP fetches (nullopt = unbounded): each
+// attempt clamps its request timeout to the time remaining and
+// transport-error retries stop once no budget is left. Callers that pump for
+// the load pass their own wait deadline so a fetch can never outlive the
+// wait; callers that simply queue work pass nullopt.
 //
 // `onComplete(ok, errorMessage, context)` runs exactly once on the isolate's
 // JS thread with the isolate entered and `context` (the context captured at
@@ -184,7 +184,7 @@ struct ModuleGraphRoot {
 
 void StartModuleGraphLoad(
     v8::Isolate* isolate, v8::Local<v8::Context> context,
-    const ModuleGraphRoot& root, double fetchDeadline,
+    const ModuleGraphRoot& root, ModuleFetchDeadline fetchDeadline,
     std::function<void(bool ok, const std::string& errorMessage,
                        v8::Local<v8::Context> context)>
         onComplete);

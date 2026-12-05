@@ -485,7 +485,7 @@ void WorkerWrapper::CreateInspector(Isolate* isolate, const std::string& scriptP
   }
 
   // Same url scheme the module loader reports in Debugger.scriptParsed.
-  std::string url = ReportedModuleUrl(scriptPath);
+  std::string url = ReportedModuleUrl(scriptPath, Loader());
 
   auto* client =
       new v8_inspector::WorkerInspectorClient(this->workerId_, isolate, CFRunLoopGetCurrent(), url);

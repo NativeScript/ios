@@ -12,6 +12,7 @@
 #include "ModuleInternal.h"
 #include "SpinLock.h"
 #include "libplatform/libplatform.h"
+#include "ns/IsolateStateBag.h"
 
 // Declared rather than included: js_native_api_types.h pins NAPI_VERSION for
 // the whole translation unit, and Runtime.h reaches nearly all of them.
@@ -58,6 +59,12 @@ class Runtime {
    */
   inline std::shared_ptr<EventLoop> GetEventLoop() const { return eventLoop_; }
 
+  // The runtime-common core's per-isolate state. Live through all of ~Runtime;
+  // closed as its last step under the Locker, while the isolate is alive.
+  inline nativescript::common::IsolateStateBag* StateBag() {
+    return &stateBag_;
+  }
+
   // Runs `moduleName` as an entry module; throws NativeScriptException on
   // failure (see ModuleInternal::RunModule).
   void RunModule(const std::string moduleName);
@@ -73,27 +80,11 @@ class Runtime {
   // fall off main() yet.
   EntryEvaluationState PollMainEntryEvaluation(std::string* rejectionReason);
 
-  // Whether V8 has been asked to terminate execution on this isolate, entering
-  // it the same way PollMainEntryEvaluation does. The boot pump asks so it can
-  // stop waiting on work that can no longer make progress.
-  bool IsExecutionTerminating();
-
-  // Whether termination has been *requested* for this runtime's isolate.
-  //
-  // v8::Isolate::IsExecutionTerminating only reports a termination that has
-  // already been materialized, which takes running JS to happen: a graph parked
-  // on a promise nothing will settle queues no microtasks and no tasks, so a
-  // pump waiting on it would never observe the terminate and would spend its
-  // entire deadline first. This flag is set on the requesting thread, before
-  // TerminateExecution, so the pumps can bail on the request itself.
-  //
-  // One-way on purpose: a worker never un-terminates, so there is no reset and
-  // no window in which a stale `true` could strand live work.
-  void RequestTermination() {
-    terminationRequested_.store(true, std::memory_order_relaxed);
-  }
+  // The event loop's termination flag (EventLoop::RequestTermination): set
+  // before TerminateExecution, so the pumps bail on the request itself.
+  void RequestTermination() { eventLoop_->RequestTermination(); }
   bool IsTerminationRequested() const {
-    return terminationRequested_.load(std::memory_order_relaxed);
+    return eventLoop_->TerminationRequested();
   }
 
   // Drops the main entry's module from the registry, entering the isolate the
@@ -102,6 +93,10 @@ class Runtime {
   void EvictMainEntry();
 
   static void Initialize();
+
+  // The string passed to v8::V8::SetFlagsFromString, which the first runtime
+  // of the process applies. Reads app config, so RuntimeConfig must be set.
+  static const std::string& V8Flags();
 
   static Runtime* GetCurrentRuntime() { return currentRuntime_; }
 
@@ -133,6 +128,10 @@ class Runtime {
   // Forwards a system memory pressure level to every live isolate. Safe from
   // any thread.
   static void NotifyMemoryPressure(v8::MemoryPressureLevel level);
+
+  // Has every live runtime create the code caches it has queued, before the
+  // app may be suspended. Safe from any thread.
+  static void NotifyAppBackgrounded();
 
   // Resolves the env while holding the registry lock, so a possibly-stale
   // pointer (e.g. a thread-local left behind when a Runtime was destroyed on
@@ -188,13 +187,13 @@ class Runtime {
                                       CFRunLoopActivity activity, void* info);
   v8::Isolate* isolate_ = nullptr;
   bool initialized_ = false;
-  std::atomic<bool> terminationRequested_{false};
   napi_env napiEnv_ = nullptr;
   std::unique_ptr<ModuleInternal> moduleInternal_;
   int workerId_;
   CFRunLoopRef runtimeLoop_;
   pthread_t runtimeThread_;
   std::shared_ptr<EventLoop> eventLoop_;
+  nativescript::common::IsolateStateBag stateBag_;
   // Drains unhandled promise rejections once per runloop turn
   // (kCFRunLoopBeforeWaiting). Torn down before isolate disposal in ~Runtime.
   CFRunLoopObserverRef rejectionObserver_ = nullptr;

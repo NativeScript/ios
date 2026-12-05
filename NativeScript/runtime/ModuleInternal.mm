@@ -5,7 +5,6 @@
 #include <unistd.h>
 #include <cmath>
 #include <cstring>
-#include <deque>
 #include <string>
 #include "BuiltinLoader.h"
 #include "Caches.h"
@@ -19,8 +18,12 @@
 #include "Runtime.h"
 #include "RuntimeConfig.h"
 #include "napi/NapiModules.h"
+#include "ns/JsError.h"
+#include "ns/loader/FileCompile.h"
 
 using namespace v8;
+using nativescript::common::PumpMode;
+using nativescript::common::PumpResult;
 
 namespace tns {
 
@@ -40,8 +43,6 @@ static bool IsBareSpecifier(const std::string& specifier) {
 
   return specifier.find(':') == std::string::npos;
 }
-
-static std::string NormalizePath(const std::string& path);
 
 // How an entry module's graph settles. For local modules the bound is a yield,
 // not a timeout: only nestable V8 tasks can run while these JS frames are on
@@ -88,27 +89,7 @@ static std::string CanonicalizeModulePath(const std::string& path) {
     return CanonicalizeNormalizedHttpUrlKey(url);
   }
 
-  return NormalizePath(path);
-}
-
-// Normalize file system paths to a canonical representation so lookups in
-// registry remain consistent regardless of how the path was provided.
-static std::string NormalizePath(const std::string& path) {
-  if (path.empty()) {
-    return path;
-  }
-
-  NSString* nsPath = [NSString stringWithUTF8String:path.c_str()];
-  if (nsPath == nil) {
-    return path;
-  }
-
-  NSString* standardized = [nsPath stringByStandardizingPath];
-  if (standardized == nil) {
-    return path;
-  }
-
-  return std::string([standardized UTF8String]);
+  return CanonicalFilePath(path, Loader());
 }
 
 // Helper function to resolve main entry from package.json with proper extension handling
@@ -244,6 +225,13 @@ void ModuleInternal::RunModule(Isolate* isolate, std::string path) {
         Log(@"***** JavaScript exception occurred *****");
         Log(@"Error loading ES module: %s", path.c_str());
         Log(@"Exception: %s", ex.getMessage().c_str());
+      }
+      throw;
+    } catch (const nativescript::common::JsError& ex) {
+      if (RuntimeConfig.IsDebug) {
+        Log(@"***** JavaScript exception occurred *****");
+        Log(@"Error loading ES module: %s", path.c_str());
+        Log(@"Exception: %s", ex.what());
       }
       throw;
     }
@@ -626,6 +614,13 @@ void ModuleInternal::RequireCallback(const FunctionCallbackInfo<Value>& info) {
               callingModuleDirName.c_str(),
               fullPath != nil ? [fullPath UTF8String] : "<unresolved>", ex.getMessage().c_str());
     ex.ReThrowToV8(isolate);
+  } catch (nativescript::common::JsError& ex) {
+    TNS_DEBUG(Esm, "[require][fail] module=%s from=%s resolved=%s: %s", moduleName.c_str(),
+              callingModuleDirName.c_str(),
+              fullPath != nil ? [fullPath UTF8String] : "<unresolved>", ex.what());
+    ex.ThrowToV8(isolate);
+  } catch (nativescript::common::Terminated& ex) {
+    ex.ThrowToV8(isolate);
   }
 }
 
@@ -917,7 +912,7 @@ Local<Object> ModuleInternal::LoadData(Isolate* isolate, const std::string& modu
 
 Local<Value> ModuleInternal::LoadScript(Isolate* isolate, const std::string& path,
                                         const ModuleEvaluationOptions& options) {
-  std::string canonicalPath = NormalizePath(path);
+  std::string canonicalPath = CanonicalFilePath(path, Loader());
 
   if (IsESModule(canonicalPath)) {
     // Treat all .mjs files as standard ES modules. require()'s default route
@@ -953,47 +948,27 @@ Local<Value> ModuleInternal::LoadScript(Isolate* isolate, const std::string& pat
   return result;
 }
 
+// The CommonJS function wrapper for `path`, or none: an ES module keeps its
+// top-level import/export syntax, and the app's bundle.js is a webpack-style
+// IIFE that runs as it is.
+static nativescript::common::loader::SourceWrap ModuleSourceWrap(const std::string& path) {
+  if (IsESModule(path) || path == RuntimeConfig.ApplicationPath + "/bundle.js") {
+    return {};
+  }
+  return {"(function(module, exports, require, __filename, __dirname) { ", "\n})"};
+}
+
 Local<Script> ModuleInternal::LoadClassicScript(Isolate* isolate, const std::string& path) {
-  std::string canonicalPath = NormalizePath(path);
-
-  // A directory or missing path must report "Cannot find module", not the
-  // read failure ReadModule would raise for it.
-  struct stat st;
-  if (stat(canonicalPath.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
-    throw NativeScriptException("Cannot find module " + canonicalPath);
-  }
-
+  std::string canonicalPath = CanonicalFilePath(path, Loader());
   auto context = isolate->GetCurrentContext();
-  const std::string url = ReportedModuleUrl(canonicalPath);
-
-  // wrap & cache lookup
-  Local<v8::String> sourceText = ModuleInternal::WrapModuleContent(isolate, canonicalPath);
-  auto* cacheData =
-      ModuleInternal::LoadScriptCache(canonicalPath, ScriptCacheKind::kClassicScript, st.st_mtime);
-
-  // note: is_module=false here
-  Local<v8::String> urlString;
-  if (!v8::String::NewFromUtf8(isolate, url.c_str(), NewStringType::kNormal).ToLocal(&urlString)) {
-    throw NativeScriptException(isolate, "Failed to create URL string for script " + canonicalPath);
-  }
-
-  ScriptOrigin origin(urlString,
-                      0,      // line offset
-                      0,      // column offset
-                      false,  // shared_cross_origin
-                      -1,     // script_id
-                      Local<Value>(),
-                      false,  // is_opaque
-                      false,  // is_wasm
-                      false   // is_module
-  );
-  ScriptCompiler::Source source(sourceText, origin, cacheData);
-
-  auto opts = cacheData ? ScriptCompiler::kConsumeCodeCache : ScriptCompiler::kNoCompileOptions;
+  const std::string url = ReportedModuleUrl(canonicalPath, Loader());
 
   TryCatch tc(isolate);
   Local<Script> script;
-  if (!ScriptCompiler::Compile(context, &source, opts).ToLocal(&script) || tc.HasCaught()) {
+  if (!nativescript::common::loader::CompileFileClassicScript(isolate, context, canonicalPath, url,
+                                                              ModuleSourceWrap(canonicalPath))
+           .ToLocal(&script) ||
+      tc.HasCaught()) {
     if (RuntimeConfig.IsDebug) {
       Log(@"***** JavaScript exception occurred *****");
       Log(@"Error compiling classic script: %s", canonicalPath.c_str());
@@ -1003,56 +978,15 @@ Local<Script> ModuleInternal::LoadClassicScript(Isolate* isolate, const std::str
     }
     throw NativeScriptException(isolate, tc, "Cannot compile script " + canonicalPath);
   }
-
-  // A rejected blob is stale; leaving it would cost a full compile per launch.
-  if (cacheData == nullptr || source.GetCachedData()->rejected) {
-    ModuleInternal::QueueScriptCache(isolate, script->GetUnboundScript(), canonicalPath,
-                                     st.st_mtime);
-  }
-
   return script;
 }
 
 MaybeLocal<Module> ModuleInternal::CompileFileEsModule(Isolate* isolate, const std::string& path,
                                                        const std::string& query) {
-  std::string canonicalPath = NormalizePath(path);
-
-  struct stat st;
-  if (stat(canonicalPath.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
-    throw NativeScriptException("Cannot find module " + canonicalPath);
-  }
-
-  const std::string url = ReportedModuleUrl(canonicalPath + query);
-
-  Local<v8::String> sourceText = ModuleInternal::WrapModuleContent(isolate, canonicalPath);
-  auto* cacheData =
-      ModuleInternal::LoadScriptCache(canonicalPath, ScriptCacheKind::kEsModule, st.st_mtime);
-
-  Local<v8::String> urlString;
-  if (!v8::String::NewFromUtf8(isolate, url.c_str(), NewStringType::kNormal).ToLocal(&urlString)) {
-    throw NativeScriptException(isolate,
-                                "Failed to create URL string for ES module " + canonicalPath);
-  }
-
-  ScriptOrigin origin(urlString, 0, 0, false, -1, Local<Value>(), false, false,
-                      true  // ← is_module
-  );
-  ScriptCompiler::Source source(sourceText, origin, cacheData);
-
-  Local<Module> module;
-  MaybeLocal<Module> maybeMod = ScriptCompiler::CompileModule(
-      isolate, &source,
-      cacheData ? ScriptCompiler::kConsumeCodeCache : ScriptCompiler::kNoCompileOptions);
-  if (!maybeMod.ToLocal(&module)) {
-    return MaybeLocal<Module>();
-  }
-
-  if (cacheData == nullptr || source.GetCachedData()->rejected) {
-    ModuleInternal::QueueScriptCache(isolate, module->GetUnboundModuleScript(), canonicalPath,
-                                     st.st_mtime);
-  }
-
-  return maybeMod;
+  std::string canonicalPath = CanonicalFilePath(path, Loader());
+  return nativescript::common::loader::CompileFileEsModule(
+      isolate, canonicalPath, ReportedModuleUrl(canonicalPath + query, Loader()),
+      ModuleSourceWrap(canonicalPath));
 }
 
 // The shared probe behind both entry-evaluation queries: a registry hit plus
@@ -1347,41 +1281,21 @@ MaybeLocal<Promise> EvaluateModuleGraph(Isolate* isolate, Local<Context> context
   // An await whose resolution arrives as a v8 foreground task (e.g.
   // Atomics.waitAsync, streaming compilation) never settles from
   // checkpoints alone; JS frames are on the stack, so like the inspector
-  // pause loops only nestable tasks may run here.
+  // pause loops only nestable tasks may run here, unless the caller opted
+  // into runloop slices.
   Runtime* runtime = Runtime::GetRuntime(isolate);
   std::shared_ptr<EventLoop> eventLoop = runtime != nullptr ? runtime->GetEventLoop() : nullptr;
-
-  auto pumpAsyncProgress = [&]() {
-    if (eventLoop != nullptr) {
-      eventLoop->RunNestableV8Tasks();
-    }
-    isolate->PerformMicrotaskCheckpoint();
-    if (options.pumpRunLoop) {
-      @autoreleasepool {
-        NSRunLoop* runLoop =
-            [NSThread isMainThread] ? [NSRunLoop mainRunLoop] : [NSRunLoop currentRunLoop];
-        NSDate* sliceDeadline = [NSDate dateWithTimeIntervalSinceNow:0.01];
-        [runLoop runMode:NSDefaultRunLoopMode beforeDate:sliceDeadline];
-      }
-      isolate->PerformMicrotaskCheckpoint();
-    }
-  };
-
-  NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:options.deadlineSeconds];
-  bool settled = false;
 
   // Termination outranks a settled result and a timeout alike. Handing back a
   // namespace would send the caller on to run more JS — enabling a queue,
   // draining messages — on an isolate V8 has already been told to stop, and
   // reporting a timeout would name a reason that is not the real one.
   //
-  // Three signals are consulted: V8 only reports a termination it has already
-  // materialized, which needs JS to run, and a graph parked on a promise
-  // nothing settles never gives it any; one that materialized inside a
-  // checkpoint lands in promiseTc. Message-only exception: building a V8
-  // error on a terminating isolate is not allowed.
-  auto throwIfTerminating = [&]() {
-    if (!promiseTc.HasTerminated() && !isolate->IsExecutionTerminating() &&
+  // Besides the pump's verdict, a termination that materialized inside a
+  // checkpoint lands in promiseTc, which the pump cannot see. Message-only
+  // exception: building a V8 error on a terminating isolate is not allowed.
+  auto throwIfTerminating = [&](bool pumpTerminated) {
+    if (!pumpTerminated && !promiseTc.HasTerminated() && !isolate->IsExecutionTerminating() &&
         (runtime == nullptr || !runtime->IsTerminationRequested())) {
       return;
     }
@@ -1397,38 +1311,34 @@ MaybeLocal<Promise> EvaluateModuleGraph(Isolate* isolate, Local<Context> context
                                 canonicalPath);
   };
 
-  // State is checked before the first pump: a synchronous graph's
-  // evaluation promise is already settled when Evaluate() returns, so it
-  // exits here without paying for a runloop slice.
-  while (!promiseTc.HasCaught()) {
-    throwIfTerminating();
+  // Probed before the first slice: a synchronous graph's evaluation promise is
+  // already settled when Evaluate() returns, so it costs no slice. Anything
+  // promiseTc catches ends the wait as well.
+  auto settledOrCaught = [&]() {
+    return promiseTc.HasCaught() || promise->State() != Promise::kPending;
+  };
+  PumpResult pumpResult;
+  if (eventLoop != nullptr) {
+    pumpResult = eventLoop->PumpUntil(
+        nativescript::common::DeadlineAfterSeconds(options.deadlineSeconds), settledOrCaught,
+        options.pumpRunLoop ? PumpMode::kPlatformWork : PumpMode::kV8Tasks);
+  } else {
+    pumpResult = settledOrCaught() ? PumpResult::kSettled : PumpResult::kDeadline;
+  }
+  throwIfTerminating(pumpResult == PumpResult::kTerminated);
 
+  if (!promiseTc.HasCaught()) {
     Promise::PromiseState state = promise->State();
-    if (state != Promise::kPending) {
-      settled = true;
-      if (state == Promise::kRejected) {
-        ThrowModuleEvaluationRejection(isolate, promise, promiseTc, canonicalPath);
-      }
+    if (state == Promise::kRejected) {
+      ThrowModuleEvaluationRejection(isolate, promise, promiseTc, canonicalPath);
+    }
+    if (state == Promise::kFulfilled) {
       LogEsmPhase(canonicalPath, "evaluate", "promise-resolved");
-      break;
-    }
-
-    if ([deadline timeIntervalSinceNow] <= 0) {
-      break;
-    }
-
-    pumpAsyncProgress();
-    if (!options.pumpRunLoop) {
-      usleep(1000);  // 1ms delay for non-HTTP top-level await polling
+      return MaybeLocal<Promise>();
     }
   }
 
-  // The loop leaves through its condition when a pump materializes the
-  // termination, and through the deadline when the request arrived during the
-  // final slice.
-  throwIfTerminating();
-
-  if (!settled && promise->State() == Promise::kPending) {
+  if (promise->State() == Promise::kPending) {
     LogEsmPhase(canonicalPath, "evaluate", "promise-timeout");
     if (options.timeoutBehavior == ModuleEvaluationOptions::TimeoutBehavior::kThrow) {
       RemoveModuleFromRegistry(isolate, canonicalPath);
@@ -1451,14 +1361,15 @@ MaybeLocal<Promise> EvaluateModuleGraph(Isolate* isolate, Local<Context> context
   return MaybeLocal<Promise>();
 }
 
-// A pumped graph walk bails on a termination request but reports nothing;
-// what follows it would compile, fetch synchronously or evaluate on an
-// isolate that must not run anything more.
+// A pumped graph walk bails on a termination request (or a stopped loop) but
+// reports nothing; what follows it would compile, fetch synchronously or
+// evaluate on an isolate that must not run anything more.
 static void ThrowIfLoadInterruptedByTermination(Isolate* isolate,
                                                 const std::string& canonicalPath) {
   Runtime* runtime = Runtime::GetRuntime(isolate);
   if (!isolate->IsExecutionTerminating() &&
-      (runtime == nullptr || !runtime->IsTerminationRequested())) {
+      (runtime == nullptr ||
+       (!runtime->IsTerminationRequested() && !runtime->GetEventLoop()->IsStopped()))) {
     return;
   }
   LogEsmPhase(canonicalPath, "load", "terminated");
@@ -1471,7 +1382,7 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
   const std::string httpUrl = NormalizeHttpModuleUrl(path);
   bool isHttpModule = !httpUrl.empty();
   std::string canonicalPath =
-      isHttpModule ? CanonicalizeNormalizedHttpUrlKey(httpUrl) : NormalizePath(path);
+      isHttpModule ? CanonicalizeNormalizedHttpUrlKey(httpUrl) : CanonicalFilePath(path, Loader());
   std::string requestPath = isHttpModule ? httpUrl : canonicalPath;
   auto context = isolate->GetCurrentContext();
   SyncModuleLoadScope syncLoad(isolate);
@@ -1712,42 +1623,6 @@ void ModuleInternal::RunScript(Isolate* isolate, std::string script) {
   this->RunScriptString(isolate, context, script);
 }
 
-v8::Local<v8::String> ModuleInternal::WrapModuleContent(v8::Isolate* isolate,
-                                                        const std::string& path) {
-  // For classical scripts we wrap the source into the CommonJS factory function
-  // but for ES modules (".mjs") we must leave the source intact so that the
-  // V8 parser can recognise the "export"/"import" syntax. Wrapping an ES module
-  // in a function expression would turn those top-level keywords into syntax
-  // errors (e.g. `export *` → "Unexpected token '*'").
-
-  // Check if this is an .mjs file but NOT a .mjs.map file
-  if (IsESModule(path)) {
-    // Read raw text without wrapping. A worker entry needs no preamble: module
-    // scope nests inside global scope, so `self`, `postMessage`, `close`,
-    // `importScripts` and `console` already resolve to the worker globals.
-    // Declaring them instead shifted every stack line number by the length of
-    // the preamble and made an entry with its own `const self` a SyntaxError.
-    return tns::ToV8String(isolate, tns::ReadText(path));
-  }
-
-  // Check if this is the main application bundle (webpack-style IIFE)
-  // Main bundles typically end with "bundle.js" and are in the app root
-  std::string appPath = RuntimeConfig.ApplicationPath;
-  std::string bundlePath = appPath + "/bundle.js";
-
-  if (path == bundlePath) {
-    // Main application bundle should not be wrapped in CommonJS factory
-    // as it's typically a webpack-style IIFE that executes immediately
-    std::string sourceText = tns::ReadText(path);
-    return tns::ToV8String(isolate, sourceText);
-  }
-
-  // Worker .js files should use CommonJS wrapping like regular .js files
-  // This ensures proper runtime context and global object setup
-
-  return tns::ReadModule(isolate, path);
-}
-
 std::string ModuleInternal::ResolvePath(Isolate* isolate, const std::string& baseDir,
                                         const std::string& moduleName) {
   NSString* baseDirStr = [NSString stringWithUTF8String:baseDir.c_str()];
@@ -1916,252 +1791,6 @@ std::string ModuleInternal::ResolvePathFromPackageJson(const std::string& packag
 
   // If none found, default to .js (let the loading system handle the error)
   return std::string([[basePath stringByAppendingPathExtension:@"js"] UTF8String]);
-}
-
-// The blob-kind suffix. `.cache` stays the classic-script name so an existing
-// installed cache keeps working; module blobs take a name of their own.
-static const char* ScriptCacheSuffix(bool isModule) { return isModule ? ".mcache" : ".cache"; }
-
-std::string ModuleInternal::FreshScriptCachePath(const std::string& path, ScriptCacheKind kind,
-                                                 time_t sourceModifiedTime) {
-  if (RuntimeConfig.IsDebug) {
-    return std::string();
-  }
-  std::string cachePath = ModuleInternal::GetCacheFileName(
-      NormalizePath(path) + ScriptCacheSuffix(kind == ScriptCacheKind::kEsModule));
-  // A blob is published stamped with its source's modification time, so a
-  // differing time means the source changed after the blob was written.
-  struct stat result;
-  if (stat(cachePath.c_str(), &result) != 0 || result.st_mtime != sourceModifiedTime) {
-    return std::string();
-  }
-  return cachePath;
-}
-
-ScriptCompiler::CachedData* ModuleInternal::LoadScriptCache(const std::string& path,
-                                                            ScriptCacheKind kind,
-                                                            time_t sourceModifiedTime) {
-  const std::string cachePath = FreshScriptCachePath(path, kind, sourceModifiedTime);
-  if (cachePath.empty()) {
-    return nullptr;
-  }
-  long length = 0;
-  uint8_t* data = tns::ReadBinary(cachePath, length);
-  if (!data) {
-    return nullptr;
-  }
-  return new ScriptCompiler::CachedData(data, (int)length, ScriptCompiler::CachedData::BufferOwned);
-}
-
-namespace {
-
-struct PendingScriptCache {
-  // Exactly one of the two is set.
-  Global<UnboundModuleScript> module;
-  Global<UnboundScript> script;
-  std::string sourcePath;
-  std::string cachePath;
-  time_t sourceModifiedTime = 0;
-};
-
-// Per-isolate queue of code caches waiting to be created. Isolate thread only.
-struct ScriptCacheQueue {
-  ~ScriptCacheQueue() {
-    if (backgroundObserver != nil) {
-      [[NSNotificationCenter defaultCenter] removeObserver:backgroundObserver];
-    }
-  }
-  std::deque<PendingScriptCache> pending;
-  CFAbsoluteTime lastQueuedAt = 0;
-  // A slice is posted to the event loop; at most one is outstanding.
-  bool sliceScheduled = false;
-  id backgroundObserver = nil;
-};
-
-// Quiet period after the last queued cache before creation starts, so a burst
-// of loads (boot, a lazy route) finishes before any cache work competes with it.
-constexpr double kScriptCacheQuietSeconds = 0.5;
-// Gap between two creations, so each one is a short block of its own and the
-// loop runs whatever else is due in between.
-constexpr double kScriptCacheSliceGapMs = 16;
-
-dispatch_queue_t ScriptCacheWriteQueue() {
-  static dispatch_queue_t queue = dispatch_queue_create(
-      "org.nativescript.script-cache-write",
-      dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
-  return queue;
-}
-
-// Creates one cache and hands the bytes to the write queue. Isolate thread.
-void CreateAndWriteScriptCache(Isolate* isolate, PendingScriptCache& entry) {
-  HandleScope handleScope(isolate);
-  ScriptCompiler::CachedData* cache = nullptr;
-  if (!entry.module.IsEmpty()) {
-    cache = ScriptCompiler::CreateCodeCache(entry.module.Get(isolate));
-  } else if (!entry.script.IsEmpty()) {
-    cache = ScriptCompiler::CreateCodeCache(entry.script.Get(isolate));
-  }
-  entry.module.Reset();
-  entry.script.Reset();
-  // Null for a script V8 declines to serialize.
-  if (cache == nullptr) {
-    return;
-  }
-  // CreateCodeCache hands back a buffer allocated with new[]; the write
-  // queue takes it over.
-  const uint8_t* data = cache->data;
-  const int length = cache->length;
-  cache->buffer_policy = ScriptCompiler::CachedData::BufferNotOwned;
-  delete cache;
-
-  std::string sourcePath = entry.sourcePath;
-  std::string cachePath = entry.cachePath;
-  const time_t sourceModifiedTime = entry.sourceModifiedTime;
-  dispatch_async(ScriptCacheWriteQueue(), ^{
-    // The blob describes the source as it was read; one written for a source
-    // that changed since would be stamped as matching the new file.
-    struct stat st;
-    if (stat(sourcePath.c_str(), &st) == 0 && st.st_mtime == sourceModifiedTime) {
-      tns::WriteBinary(cachePath, data, length, sourceModifiedTime);
-    }
-    delete[] data;
-  });
-}
-
-void ScheduleScriptCacheSlice(Isolate* isolate, double delayMs);
-
-// One event-loop slice: creates a single cache once loading has been quiet
-// for kScriptCacheQuietSeconds, then schedules the next.
-void RunScriptCacheSlice(Isolate* isolate) {
-  auto* queue = Caches::StateFor<ScriptCacheQueue>(isolate);
-  if (queue == nullptr) {
-    return;
-  }
-  queue->sliceScheduled = false;
-  if (queue->pending.empty()) {
-    return;
-  }
-  const double quietLeft =
-      kScriptCacheQuietSeconds - (CFAbsoluteTimeGetCurrent() - queue->lastQueuedAt);
-  if (quietLeft > 0) {
-    ScheduleScriptCacheSlice(isolate, quietLeft * 1000.0);
-    return;
-  }
-  PendingScriptCache entry = std::move(queue->pending.front());
-  queue->pending.pop_front();
-  CreateAndWriteScriptCache(isolate, entry);
-  if (!queue->pending.empty()) {
-    ScheduleScriptCacheSlice(isolate, kScriptCacheSliceGapMs);
-  }
-}
-
-void ScheduleScriptCacheSlice(Isolate* isolate, double delayMs) {
-  auto* queue = Caches::StateFor<ScriptCacheQueue>(isolate);
-  Runtime* runtime = Runtime::GetRuntime(isolate);
-  if (queue == nullptr || queue->sliceScheduled || runtime == nullptr ||
-      runtime->GetEventLoop() == nullptr) {
-    return;
-  }
-  queue->sliceScheduled = runtime->GetEventLoop()->PostInternalDelayed(
-      [isolate]() { RunScriptCacheSlice(isolate); }, delayMs);
-}
-
-// Creates every queued cache now. Used when the app moves to the background,
-// where the slices may never get to run.
-void FlushScriptCaches(Isolate* isolate) {
-  auto* queue = Caches::StateFor<ScriptCacheQueue>(isolate);
-  if (queue == nullptr) {
-    return;
-  }
-  while (!queue->pending.empty()) {
-    PendingScriptCache entry = std::move(queue->pending.front());
-    queue->pending.pop_front();
-    CreateAndWriteScriptCache(isolate, entry);
-  }
-}
-
-ScriptCacheQueue* ScriptCacheQueueFor(Isolate* isolate) {
-  auto* queue = Caches::StateFor<ScriptCacheQueue>(isolate);
-  if (queue == nullptr || queue->backgroundObserver != nil || ![NSThread isMainThread]) {
-    return queue;
-  }
-  // Only the main isolate lives on the main thread, where UIKit delivers
-  // this notification. The observer goes with the queue, before the isolate.
-  Runtime* runtime = Runtime::GetRuntime(isolate);
-  std::weak_ptr<EventLoop> weakLoop =
-      runtime != nullptr ? runtime->GetEventLoop() : std::shared_ptr<EventLoop>();
-  queue->backgroundObserver = [[NSNotificationCenter defaultCenter]
-      addObserverForName:@"UIApplicationDidEnterBackgroundNotification"
-                  object:nil
-                   queue:nil
-              usingBlock:^(NSNotification* note) {
-                if (auto loop = weakLoop.lock()) {
-                  loop->PostInternal([isolate]() { FlushScriptCaches(isolate); });
-                }
-              }];
-  return queue;
-}
-
-void QueuePendingScriptCache(Isolate* isolate, PendingScriptCache entry,
-                             ModuleInternal::ScriptCacheKind kind) {
-  if (RuntimeConfig.IsDebug || Caches::IsTearingDown(isolate)) {
-    return;
-  }
-  auto* queue = ScriptCacheQueueFor(isolate);
-  if (queue == nullptr) {
-    return;
-  }
-  entry.cachePath = ModuleInternal::GetCacheFileName(
-      NormalizePath(entry.sourcePath) +
-      ScriptCacheSuffix(kind == ModuleInternal::ScriptCacheKind::kEsModule));
-  queue->pending.push_back(std::move(entry));
-  queue->lastQueuedAt = CFAbsoluteTimeGetCurrent();
-  ScheduleScriptCacheSlice(isolate, kScriptCacheQuietSeconds * 1000.0);
-}
-
-}  // namespace
-
-void ModuleInternal::QueueScriptCache(Isolate* isolate, Local<UnboundModuleScript> script,
-                                      const std::string& path, time_t sourceModifiedTime) {
-  if (RuntimeConfig.IsDebug) {
-    return;
-  }
-  PendingScriptCache entry;
-  entry.module.Reset(isolate, script);
-  entry.sourcePath = path;
-  entry.sourceModifiedTime = sourceModifiedTime;
-  QueuePendingScriptCache(isolate, std::move(entry), ScriptCacheKind::kEsModule);
-}
-
-void ModuleInternal::QueueScriptCache(Isolate* isolate, Local<UnboundScript> script,
-                                      const std::string& path, time_t sourceModifiedTime) {
-  if (RuntimeConfig.IsDebug) {
-    return;
-  }
-  PendingScriptCache entry;
-  entry.script.Reset(isolate, script);
-  entry.sourcePath = path;
-  entry.sourceModifiedTime = sourceModifiedTime;
-  QueuePendingScriptCache(isolate, std::move(entry), ScriptCacheKind::kClassicScript);
-}
-
-std::string ModuleInternal::GetCacheFileName(const std::string& path) {
-  std::string key;
-  if (path.length() > RuntimeConfig.ApplicationPath.size() &&
-      path.compare(0, RuntimeConfig.ApplicationPath.size(), RuntimeConfig.ApplicationPath) == 0) {
-    key = path.substr(RuntimeConfig.ApplicationPath.size() + 1);
-  } else {
-    // Fallback: use the entire path if it doesn't start with ApplicationPath
-    key = path;
-  }
-  std::replace(key.begin(), key.end(), '/', '-');
-
-  NSArray* paths = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
-  NSString* cachesPath = [paths objectAtIndex:0];
-  NSString* result =
-      [cachesPath stringByAppendingPathComponent:[NSString stringWithUTF8String:key.c_str()]];
-
-  return [result UTF8String];
 }
 
 }  // namespace tns

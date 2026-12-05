@@ -12,6 +12,8 @@
 #include "src/inspector/v8-runtime-agent-impl.h"
 #include "src/inspector/v8-stack-trace-impl.h"
 
+#include "ns/JsError.h"
+
 #include "Caches.h"
 #include "Helpers.h"
 #include "HttpLoader.h"
@@ -92,35 +94,32 @@ std::string MaybeRewriteSourceMapURL(const std::string& message) {
     return message;
   }
 
-  std::string path;
+  std::optional<std::string> path;
   if (sourceMapURL.rfind("file://", 0) == 0) {
-    path = tns::FileModulePath(sourceMapURL);
+    path = tns::OriginToPath(sourceMapURL, tns::Loader());
   } else if (sourceMapURL[0] == '/') {
-    path = sourceMapURL;
+    path = tns::OriginToPath("file://" + sourceMapURL, tns::Loader());
   } else {
     // Relative to the script url, e.g. "bundle.js.map".
-    std::string scriptUrl = params.value("url", "");
-    if (scriptUrl.rfind("file://", 0) != 0) {
-      return message;
-    }
-    @autoreleasepool {
-      NSString* scriptPath = [NSString stringWithUTF8String:tns::FileModulePath(scriptUrl).c_str()];
-      NSString* mapPath = [NSString stringWithUTF8String:sourceMapURL.c_str()];
-      if (scriptPath != nil && mapPath != nil) {
-        NSString* resolved = [[[scriptPath stringByDeletingLastPathComponent]
-            stringByAppendingPathComponent:mapPath] stringByStandardizingPath];
-        if (resolved != nil) {
-          path = [resolved UTF8String];
-        }
-      }
+    const std::optional<std::string> scriptPath =
+        tns::OriginToPath(params.value("url", ""), tns::Loader());
+    if (scriptPath) {
+      path = tns::CanonicalFilePath(
+          scriptPath->substr(0, scriptPath->rfind('/') + 1) + sourceMapURL, tns::Loader());
     }
   }
 
-  if (path.empty()) {
+  if (!path || path->empty()) {
     return message;
   }
 
-  params["sourceMapURL"] = kSourceMapScheme + path;
+  // Spelled as the script's own origin is (file:///app/... for an app file),
+  // which does not change between installs.
+  const std::string origin = tns::ReportedModuleUrl(*path, tns::Loader());
+  if (origin.rfind("file://", 0) != 0) {
+    return message;
+  }
+  params["sourceMapURL"] = kSourceMapScheme + origin.substr(strlen("file://"));
   return parsed.dump();
 }
 
@@ -433,7 +432,7 @@ void JsV8InspectorClient::onFrontendDisconnected(uint64_t connectionId) {
   }
 
   // Its Network.setCacheDisabled lasts only as long as the connection.
-  tns::SetModuleHttpCacheDisabledByInspector(connectionId, false);
+  tns::SetModuleHttpCacheDisabledBy(connectionId, false);
 
   // Free the process-global trace controller for other frontends.
   {
@@ -520,15 +519,23 @@ void JsV8InspectorClient::onFrontendMessageReceived(uint64_t connectionId,
   // DispatchFrontendMessage answers it when there is none. Worker sessions
   // have no JS domain handlers, so they are answered here. A sessionId that
   // names no worker of this frontend changes nothing and is left to
-  // RouteToWorker's "Session not found".
+  // RouteToWorker's "Session not found". A clear that failed is answered here
+  // for every session, since the domain handler cannot tell.
   if ((method == "Network.setCacheDisabled" || method == "Network.clearBrowserCache") &&
       (sessionId.empty() || this->HasWorkerSession(connectionId, sessionId))) {
     const std::optional<bool> cacheDisabled = SetCacheDisabledParam(parsed);
     const bool valid = method == "Network.clearBrowserCache" || cacheDisabled.has_value();
     if (method == "Network.clearBrowserCache") {
-      tns::ClearModuleHttpCache();
+      const tns::CacheOpResult cleared = tns::ClearModuleHttpCache();
+      if (!cleared.ok) {
+        if (msgId >= 0) {
+          json error = {{"id", msgId}, {"error", {{"code", -32000}, {"message", cleared.error}}}};
+          this->SendRawToConnection(connectionId, WithSessionId(error, sessionId).dump());
+        }
+        return;
+      }
     } else if (valid) {
-      tns::SetModuleHttpCacheDisabledByInspector(connectionId, *cacheDisabled);
+      tns::SetModuleHttpCacheDisabledBy(connectionId, *cacheDisabled);
     }
     if (!sessionId.empty()) {
       if (msgId >= 0) {
@@ -1240,11 +1247,21 @@ void JsV8InspectorClient::NotifyJsDomainsClosed(uint64_t connectionId) {
 void JsV8InspectorClient::HandleLoadNetworkResource(uint64_t connectionId, int msgId,
                                                     const std::string& url,
                                                     const std::string& sessionId) {
-  std::string path;
-  if (url.rfind(kSourceMapScheme, 0) == 0) {
-    path = url.substr(strlen(kSourceMapScheme));
-  } else if (url.rfind("file://", 0) == 0) {
-    path = tns::FileModulePath(url);
+  // DevTools percent-encodes the URLs it requests, while a legacy origin, and
+  // a source map URL rewritten from one, spell their path verbatim: try both
+  // readings.
+  std::vector<std::string> candidates;
+  const bool sourceMap = url.rfind(kSourceMapScheme, 0) == 0;
+  if (sourceMap || url.rfind("file://", 0) == 0) {
+    const std::string fileUrl = sourceMap ? "file://" + url.substr(strlen(kSourceMapScheme)) : url;
+    std::optional<std::string> verbatim = tns::OriginToPath(fileUrl, tns::Loader());
+    if (verbatim) {
+      candidates.push_back(*verbatim);
+    }
+    std::optional<std::string> decoded = tns::FileUrlToPath(fileUrl, tns::Loader());
+    if (decoded && (!verbatim || *decoded != *verbatim)) {
+      candidates.push_back(*decoded);
+    }
   } else {
     // Reply with a protocol error (not success:false) so DevTools falls back
     // to loading the resource from the frontend host, which is the
@@ -1257,34 +1274,17 @@ void JsV8InspectorClient::HandleLoadNetworkResource(uint64_t connectionId, int m
 
   std::string content;
   bool loaded = false;
-
-  if (!path.empty()) {
+  for (const std::string& candidate : candidates) {
     @autoreleasepool {
-      NSString* urlPath = [NSString stringWithUTF8String:path.c_str()];
-      if (urlPath != nil) {
-        // Script urls are built by stripping RuntimeConfig.BaseDir (see
-        // ModuleInternal::LoadClassicScript), so map the url path back to
-        // disk; fall back to the raw path for absolute urls, and to
-        // percent-decoded variants for urls the frontend encoded.
-        NSString* basePath = [NSString stringWithUTF8String:RuntimeConfig.BaseDir.c_str()];
-        NSMutableArray<NSString*>* candidates = [NSMutableArray new];
-        [candidates addObject:[basePath stringByAppendingPathComponent:urlPath]];
-        [candidates addObject:urlPath];
-        NSString* decoded = [urlPath stringByRemovingPercentEncoding];
-        if (decoded != nil && ![decoded isEqualToString:urlPath]) {
-          [candidates addObject:[basePath stringByAppendingPathComponent:decoded]];
-          [candidates addObject:decoded];
-        }
-
-        for (NSString* candidate in candidates) {
-          NSData* data = [NSData dataWithContentsOfFile:candidate];
-          if (data != nil) {
-            content.assign(static_cast<const char*>(data.bytes), data.length);
-            loaded = true;
-            break;
-          }
-        }
+      NSData* data =
+          [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:candidate.c_str()]];
+      if (data != nil) {
+        content.assign(static_cast<const char*>(data.bytes), data.length);
+        loaded = true;
       }
+    }
+    if (loaded) {
+      break;
     }
   }
 
@@ -1559,6 +1559,9 @@ void JsV8InspectorClient::registerModules() {
       // Inspector modules are optional tooling; a failure must not take the
       // app down, but it must be visible.
       Log(@"Inspector modules failed to load: %s", ex.getMessage().c_str());
+    } catch (nativescript::common::JsError& ex) {
+      Log(@"Inspector modules failed to load: %s", ex.what());
+    } catch (nativescript::common::Terminated&) {
     }
     // FIXME: This triggers some DCHECK failures, due to the entered v8::Context in
     // Runtime::init().

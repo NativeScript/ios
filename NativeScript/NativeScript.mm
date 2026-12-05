@@ -4,6 +4,9 @@
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include "inspector/JsV8InspectorClient.h"
+#include "ns/Deadline.h"
+#include "ns/Loop.h"
+#include "runtime/Caches.h"
 #include "runtime/Console.h"
 #include "runtime/Helpers.h"
 #include "runtime/ModuleInternal.h"
@@ -152,27 +155,45 @@ static void DestroyMainRuntime() {
   bool entryRejected = false;
 
   if (entryPending || tns::HasPendingAsyncModuleGraphWork()) {
-    const CFAbsoluteTime deadline =
-        CFAbsoluteTimeGetCurrent() + 2 * tns::kModuleEvaluateDeadlineSeconds;
+    using nativescript::common::Deadline;
+    using nativescript::common::PumpMode;
+    using nativescript::common::PumpResult;
+    // Short, so a completion that registers the UIApplicationMain task gets to
+    // the Drain below promptly.
+    constexpr double kSliceSeconds = 0.01;
+
+    const Deadline deadline =
+        nativescript::common::DeadlineAfterSeconds(2 * tns::kModuleEvaluateDeadlineSeconds);
+    Isolate* isolate = runtime_->GetIsolate();
+    std::shared_ptr<tns::EventLoop> eventLoop = runtime_->GetEventLoop();
     bool terminated = false;
     for (;;) {
-      // Termination outranks everything, including an entry that settled in the
-      // same slice: boot must report the terminating fatal rather than take the
-      // normal exit and carry on into an app on a stopping isolate. Nothing
-      // pending can complete after this point either. Both signals: V8 reports
-      // only a materialized termination, which needs JS to run, and an entry
-      // parked on a promise nothing settles never runs any.
-      if (runtime_->IsExecutionTerminating() || runtime_->IsTerminationRequested()) {
+      PumpResult result;
+      {
+        v8::Locker locker(isolate);
+        Isolate::Scope isolate_scope(isolate);
+        HandleScope handle_scope(isolate);
+        Context::Scope context_scope(Caches::Get(isolate)->GetContext());
+        Deadline slice = nativescript::common::DeadlineAfterSeconds(kSliceSeconds);
+        if (deadline.has_value() && slice.has_value() && *deadline < *slice) {
+          slice = deadline;
+        }
+        result = eventLoop->PumpUntil(
+            slice, [&]() { return !(entryPending || tns::HasPendingAsyncModuleGraphWork()); },
+            PumpMode::kPlatformWork);
+      }
+      if (result == PumpResult::kTerminated) {
+        // Outranks an entry that settled in the same slice: boot must report
+        // the terminating fatal rather than take the normal exit and carry on
+        // into an app on a stopping isolate. Nothing pending can complete now.
         terminated = true;
         break;
       }
-      if (!(entryPending || tns::HasPendingAsyncModuleGraphWork())) {
+      if (result == PumpResult::kSettled || nativescript::common::DeadlinePassed(deadline)) {
         break;
       }
-      if (CFAbsoluteTimeGetCurrent() >= deadline) {
-        break;
-      }
-      CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
+      // Outside every scope above: it may call UIApplicationMain and never
+      // return, and nothing held here may outlive that.
       tns::Tasks::Drain();
 
       if (entryPending) {
@@ -246,6 +267,7 @@ static void DestroyMainRuntime() {
     Runtime::Initialize();
     StartStdioForwarding();
     DestroyMainRuntime();
+    RefreshLoaderConfig();
     std::chrono::high_resolution_clock::time_point t1 = std::chrono::high_resolution_clock::now();
     runtime_ = new Runtime();
     Isolate* isolate = runtime_->GetIsolate();
