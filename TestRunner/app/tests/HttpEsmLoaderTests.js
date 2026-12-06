@@ -2250,7 +2250,7 @@ describe("HTTP ESM Loader", function() {
             var scopes = {};
             scopes[base + "/x/../dots/"] = { "ns-scope-norm": base + "/target.mjs?k=dots" };
             scopes[base + "/mödir/"] = { "ns-scope-norm": base + "/target.mjs?k=nonascii" };
-            // No trailing slash: still a plain prefix, here inside a segment.
+            // Without a trailing '/', a key names one URL, not a prefix.
             scopes[base + "/pla"] = { "ns-scope-norm": base + "/target.mjs?k=plain" };
             scopes[origin] = { "ns-scope-norm-origin": base + "/target.mjs?k=origin" };
             nsModule.configureLoader({ importMap: { imports: {}, scopes: scopes } });
@@ -2262,11 +2262,16 @@ describe("HTTP ESM Loader", function() {
             Promise.all([
                 load("dots", "ns-scope-norm"),
                 load("mödir", "ns-scope-norm"),
-                load("plain", "ns-scope-norm"),
+                load("plain", "ns-scope-norm").then(function () {
+                    return { query: "resolved" };
+                }, function (error) {
+                    return { query: formatError(error).indexOf("it is not in the import map") >= 0
+                                        ? "unmapped" : formatError(error) };
+                }),
                 load("dots", "ns-scope-norm-origin"),
             ]).then(function (mods) {
                 expect(mods.map(function (m) { return m.query; }))
-                    .toEqual(["k=dots", "k=nonascii", "k=plain", "k=origin"]);
+                    .toEqual(["k=dots", "k=nonascii", "unmapped", "k=origin"]);
                 done();
             }).catch(function (error) {
                 expect("rejected: " + formatError(error)).toBe("resolved");

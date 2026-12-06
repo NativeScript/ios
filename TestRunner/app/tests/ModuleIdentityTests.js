@@ -8,6 +8,12 @@ describe("module identity", function () {
     // U+00E9 precomposed: file names keep the bytes they were written with.
     var spaced = "a b é.mjs";
     var hashPercent = "h#a%41.mjs";
+    // Counted, and importing a sibling relatively: '#' and a percent escape,
+    // then a percent escape alone. Their file: URLs spell '#' and '%' encoded.
+    var hashCounted = 'hc#b%42.mjs';
+    var hashCountedUrl = urlBase + 'hc%23b%2542.mjs';
+    var percentOnly = 'p%43.mjs';
+    var percentOnlyUrl = urlBase + 'p%2543.mjs';
     var cjs = "c d é.js";
 
     var metaSource =
@@ -39,6 +45,17 @@ describe("module identity", function () {
         writeFile(fixtureDir + "/" + spaced, metaSource);
         writeFile(fixtureDir + "/" + hashPercent, metaSource);
         writeFile(fixtureDir + "/" + cjs, "exports.stack = new Error(\"x\").stack;\n");
+        var siblingImporter = 'export const url = import.meta.url;\n' +
+            'export const loadSibling = () => import("./sibling.mjs");\n';
+        writeFile(
+            fixtureDir + '/' + hashCounted,
+            'globalThis.__hashEvaluations = (globalThis.__hashEvaluations || 0) + 1;\n' +
+                'export const evaluation = globalThis.__hashEvaluations;\n' +
+                siblingImporter);
+        writeFile(fixtureDir + '/' + percentOnly, siblingImporter);
+        writeFile(
+            fixtureDir + '/sibling.mjs',
+            'export const url = import.meta.url;\n');
         writeFile(fixtureDir + "/counted.mjs",
                   "globalThis.__identityEvaluations = (globalThis.__identityEvaluations || 0) + 1;\n" +
                   "export const evaluation = globalThis.__identityEvaluations;\n");
@@ -182,6 +199,42 @@ describe("module identity", function () {
             done();
         });
     });
+
+    describe(
+        'of an app file whose name has \'#\' or a percent escape, imported by its file: URL',
+        function() {
+          function rejected(done) {
+            return function(e) {
+              expect('rejected: ' + String((e && e.message) || e))
+                  .toBe('resolved');
+              done();
+            };
+          }
+
+          it('is invalidated through its own import.meta.url', function(done) {
+            import(hashCountedUrl).then(function(first) {expect(first.url).toBe(urlBase + hashCounted); nsModule.invalidateModules([first.url]); return import(hashCountedUrl).then(function(second) {
+                    expect(second.evaluation).toBe(first.evaluation + 1);
+                    done();
+                                  });}).catch(rejected(done));
+          });
+
+          it('resolves a relative import() against its own directory',
+             function(done) {
+               Promise.all([import(hashCountedUrl), import(percentOnlyUrl)])
+                   .then(function(importers) {
+                     expect(importers[1].url).toBe(urlBase + percentOnly);
+                     return Promise.all(importers.map(function(importer) {
+                       return importer.loadSibling();
+                     }));
+                   })
+                   .then(function(siblings) {
+                     expect(siblings[0].url).toBe(urlBase + 'sibling.mjs');
+                     expect(siblings[1]).toBe(siblings[0]);
+                     done();
+                   })
+                   .catch(rejected(done));
+             });
+        });
 
     // A file: URL names a local path only with an empty or localhost host and
     // no encoded separator or NUL.
