@@ -6,11 +6,11 @@
 #include "inspector/JsV8InspectorClient.h"
 #include "ns/Deadline.h"
 #include "ns/Loop.h"
+#include "ns/loader/GraphLoad.h"
 #include "runtime/Caches.h"
 #include "runtime/Console.h"
 #include "runtime/Helpers.h"
 #include "runtime/ModuleInternal.h"
-#include "runtime/ModuleInternalCallbacks.h"
 #include "runtime/NativeScriptException.h"
 #include "runtime/Runtime.h"
 #include "runtime/RuntimeConfig.h"
@@ -154,7 +154,7 @@ static void DestroyMainRuntime() {
                       tns::EntryEvaluationState::kPending;
   bool entryRejected = false;
 
-  if (entryPending || tns::HasPendingAsyncModuleGraphWork()) {
+  if (entryPending || nativescript::common::loader::HasPendingGraphWork()) {
     using nativescript::common::Deadline;
     using nativescript::common::PumpMode;
     using nativescript::common::PumpResult;
@@ -179,7 +179,10 @@ static void DestroyMainRuntime() {
           slice = deadline;
         }
         result = eventLoop->PumpUntil(
-            slice, [&]() { return !(entryPending || tns::HasPendingAsyncModuleGraphWork()); },
+            slice,
+            [&]() {
+              return !(entryPending || nativescript::common::loader::HasPendingGraphWork());
+            },
             PumpMode::kPlatformWork);
       }
       if (result == PumpResult::kTerminated) {

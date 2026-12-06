@@ -392,6 +392,11 @@
 		5C0AA1C00000000000000076 /* LoaderState.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000066 /* LoaderState.cpp */; };
 		5C0AA1C00000000000000077 /* ModuleRegistry.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000067 /* ModuleRegistry.cpp */; };
 		5C0AA1C00000000000000078 /* Resolver.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000068 /* Resolver.cpp */; };
+		5C0AA1C00000000000000079 /* RuntimeLiveness.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000069 /* RuntimeLiveness.cpp */; };
+		5C0AA1C0000000000000007A /* CompilePool.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C0000000000000006A /* CompilePool.cpp */; };
+		5C0AA1C0000000000000007B /* GraphLoad.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C0000000000000006B /* GraphLoad.cpp */; };
+		5C0AA1C0000000000000007C /* JsonModule.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C0000000000000006C /* JsonModule.cpp */; };
+		5C0AA1C0000000000000007D /* ModuleImport.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C0000000000000006D /* ModuleImport.cpp */; };
 		5C0AA1C00000000000000031 /* RuntimeCommonPlatform.mm in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000030 /* RuntimeCommonPlatform.mm */; };
 		5C0AA1C00000000000000007 /* libRuntimeCommon.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000003 /* libRuntimeCommon.a */; };
 /* End PBXBuildFile section */
@@ -994,6 +999,11 @@
 		5C0AA1C00000000000000066 /* LoaderState.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = LoaderState.cpp; path = src/loader/LoaderState.cpp; sourceTree = "<group>"; };
 		5C0AA1C00000000000000067 /* ModuleRegistry.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = ModuleRegistry.cpp; path = src/loader/ModuleRegistry.cpp; sourceTree = "<group>"; };
 		5C0AA1C00000000000000068 /* Resolver.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = Resolver.cpp; path = src/loader/Resolver.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000069 /* RuntimeLiveness.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = RuntimeLiveness.cpp; path = src/RuntimeLiveness.cpp; sourceTree = "<group>"; };
+		5C0AA1C0000000000000006A /* CompilePool.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = CompilePool.cpp; path = src/loader/CompilePool.cpp; sourceTree = "<group>"; };
+		5C0AA1C0000000000000006B /* GraphLoad.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = GraphLoad.cpp; path = src/loader/GraphLoad.cpp; sourceTree = "<group>"; };
+		5C0AA1C0000000000000006C /* JsonModule.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = JsonModule.cpp; path = src/loader/JsonModule.cpp; sourceTree = "<group>"; };
+		5C0AA1C0000000000000006D /* ModuleImport.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = ModuleImport.cpp; path = src/loader/ModuleImport.cpp; sourceTree = "<group>"; };
 		5C0AA1C00000000000000030 /* RuntimeCommonPlatform.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = RuntimeCommonPlatform.mm; sourceTree = "<group>"; };
 		5C0AA1C00000000000000003 /* libRuntimeCommon.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libRuntimeCommon.a; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -1841,6 +1851,11 @@
 				5C0AA1C00000000000000066 /* LoaderState.cpp */,
 				5C0AA1C00000000000000067 /* ModuleRegistry.cpp */,
 				5C0AA1C00000000000000068 /* Resolver.cpp */,
+				5C0AA1C00000000000000069 /* RuntimeLiveness.cpp */,
+				5C0AA1C0000000000000006A /* CompilePool.cpp */,
+				5C0AA1C0000000000000006B /* GraphLoad.cpp */,
+				5C0AA1C0000000000000006C /* JsonModule.cpp */,
+				5C0AA1C0000000000000006D /* ModuleImport.cpp */,
 			);
 			path = "runtime-common";
 			sourceTree = "<group>";
@@ -2774,6 +2789,11 @@
 				5C0AA1C00000000000000076 /* LoaderState.cpp in Sources */,
 				5C0AA1C00000000000000077 /* ModuleRegistry.cpp in Sources */,
 				5C0AA1C00000000000000078 /* Resolver.cpp in Sources */,
+				5C0AA1C00000000000000079 /* RuntimeLiveness.cpp in Sources */,
+				5C0AA1C0000000000000007A /* CompilePool.cpp in Sources */,
+				5C0AA1C0000000000000007B /* GraphLoad.cpp in Sources */,
+				5C0AA1C0000000000000007C /* JsonModule.cpp in Sources */,
+				5C0AA1C0000000000000007D /* ModuleImport.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

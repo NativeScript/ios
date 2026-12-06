@@ -9,7 +9,7 @@
 #include "Constants.h"
 #include "Helpers.h"
 #include "ModuleBinding.hpp"
-#include "ModuleInternalCallbacks.h"
+#include "ModuleInternal.h"
 #include "ModuleUrl.h"
 #include "NativeScriptException.h"
 #include "ObjectManager.h"

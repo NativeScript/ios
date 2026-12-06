@@ -32,6 +32,7 @@
 #include "ns/JsError.h"
 #include "ns/loader/CodeCacheQueue.h"
 #include "ns/loader/LoaderState.h"
+#include "ns/loader/ModuleImport.h"
 #include "ns/loader/ModuleRegistry.h"
 
 #include "IsolateWrapper.h"
@@ -258,7 +259,11 @@ Runtime::Runtime(const RuntimeOptions& options) : workerId_(options.workerId) {
 Runtime::~Runtime() {
   if (!initialized_) {
     // Never published: no other thread can know this isolate, and it holds no
-    // caches, gate or wrappers.
+    // caches, gate or wrappers. Init may still have installed the loader.
+    {
+      v8::Locker lock(isolate_);
+      nativescript::common::loader::Quiesce(isolate_);
+    }
     stateBag_.Close();
     isolate_->Dispose();
     NativeScriptPlatform::Instance()->IsolateDisposed(isolate_, eventLoop_);
@@ -305,16 +310,11 @@ Runtime::~Runtime() {
   {
     v8::Locker lock(isolate_);
 
-    // Flag this isolate's in-flight async graph loads dead and Reset their
-    // context Globals — while the isolate is still alive, under the Locker
-    // above — so fetch completions still queued on background NSURLSession
-    // queues become no-ops. This MUST precede the event-loop Shutdown: a
-    // post the loop drops is destroyed on the POSTING (background) thread,
-    // and quiescing first guarantees such a task holds only already-Reset
-    // Globals by then. The rest of the loader state (registry / waiters)
-    // lives in a Caches state slot and is destroyed with the isolate's
-    // Caches below. Worker isolates quiesce the same way.
-    tns::QuiesceModuleLoadsForIsolate(isolate_);
+    // Before the event loop shuts down and before the state bag closes: stops
+    // the graph walks and file jobs and waits out the compile pool's work for
+    // this isolate, which needs the loop's nestable tasks. Worker isolates
+    // quiesce the same way.
+    nativescript::common::loader::Quiesce(isolate_);
 
     // Stop the event loop before any handle disposal: queued entries touch
     // caches and persistents that go away below, and posts from other threads
@@ -430,7 +430,8 @@ void Runtime::Init(std::shared_ptr<const nativescript::common::LoaderConfig> loa
   // Enable dynamic import() support (handle API rename across V8 versions)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-  isolate->SetHostImportModuleDynamicallyCallback(tns::ImportModuleDynamicallyCallback);
+  isolate->SetHostImportModuleDynamicallyCallback(
+      nativescript::common::loader::ImportModuleDynamicallyCallback);
 #pragma clang diagnostic pop
 
   // Set up import.meta callback
@@ -555,7 +556,8 @@ void Runtime::EvictMainEntry() {
     return;
   }
   Context::Scope context_scope(context);
-  RemoveModuleFromRegistry(isolate, ResolveMainEntryFromPackageJson(RuntimeConfig.ApplicationPath));
+  nativescript::common::loader::RemoveModuleFromRegistry(
+      isolate, ResolveMainEntryFromPackageJson(RuntimeConfig.ApplicationPath));
 }
 
 void Runtime::RunScript(const std::string script) {

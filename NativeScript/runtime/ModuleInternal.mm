@@ -11,7 +11,7 @@
 #include "EventLoop.h"
 #include "Helpers.h"
 #include "HttpLoader.h"
-#include "ModuleInternalCallbacks.h"  // for ResolveModuleCallback
+#include "ModuleInternalCallbacks.h"
 #include "ModuleUrl.h"
 #include "NativeScriptException.h"
 #include "NsBuiltinModules.h"
@@ -20,8 +20,11 @@
 #include "napi/NapiModules.h"
 #include "ns/JsError.h"
 #include "ns/loader/FileCompile.h"
+#include "ns/loader/GraphLoad.h"
 #include "ns/loader/LoaderState.h"
+#include "ns/loader/ModuleImport.h"
 #include "ns/loader/ModuleRegistry.h"
+#include "ns/loader/Transitional.h"
 
 using namespace v8;
 using nativescript::common::PumpMode;
@@ -953,16 +956,6 @@ Local<Value> ModuleInternal::LoadScript(Isolate* isolate, const std::string& pat
   return result;
 }
 
-// The CommonJS function wrapper for `path`, or none: an ES module keeps its
-// top-level import/export syntax, and the app's bundle.js is a webpack-style
-// IIFE that runs as it is.
-static nativescript::common::loader::SourceWrap ModuleSourceWrap(const std::string& path) {
-  if (IsESModule(path) || path == RuntimeConfig.ApplicationPath + "/bundle.js") {
-    return {};
-  }
-  return {"(function(module, exports, require, __filename, __dirname) { ", "\n})"};
-}
-
 Local<Script> ModuleInternal::LoadClassicScript(Isolate* isolate, const std::string& path) {
   const nativescript::common::LoaderConfig& config = loader::LoaderConfigFor(isolate);
   std::string canonicalPath = CanonicalFilePath(path, config);
@@ -971,8 +964,9 @@ Local<Script> ModuleInternal::LoadClassicScript(Isolate* isolate, const std::str
 
   TryCatch tc(isolate);
   Local<Script> script;
-  if (!nativescript::common::loader::CompileFileClassicScript(isolate, context, canonicalPath, url,
-                                                              ModuleSourceWrap(canonicalPath))
+  if (!nativescript::common::loader::CompileFileClassicScript(
+           isolate, context, canonicalPath, url,
+           nativescript::common::platform::FileModuleSourceWrap(canonicalPath))
            .ToLocal(&script) ||
       tc.HasCaught()) {
     if (RuntimeConfig.IsDebug) {
@@ -993,7 +987,7 @@ MaybeLocal<Module> ModuleInternal::CompileFileEsModule(Isolate* isolate, const s
   std::string canonicalPath = CanonicalFilePath(path, config);
   return nativescript::common::loader::CompileFileEsModule(
       isolate, canonicalPath, ReportedModuleUrl(canonicalPath + query, config),
-      ModuleSourceWrap(canonicalPath));
+      nativescript::common::platform::FileModuleSourceWrap(canonicalPath));
 }
 
 // The shared probe behind both entry-evaluation queries: a registry hit plus
@@ -1102,7 +1096,7 @@ static void LogEsmPhase(const std::string& canonicalPath, const char* phase, con
 [[noreturn]] static void ThrowModuleEvaluationRejection(Isolate* isolate, Local<Promise> promise,
                                                         TryCatch& tc,
                                                         const std::string& canonicalPath) {
-  RemoveModuleFromRegistry(isolate, canonicalPath);
+  loader::RemoveModuleFromRegistry(isolate, canonicalPath);
   LogEsmPhase(canonicalPath, "evaluate", "promise-rejected");
 
   // Reason extraction runs in every build. A release build that can only say
@@ -1208,7 +1202,7 @@ MaybeLocal<Promise> EvaluateModuleGraph(Isolate* isolate, Local<Context> context
   TryCatch tcEval(isolate);
   Local<Value> result;
   if (!module->Evaluate(context).ToLocal(&result)) {
-    RemoveModuleFromRegistry(isolate, canonicalPath);
+    loader::RemoveModuleFromRegistry(isolate, canonicalPath);
     // Same rule as the pump below: a termination outranks any failure detail,
     // and reading the TryCatch as an error would run JS on the dying isolate.
     Runtime* runtime = Runtime::GetRuntime(isolate);
@@ -1306,7 +1300,7 @@ MaybeLocal<Promise> EvaluateModuleGraph(Isolate* isolate, Local<Context> context
     // complete, and evicting it would throw away a good entry for no reason
     // — the result simply goes unused.
     if (promise->State() == Promise::kPending) {
-      RemoveModuleFromRegistry(isolate, canonicalPath);
+      loader::RemoveModuleFromRegistry(isolate, canonicalPath);
     }
     throw NativeScriptException("Module evaluation interrupted by isolate termination: " +
                                 canonicalPath);
@@ -1342,7 +1336,7 @@ MaybeLocal<Promise> EvaluateModuleGraph(Isolate* isolate, Local<Context> context
   if (promise->State() == Promise::kPending) {
     LogEsmPhase(canonicalPath, "evaluate", "promise-timeout");
     if (options.timeoutBehavior == ModuleEvaluationOptions::TimeoutBehavior::kThrow) {
-      RemoveModuleFromRegistry(isolate, canonicalPath);
+      loader::RemoveModuleFromRegistry(isolate, canonicalPath);
       // Throw even in debug so the TLA timeout reason flows
       // through `ModuleInternal::RunModule`'s catch handler and
       // into the rejected promise the JS dev client observes —
@@ -1390,7 +1384,7 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
                                   : CanonicalFilePath(path, loader::LoaderConfigFor(isolate));
   std::string requestPath = isHttpModule ? httpUrl : canonicalPath;
   auto context = isolate->GetCurrentContext();
-  SyncModuleLoadScope syncLoad(isolate);
+  loader::SyncModuleLoadScope syncLoad(isolate);
 
   auto describeModuleStatus = [](Module::Status status) -> const char* {
     switch (status) {
@@ -1419,7 +1413,7 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
       TNS_DEBUG(Esm, "[cache] hit %s status=%s", canonicalPath.c_str(),
                 describeModuleStatus(existingStatus));
       if (existingStatus == Module::kErrored) {
-        RemoveModuleFromRegistry(isolate, canonicalPath);
+        loader::RemoveModuleFromRegistry(isolate, canonicalPath);
       } else if (existingStatus == Module::kEvaluated) {
         // A top-level-await graph reports kEvaluated while its capability
         // promise is still pending, so the namespace here may be in its TDZ;
@@ -1454,10 +1448,11 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
     // boot handoff for static HTTP entries). Afterwards the load below is a
     // registry hit and instantiation resolves as pure lookup. On timeout or
     // partial coverage the legacy synchronous path still owns correctness.
-    RunModuleGraphLoadPumped(isolate, context, ModuleGraphRoot::HttpUrl(requestPath),
-                             kModuleEvaluateDeadlineSeconds);
+    loader::RunModuleGraphLoadPumped(isolate, context,
+                                     loader::ModuleGraphRoot::HttpUrl(requestPath),
+                                     kModuleEvaluateDeadlineSeconds);
     ThrowIfLoadInterruptedByTermination(isolate, canonicalPath);
-    MaybeLocal<Module> maybeMod = LoadHttpModuleForUrl(isolate, context, requestPath);
+    MaybeLocal<Module> maybeMod = loader::LoadHttpModuleForUrl(isolate, context, requestPath);
     if (!maybeMod.ToLocal(&module)) {
       logPhase("compile", "fail", "http-loader");
       throw NativeScriptException("Cannot load ES module " + canonicalPath);
@@ -1480,8 +1475,9 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
     // settle window: a strict require refuses an async EVALUATION, not an
     // async fetch, so it legitimately waits here and then evaluates
     // synchronously.
-    RunModuleGraphLoadPumped(isolate, context, ModuleGraphRoot::FilePath(isolate, canonicalPath),
-                             kModuleEvaluateDeadlineSeconds);
+    loader::RunModuleGraphLoadPumped(isolate, context,
+                                     loader::ModuleGraphRoot::FilePath(canonicalPath),
+                                     kModuleEvaluateDeadlineSeconds);
     ThrowIfLoadInterruptedByTermination(isolate, canonicalPath);
     Local<Module> walked = loader::FindRegisteredModule(isolate, canonicalPath);
     if (!walked.IsEmpty() && walked->GetStatus() != Module::kErrored) {
@@ -1536,10 +1532,11 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
   logPhase("instantiate", "begin");
   {
     TryCatch tcLink(isolate);
-    bool linked = module->InstantiateModule(context, &ResolveModuleCallback).FromMaybe(false);
+    bool linked =
+        module->InstantiateModule(context, &loader::ResolveModuleCallback).FromMaybe(false);
 
     if (!linked) {
-      RemoveModuleFromRegistry(isolate, canonicalPath);
+      loader::RemoveModuleFromRegistry(isolate, canonicalPath);
       Runtime* runtime = Runtime::GetRuntime(isolate);
       if (tcLink.HasTerminated() || isolate->IsExecutionTerminating() ||
           (runtime != nullptr && runtime->IsTerminationRequested())) {
@@ -1786,3 +1783,17 @@ std::string ModuleInternal::ResolvePathFromPackageJson(const std::string& packag
 }
 
 }  // namespace tns
+
+namespace nativescript::common::platform {
+
+// The CommonJS function wrapper for `path`, or none: an ES module keeps its
+// top-level import/export syntax, and the app's bundle.js is a webpack-style
+// IIFE that runs as it is.
+loader::SourceWrap FileModuleSourceWrap(std::string_view path) {
+  if (tns::IsESModule(std::string(path)) || path == RuntimeConfig.ApplicationPath + "/bundle.js") {
+    return {};
+  }
+  return {"(function(module, exports, require, __filename, __dirname) { ", "\n})"};
+}
+
+}  // namespace nativescript::common::platform

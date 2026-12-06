@@ -5,6 +5,7 @@
 // names it in parentheses.
 #include "ns/AppFiles.h"
 #include "ns/IsolateState.h"
+#include "ns/JsError.h"
 #include "ns/LoaderConfig.h"
 #include "ns/Loop.h"
 #include "ns/Platform.h"
@@ -33,7 +34,9 @@
 #include "Helpers.h"
 #include "HttpLoader.h"
 #include "ModuleUrl.h"
+#include "NativeScriptException.h"
 #include "NativeScriptPlatform.h"
+#include "NsBuiltinModules.h"
 #include "Runtime.h"
 #include "RuntimeConfig.h"
 #include "ada/ada.h"
@@ -89,8 +92,6 @@ std::shared_ptr<Loop> LoopFor(v8::Isolate* isolate) {
   return platform != nullptr ? platform->LookupEventLoop(isolate) : nullptr;
 }
 
-bool IsRuntimeAlive(v8::Isolate* isolate) { return tns::Runtime::GetRuntime(isolate) != nullptr; }
-
 IsolateStateBag* StateBag(v8::Isolate* isolate) {
   tns::Runtime* runtime = tns::Runtime::GetRuntime(isolate);
   return runtime != nullptr ? runtime->StateBag() : nullptr;
@@ -141,6 +142,37 @@ bool ReadFile(std::string_view logicalPath, std::string& out) {
 
 v8::Local<v8::Context> MainContext(v8::Isolate* isolate) {
   return tns::Caches::Get(isolate)->GetContext();
+}
+
+v8::MaybeLocal<v8::Module> BuiltinModule(v8::Local<v8::Context> context,
+                                         const std::string& specifier) {
+  v8::Isolate* isolate = v8::Isolate::GetCurrent();
+  try {
+    v8::TryCatch tc(isolate);
+    v8::Local<v8::Module> module;
+    if (tns::NsBuiltinModules::GetModule(context, specifier).ToLocal(&module)) {
+      return module;
+    }
+    if (tc.HasCaught()) {
+      // A termination rethrows itself when the TryCatch closes.
+      if (!tc.HasTerminated()) {
+        tc.ReThrow();
+      }
+      return v8::MaybeLocal<v8::Module>();
+    }
+  } catch (tns::NativeScriptException& ex) {
+    ex.ReThrowToV8(isolate);
+    return v8::MaybeLocal<v8::Module>();
+  } catch (JsError& ex) {
+    ex.ThrowToV8(isolate);
+    return v8::MaybeLocal<v8::Module>();
+  } catch (Terminated& ex) {
+    ex.ThrowToV8(isolate);
+    return v8::MaybeLocal<v8::Module>();
+  }
+  isolate->ThrowException(v8::Exception::Error(
+      tns::ToV8String(isolate, tns::NsBuiltinModules::NotFoundMessage(specifier))));
+  return v8::MaybeLocal<v8::Module>();
 }
 
 void(Log)(std::string_view message) {
@@ -368,6 +400,7 @@ void RefreshLoaderConfig() {
   config.legacyOrigins = true;
   config.reportedPathPrefix = RuntimeConfig.BaseDir;
   config.isDebug = RuntimeConfig.IsDebug;
+  config.enforceImportAttributes = false;
   config.codeCacheEnabled = !RuntimeConfig.IsDebug;
   @autoreleasepool {
     const CachesLocation location = ResolveCachesLocation();

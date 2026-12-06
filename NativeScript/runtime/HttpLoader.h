@@ -15,7 +15,7 @@ namespace tns {
 // V8's ResolveModuleCallback is synchronous (still true as of 14.9.207.39), so
 // the fallback fetch HttpFetchModule has to block natively. Module bodies
 // normally arrive through FetchModuleBodyAsync, driven by the module-graph walk
-// (StartModuleGraphLoad in ModuleInternalCallbacks.h).
+// (StartModuleGraphLoad in ns/loader/GraphLoad.h).
 
 using nativescript::common::http::CacheOpResult;
 using nativescript::common::http::CanonicalizationConfig;

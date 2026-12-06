@@ -171,9 +171,10 @@ class EventLoop : public nativescript::common::Loop {
 
   /**
    * Posts a v8 foreground task into the internal lane. Called by the
-   * platform's per-isolate v8::TaskRunner adapter, from any thread.
+   * platform's per-isolate v8::TaskRunner adapter, from any thread. False
+   * when the loop has stopped and dropped the task.
    */
-  void PostV8Task(std::unique_ptr<v8::Task> task, bool nestable,
+  bool PostV8Task(std::unique_ptr<v8::Task> task, bool nestable,
                   double delaySeconds) override;
 
   /**
