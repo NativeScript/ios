@@ -1228,6 +1228,25 @@ describe("HTTP ESM Loader", function() {
                 });
             });
 
+            it("rejects a served JSON module that is not strict JSON with the SyntaxError",
+               function (done) {
+                var origin = getHostOrigin();
+                if (!origin) {
+                    pending("REPORT_BASEURL not set; skipping host HTTP tests");
+                    done();
+                    return;
+                }
+                var url = origin + "/esm/bad.json";
+                import(url).then(function () {
+                    expect("resolved").toBe("rejected");
+                    done();
+                }, function (error) {
+                    expect(error instanceof SyntaxError).toBe(true);
+                    expect(String(error && error.message).indexOf(url + ": ")).toBe(0);
+                    done();
+                });
+            });
+
             // Re-importing from inside the first import's own resolution is
             // the case that exposed stale waiter routing: the reaction runs
             // while the first settle is still unwinding, so the loader must

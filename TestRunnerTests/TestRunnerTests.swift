@@ -227,6 +227,14 @@ class TestRunnerTests: XCTestCase {
                     return
                 }
 
+                if path == "/esm/bad.json" {
+                    // Valid JavaScript, invalid JSON.
+                    let body = "{\"kind\":\"json-module\",}"
+                    startResponse("200 OK", [("Content-Type", "application/json; charset=utf-8")])
+                    sendBody(body.data(using: .utf8) ?? Data())
+                    return
+                }
+
                 if path == "/esm/empty.mjs" {
                     // A type-only module: zero runtime code, valid JS MIME.
                     startResponse("200 OK", [("Content-Type", "application/javascript; charset=utf-8")])

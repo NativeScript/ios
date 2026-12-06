@@ -173,7 +173,7 @@ describe("import() resolution table", function () {
         ["esm", "./throws.mjs", "rejected:TypeError:import-pin evaluation error"],
         ["esm", "./throws.mjs", "rejected:TypeError:import-pin evaluation error"],
         ["esm", "./tla.mjs", "ok:tla"],
-        ["esm", "", "rejected:Error:Module resolution failed for dynamic import: <empty>"],
+        ["esm", "", "rejected:Error:Cannot find module '' (tried )"],
         ["esm", "/../tests/esm/import-pin/leaf.mjs", "ok:leaf"],
         ["esm", "~/../tests/esm/import-pin/leaf.mjs", "ok:leaf"],
         ["esm", "/../../etc/x.mjs", "rejected:Error:Cannot find module '/../../etc/x.mjs' (tried <app>/etc/x.mjs)"],
@@ -690,6 +690,76 @@ describe("import-map scopes for file importers", function () {
     it("do not apply below a key without a trailing '/'", function (done) {
         importFromPinImporter(pinDir).then(function (actual) {
             expect(actual).toBe("rejected:Cannot find module 'ns-pin-scoped' (tried <app>/ns-pin-scoped)");
+            done();
+        });
+    });
+});
+
+// A JSON module's source goes through JSON.parse: anything that is valid
+// JavaScript but not JSON rejects, and nothing in the file ever runs.
+describe("JSON modules", function () {
+    var dir = "~/tests/esm/json-modules/";
+
+    function rejection(spec) {
+        return import(dir + spec).then(function () {
+            return null;
+        }, function (e) {
+            return e;
+        });
+    }
+
+    function expectSyntaxError(file, done) {
+        rejection(file).then(function (e) {
+            expect(e instanceof SyntaxError).toBe(true);
+            expect(String(e && e.message)).toContain("json-modules/" + file + ": ");
+            done();
+        });
+    }
+
+    it("reject a trailing comma", function (done) {
+        expectSyntaxError("trailing-comma.json", done);
+    });
+
+    it("reject a comment", function (done) {
+        expectSyntaxError("comment.json", done);
+    });
+
+    it("reject code after the value without running it", function (done) {
+        rejection("code-after.json").then(function (e) {
+            expect(e instanceof SyntaxError).toBe(true);
+            expect(globalThis.__jsonModuleCodeRan).toBeUndefined();
+            done();
+        });
+    });
+
+    it("reject an empty file", function (done) {
+        rejection("empty.json").then(function (e) {
+            expect(e instanceof SyntaxError).toBe(true);
+            expect(String(e && e.message)).toContain("json-modules/empty.json: Unexpected end of JSON input");
+            done();
+        });
+    });
+
+    it("keep __proto__ as an own property", function (done) {
+        import(dir + "proto.json").then(function (m) {
+            var value = m.default;
+            expect(Object.prototype.hasOwnProperty.call(value, "__proto__")).toBe(true);
+            expect(Object.getPrototypeOf(value)).toBe(Object.prototype);
+            expect(value.polluted).toBeUndefined();
+            expect(value.kind).toBe("proto");
+            done();
+        }, function (e) {
+            expect("rejected: " + String((e && e.message) || e)).toBe("resolved");
+            done();
+        });
+    });
+
+    it("fail the importing module's instantiation from a static import", function (done) {
+        rejection("static-bad.mjs").then(function (e) {
+            var message = String(e && e.message);
+            expect(message).toContain("Failed to instantiate module: ");
+            expect(message).toContain("SyntaxError: ");
+            expect(message).toContain("json-modules/trailing-comma.json: ");
             done();
         });
     });

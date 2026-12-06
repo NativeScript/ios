@@ -530,6 +530,28 @@ describe("Large file modules", function () {
         }).catch(failWith(done));
     });
 
+    it("reports source positions for a module loaded from its code cache", function (done) {
+        if (isDebugBuild) {
+            pending("the development flavor writes no code caches");
+            done();
+            return;
+        }
+        var module = writeBig("consume", "file-consume", CONSUME_LINES);
+        expect(module.body.length).toBeGreaterThan(CACHE_CONSUME_THRESHOLD);
+        var firstPosition;
+        import(module.spec + "?v=1").then(function (mod) {
+            firstPosition = errorPosition(mod);
+            expect(firstPosition.split(":")[0]).toBe(String(module.stackLine));
+            return freshCodeCache(module.path);
+        }).then(function () {
+            return import(module.spec + "?v=2");
+        }).then(function (mod) {
+            expectWholeBody(mod, "file-consume", CONSUME_LINES, 2);
+            expect(errorPosition(mod)).toBe(firstPosition);
+            done();
+        }).catch(failWith(done));
+    });
+
     it("writes a code cache only outside the development flavor", function (done) {
         var module = writeBig("cache-probe", "file-cache-probe", LINES);
         import(module.spec).then(function (mod) {
@@ -587,6 +609,34 @@ describe("Large file modules", function () {
             done();
         };
     });
+
+    it("survives imports issued by workers that are closing themselves", function (done) {
+        var WORKERS = 6;
+        var large = writeBig("closing", "file-closing", 20000).spec;
+        var small = writeBig("closing-small", "file-closing-small", LINES).spec;
+        var wt = require("node:worker_threads");
+        var exits = [];
+
+        function importOnMain() {
+            var module = writeBig("after-closing", "file-after-closing", LINES);
+            import(module.spec).then(function (mod) {
+                expectWholeBody(mod, "file-after-closing", LINES);
+                done();
+            }).catch(failWith(done));
+        }
+
+        for (var i = 0; i < WORKERS; i++) {
+            var worker = new wt.Worker("~/tests/fileModuleCloseImportWorker.js");
+            worker.on("exit", function (code) {
+                exits.push(code);
+                if (exits.length === WORKERS) {
+                    expect(exits).toEqual(exits.map(function () { return 0; }));
+                    importOnMain();
+                }
+            });
+            worker.postMessage([large, small, "./esm/import-pin/data.json", "./esm/missing-" + i + ".mjs"]);
+        }
+    }, 60000);
 
     it("survives workers terminated while their large modules load", function (done) {
         // Each worker is terminated a little later after issuing its import,
