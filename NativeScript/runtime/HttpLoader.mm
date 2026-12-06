@@ -27,14 +27,6 @@ using nativescript::common::http::AttemptRequest;
 using nativescript::common::http::FetchPath;
 using nativescript::common::http::ModuleTransport;
 
-// URLs touched before the client configures anything (the local trampoline's
-// clean `/ns/core/*` imports) carry no query, so they canonicalize identically
-// under any vocabulary.
-std::string CanonicalizeHttpUrlKey(const std::string& url) {
-  const std::string normalizedUrl = NormalizeHttpModuleUrl(url);
-  return normalizedUrl.empty() ? url : CanonicalizeNormalizedHttpUrlKey(normalizedUrl);
-}
-
 std::string CanonicalizeNormalizedHttpUrlKey(const std::string& normalizedUrl) {
   return nativescript::common::http::CanonicalizeNormalizedHttpUrlKey(
       normalizedUrl,

@@ -34,12 +34,10 @@ using nativescript::common::http::RemoteUrlAllowedByAllowlist;
 using nativescript::common::http::SetModuleHttpCacheDisabledBy;
 using nativescript::common::http::SetModuleHttpCacheEnabled;
 
-// The module registry key of an HTTP(S) URL under the current isolate's
-// vocabulary (ns:module `configureLoader({ canonicalization })`); without one
-// only the fragment is stripped. Isolate thread only.
-std::string CanonicalizeHttpUrlKey(const std::string& url);
-
-// CanonicalizeHttpUrlKey for a URL already spelled by NormalizeHttpModuleUrl.
+// The module registry key of an HTTP(S) URL already spelled by
+// NormalizeHttpModuleUrl, under the current isolate's vocabulary (ns:module
+// `configureLoader({ canonicalization })`); without one only the fragment is
+// stripped. Isolate thread only.
 std::string CanonicalizeNormalizedHttpUrlKey(const std::string& normalizedUrl);
 
 // The NSURLSession transport, for platform::HttpTransport(). Process lifetime.
@@ -51,11 +49,6 @@ nativescript::common::http::ModuleTransport& ModuleHttpTransport();
 // form.
 std::optional<std::vector<std::optional<std::string>>>
 RemoteModuleAllowlistItems(id value);
-
-inline RemoteModuleAllowlist RemoteModuleAllowlistFromConfig(id value) {
-  return nativescript::common::http::RemoteModuleAllowlistFromConfig(
-      RemoteModuleAllowlistItems(value));
-}
 #endif
 
 }  // namespace tns

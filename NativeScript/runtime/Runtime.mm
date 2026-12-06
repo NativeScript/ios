@@ -47,7 +47,6 @@
 #endif
 #include "HttpLoader.h"
 #include "ModuleBinding.hpp"
-#include "ModuleInternalCallbacks.h"
 #include "ModuleUrl.h"
 #include "URLImpl.h"
 #include "URLPatternImpl.h"
@@ -56,33 +55,6 @@
 
 using namespace v8;
 using namespace std;
-
-// import.meta of a module: `url` for every module, and `dirname` for one loaded
-// from the file system (see ImportMetaFor).
-static void InitializeImportMetaObject(Local<Context> context, Local<Module> module,
-                                       Local<Object> meta) {
-  Isolate* isolate = v8::Isolate::GetCurrent();
-
-  const std::string key = nativescript::common::loader::FindKeyForModule(isolate, module);
-  const std::string filePath =
-      key.empty() ? std::string()
-                  : nativescript::common::loader::ModuleFilePathForKey(isolate, key);
-  const tns::ImportMetaStrings strings =
-      tns::ImportMetaFor(key, filePath, nativescript::common::loader::LoaderConfigFor(isolate));
-
-  auto set = [&](const char* name, const std::string& value) {
-    meta->CreateDataProperty(context, tns::ToV8String(isolate, name),
-                             tns::ToV8String(isolate, value))
-        .Check();
-  };
-  set("url", strings.url);
-  if (strings.filename) {
-    set("filename", *strings.filename);
-  }
-  if (strings.dirname) {
-    set("dirname", *strings.dirname);
-  }
-}
 
 namespace tns {
 
@@ -427,15 +399,7 @@ void Runtime::Init(std::shared_ptr<const nativescript::common::LoaderConfig> loa
 
   isolate->SetCaptureStackTraceForUncaughtExceptions(true, 100, StackTrace::kOverview);
 
-  // Enable dynamic import() support (handle API rename across V8 versions)
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-  isolate->SetHostImportModuleDynamicallyCallback(
-      nativescript::common::loader::ImportModuleDynamicallyCallback);
-#pragma clang diagnostic pop
-
-  // Set up import.meta callback
-  isolate->SetHostInitializeImportMetaObjectCallback(InitializeImportMetaObject);
+  nativescript::common::loader::InstallHostCallbacks(isolate);
 
   isolate->AddMessageListener(NativeScriptException::OnUncaughtError);
   isolate->SetPromiseRejectCallback(NativeScriptException::OnPromiseRejected);
@@ -467,7 +431,7 @@ void Runtime::Init(std::shared_ptr<const nativescript::common::LoaderConfig> loa
 
   // The dev primitives (configureLoader, invalidateModules, …) live in the
   // `ns:module` builtin module, materialized lazily per realm on first
-  // resolution (see `BuildNsModuleBinding` in ModuleInternalCallbacks.mm for
+  // resolution (see `BuildNsModuleBinding` in ns/loader/NsModuleBinding.h for
   // the member list) — nothing to install here.
 
   // URL blob support (internal/blob-url.js); failures are tolerated —

@@ -396,8 +396,13 @@ void RefreshLoaderConfig() {
         appRoot != nil ? std::string([appRoot UTF8String]) : RuntimeConfig.ApplicationPath, config);
   }
   config.virtualFileRoots = {"/app"};
-  config.appRootOrigin = LegacyAppRootOrigin();
-  config.legacyOrigins = true;
+  // `"appSchemeOrigins": true` in the app's package.json opts into the
+  // LoaderConfig defaults: app:// origins and absolute import.meta paths.
+  id appSchemeOrigins = tns::Runtime::GetAppConfigValue("appSchemeOrigins");
+  if (!([appSchemeOrigins isKindOfClass:[NSNumber class]] && [appSchemeOrigins boolValue])) {
+    config.appRootOrigin = LegacyAppRootOrigin();
+    config.legacyOrigins = true;
+  }
   config.reportedPathPrefix = RuntimeConfig.BaseDir;
   config.isDebug = RuntimeConfig.IsDebug;
   config.enforceImportAttributes = false;

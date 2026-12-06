@@ -74,13 +74,19 @@ class ModuleInternal {
   // require the CommonJS loader builds for every module.
   static bool InstallCreateRequireBinding(v8::Local<v8::Context> context,
                                           v8::Local<v8::Object> binding);
-  // Read + wrap + compile `path` as an ES module (consuming/producing the
-  // on-disk code cache) WITHOUT registering, instantiating, or evaluating it.
-  // On compile failure the exception is left pending on the isolate and the
-  // result is empty; a file that cannot be found or read throws JsError.
-  // This is the resolver's file loader: the resolver must only ever hand V8
-  // a compiled module — evaluation order belongs to V8. `query` is
-  // the module key's query: it is part of the reported URL (script origin,
+  // module.exports of the CommonJS file at the canonical `path`, through
+  // require()'s cache: a module still loading gives its exports so far. Empty,
+  // with an exception pending, when it cannot be loaded or throws.
+  v8::MaybeLocal<v8::Value> RequireFileForImport(v8::Local<v8::Context> context,
+                                                 const std::string& path);
+  // Compiles the file module `import` loads from `path`
+  // (loader::CompileFileModule: an ES module, or a CommonJS module for a .js
+  // file without module syntax) WITHOUT registering, instantiating, or
+  // evaluating it. On compile failure the exception is left pending on the
+  // isolate and the result is empty; a file that cannot be found or read throws
+  // JsError. This is the resolver's file loader: the resolver must only ever
+  // hand V8 a compiled module — evaluation order belongs to V8. `query` is the
+  // module key's query: it is part of the reported URL (script origin,
   // import.meta.url), never of the file read or of the code cache's name.
   static v8::MaybeLocal<v8::Module> CompileFileEsModule(
       v8::Isolate* isolate, const std::string& path,

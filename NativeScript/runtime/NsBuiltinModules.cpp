@@ -9,9 +9,9 @@
 #include "Interop.h"
 #include "LeakProbe.h"
 #include "Messaging.h"
-#include "ModuleInternalCallbacks.h"
 #include "ObjectManager.h"
 #include "Runtime.h"
+#include "RuntimeConfig.h"
 #include "StructuredSerialization.h"
 #include "TextEncoding.h"
 #include "URLImpl.h"
@@ -19,6 +19,7 @@
 #include "Worker.h"
 #include "WrapperLifetime.h"
 #include "inspector/InspectorModule.h"
+#include "ns/loader/NsModuleBinding.h"
 
 using namespace v8;
 
@@ -297,10 +298,10 @@ bool HasPrefix(const std::string& specifier, const char* prefix) {
 MaybeLocal<Object> NsModuleBinding(Local<Context> context) {
   Isolate* isolate = v8::Isolate::GetCurrent();
   Local<Object> binding = Object::New(isolate);
-  // The HTTP-loader control surface (HttpLoader.mm). The binding builder
-  // decides build-dependent membership; ns-module.js only shapes and freezes
-  // whatever arrives.
-  if (!BuildNsModuleBinding(context, binding)) {
+  // The binding builder decides build-dependent membership; ns-module.js only
+  // shapes and freezes whatever arrives.
+  if (!nativescript::common::loader::BuildNsModuleBinding(
+          context, binding, RuntimeConfig.IsDebug)) {
     return MaybeLocal<Object>();
   }
   return binding;

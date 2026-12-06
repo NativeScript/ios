@@ -11,7 +11,6 @@
 #include "EventLoop.h"
 #include "Helpers.h"
 #include "HttpLoader.h"
-#include "ModuleInternalCallbacks.h"
 #include "ModuleUrl.h"
 #include "NativeScriptException.h"
 #include "NsBuiltinModules.h"
@@ -24,6 +23,7 @@
 #include "ns/loader/LoaderState.h"
 #include "ns/loader/ModuleImport.h"
 #include "ns/loader/ModuleRegistry.h"
+#include "ns/loader/RequireEsm.h"
 #include "ns/loader/Transitional.h"
 
 using namespace v8;
@@ -746,8 +746,14 @@ static Local<Value> RequireExportsForNamespace(Isolate* isolate, Local<Context> 
   }
 
   Local<Module> facade;
-  if (!GetOrCreateRequireFacade(isolate, context, target, canonicalPath).ToLocal(&facade)) {
-    throw NativeScriptException("Cannot build the require() exports facade for " + canonicalPath);
+  try {
+    facade = loader::GetOrCreateRequireFacade(context, target, canonicalPath);
+  } catch (nativescript::common::JsError& ex) {
+    ex.ThrowToV8(isolate);
+    throw NativeScriptException(isolate, tc, ex.what());
+  } catch (nativescript::common::Terminated&) {
+    throw NativeScriptException("Module evaluation interrupted by isolate termination: " +
+                                canonicalPath);
   }
   return facade->GetModuleNamespace();
 }
@@ -956,6 +962,16 @@ Local<Value> ModuleInternal::LoadScript(Isolate* isolate, const std::string& pat
   return result;
 }
 
+// The CommonJS function wrapper for `path`, or none: an ES module keeps its
+// top-level import/export syntax, and the app's bundle.js is a webpack-style
+// IIFE that runs as it is.
+static loader::SourceWrap ClassicScriptWrap(const std::string& path) {
+  if (IsESModule(path) || path == RuntimeConfig.ApplicationPath + "/bundle.js") {
+    return {};
+  }
+  return {"(function(module, exports, require, __filename, __dirname) { ", "\n})"};
+}
+
 Local<Script> ModuleInternal::LoadClassicScript(Isolate* isolate, const std::string& path) {
   const nativescript::common::LoaderConfig& config = loader::LoaderConfigFor(isolate);
   std::string canonicalPath = CanonicalFilePath(path, config);
@@ -964,9 +980,8 @@ Local<Script> ModuleInternal::LoadClassicScript(Isolate* isolate, const std::str
 
   TryCatch tc(isolate);
   Local<Script> script;
-  if (!nativescript::common::loader::CompileFileClassicScript(
-           isolate, context, canonicalPath, url,
-           nativescript::common::platform::FileModuleSourceWrap(canonicalPath))
+  if (!nativescript::common::loader::CompileFileClassicScript(isolate, context, canonicalPath, url,
+                                                              ClassicScriptWrap(canonicalPath))
            .ToLocal(&script) ||
       tc.HasCaught()) {
     if (RuntimeConfig.IsDebug) {
@@ -985,9 +1000,9 @@ MaybeLocal<Module> ModuleInternal::CompileFileEsModule(Isolate* isolate, const s
                                                        const std::string& query) {
   const nativescript::common::LoaderConfig& config = loader::LoaderConfigFor(isolate);
   std::string canonicalPath = CanonicalFilePath(path, config);
-  return nativescript::common::loader::CompileFileEsModule(
-      isolate, canonicalPath, ReportedModuleUrl(canonicalPath + query, config),
-      nativescript::common::platform::FileModuleSourceWrap(canonicalPath));
+  return nativescript::common::loader::CompileFileModule(
+      isolate, isolate->GetCurrentContext(), canonicalPath,
+      ReportedModuleUrl(canonicalPath + query, config));
 }
 
 // The shared probe behind both entry-evaluation queries: a registry hit plus
@@ -1782,18 +1797,55 @@ std::string ModuleInternal::ResolvePathFromPackageJson(const std::string& packag
   return std::string([[basePath stringByAppendingPathExtension:@"js"] UTF8String]);
 }
 
+MaybeLocal<Value> ModuleInternal::RequireFileForImport(Local<Context> context,
+                                                       const std::string& path) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  EscapableHandleScope scope(isolate);
+  try {
+    // The path is canonical and names an existing file, so it skips
+    // ResolvePath; any extension loads as a CommonJS script.
+    Local<Object> moduleObj;
+    auto it = this->loadedModules_.find(path);
+    if (it != this->loadedModules_.end()) {
+      moduleObj = it->second->Get(isolate);
+    } else {
+      moduleObj = this->LoadModule(isolate, path, path,
+                                   RequireEvaluationOptions(ModuleEvaluationPolicy::kSyncStrict));
+    }
+    Local<Value> exports;
+    if (!moduleObj->Get(context, tns::ToV8String(isolate, "exports")).ToLocal(&exports)) {
+      return MaybeLocal<Value>();
+    }
+    return scope.Escape(exports);
+  } catch (NativeScriptException& ex) {
+    ex.ReThrowToV8(isolate);
+  } catch (nativescript::common::JsError& ex) {
+    ex.ThrowToV8(isolate);
+  } catch (nativescript::common::Terminated& ex) {
+    ex.ThrowToV8(isolate);
+  }
+  return MaybeLocal<Value>();
+}
+
 }  // namespace tns
 
 namespace nativescript::common::platform {
 
-// The CommonJS function wrapper for `path`, or none: an ES module keeps its
-// top-level import/export syntax, and the app's bundle.js is a webpack-style
-// IIFE that runs as it is.
-loader::SourceWrap FileModuleSourceWrap(std::string_view path) {
-  if (tns::IsESModule(std::string(path)) || path == RuntimeConfig.ApplicationPath + "/bundle.js") {
-    return {};
+v8::MaybeLocal<v8::Value> RequireFileForImport(v8::Local<v8::Context> context,
+                                               const std::string& path) {
+  v8::Isolate* isolate = v8::Isolate::GetCurrent();
+  tns::Runtime* runtime = tns::Runtime::GetRuntime(isolate);
+  tns::ModuleInternal* moduleInternal = runtime != nullptr ? runtime->GetModuleInternal() : nullptr;
+  if (moduleInternal == nullptr) {
+    isolate->ThrowException(v8::Exception::Error(
+        tns::ToV8String(isolate, "Cannot load " + path + ": this isolate has no module loader")));
+    return v8::MaybeLocal<v8::Value>();
   }
-  return {"(function(module, exports, require, __filename, __dirname) { ", "\n})"};
+  return moduleInternal->RequireFileForImport(context, path);
+}
+
+bool InstallCreateRequireBinding(v8::Local<v8::Context> context, v8::Local<v8::Object> binding) {
+  return tns::ModuleInternal::InstallCreateRequireBinding(context, binding);
 }
 
 }  // namespace nativescript::common::platform

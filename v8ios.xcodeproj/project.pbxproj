@@ -68,8 +68,6 @@
 		91B25A0B29DAC83D00E3CE04 /* ns-v8-tracing-agent-impl.h in Headers */ = {isa = PBXBuildFile; fileRef = 91B25A0929DAC83D00E3CE04 /* ns-v8-tracing-agent-impl.h */; };
 		AA5DBFD32EC191F8008D12F9 /* HttpLoader.mm in Sources */ = {isa = PBXBuildFile; fileRef = AA5DBFD22EC191F8008D12F9 /* HttpLoader.mm */; };
 		AA5DBFD42EC191F8008D12F9 /* HttpLoader.h in Headers */ = {isa = PBXBuildFile; fileRef = AA5DBFD12EC191F8008D12F9 /* HttpLoader.h */; };
-		AA8C47B12E27114300649BF5 /* ModuleInternalCallbacks.h in Headers */ = {isa = PBXBuildFile; fileRef = AA8C47AF2E27114300649BF5 /* ModuleInternalCallbacks.h */; };
-		AA8C47B22E27114300649BF5 /* ModuleInternalCallbacks.mm in Sources */ = {isa = PBXBuildFile; fileRef = AA8C47B02E27114300649BF5 /* ModuleInternalCallbacks.mm */; };
 		B0E1A0032F0A000100000001 /* ModuleUrl.h in Headers */ = {isa = PBXBuildFile; fileRef = B0E1A0012F0A000100000001 /* ModuleUrl.h */; };
 		B0E1A0042F0A000100000001 /* ModuleUrl.cpp in Sources */ = {isa = PBXBuildFile; fileRef = B0E1A0022F0A000100000001 /* ModuleUrl.cpp */; };
 		C205257F2577D6F900C12A5C /* NativeScript.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C2DDEB32229EAB3B00345BFE /* NativeScript.framework */; };
@@ -397,6 +395,9 @@
 		5C0AA1C0000000000000007B /* GraphLoad.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C0000000000000006B /* GraphLoad.cpp */; };
 		5C0AA1C0000000000000007C /* JsonModule.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C0000000000000006C /* JsonModule.cpp */; };
 		5C0AA1C0000000000000007D /* ModuleImport.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C0000000000000006D /* ModuleImport.cpp */; };
+		5C0AA1C00000000000000090 /* CommonJsModule.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000080 /* CommonJsModule.cpp */; };
+		5C0AA1C00000000000000091 /* NsModuleBinding.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000081 /* NsModuleBinding.cpp */; };
+		5C0AA1C00000000000000092 /* RequireEsm.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000082 /* RequireEsm.cpp */; };
 		5C0AA1C00000000000000031 /* RuntimeCommonPlatform.mm in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000030 /* RuntimeCommonPlatform.mm */; };
 		5C0AA1C00000000000000007 /* libRuntimeCommon.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000003 /* libRuntimeCommon.a */; };
 /* End PBXBuildFile section */
@@ -597,8 +598,6 @@
 		91B25A0929DAC83D00E3CE04 /* ns-v8-tracing-agent-impl.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "ns-v8-tracing-agent-impl.h"; sourceTree = "<group>"; };
 		AA5DBFD12EC191F8008D12F9 /* HttpLoader.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = HttpLoader.h; sourceTree = "<group>"; };
 		AA5DBFD22EC191F8008D12F9 /* HttpLoader.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = HttpLoader.mm; sourceTree = "<group>"; };
-		AA8C47AF2E27114300649BF5 /* ModuleInternalCallbacks.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ModuleInternalCallbacks.h; sourceTree = "<group>"; };
-		AA8C47B02E27114300649BF5 /* ModuleInternalCallbacks.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = ModuleInternalCallbacks.mm; sourceTree = "<group>"; };
 		B0E1A0012F0A000100000001 /* ModuleUrl.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ModuleUrl.h; sourceTree = "<group>"; };
 		B0E1A0022F0A000100000001 /* ModuleUrl.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = ModuleUrl.cpp; sourceTree = "<group>"; };
 		C2003F9E23FA78CD0043B815 /* TNSDerivedClass.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = TNSDerivedClass.h; sourceTree = "<group>"; };
@@ -1004,6 +1003,9 @@
 		5C0AA1C0000000000000006B /* GraphLoad.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = GraphLoad.cpp; path = src/loader/GraphLoad.cpp; sourceTree = "<group>"; };
 		5C0AA1C0000000000000006C /* JsonModule.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = JsonModule.cpp; path = src/loader/JsonModule.cpp; sourceTree = "<group>"; };
 		5C0AA1C0000000000000006D /* ModuleImport.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = ModuleImport.cpp; path = src/loader/ModuleImport.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000080 /* CommonJsModule.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = CommonJsModule.cpp; path = src/loader/CommonJsModule.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000081 /* NsModuleBinding.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = NsModuleBinding.cpp; path = src/loader/NsModuleBinding.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000082 /* RequireEsm.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = RequireEsm.cpp; path = src/loader/RequireEsm.cpp; sourceTree = "<group>"; };
 		5C0AA1C00000000000000030 /* RuntimeCommonPlatform.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = RuntimeCommonPlatform.mm; sourceTree = "<group>"; };
 		5C0AA1C00000000000000003 /* libRuntimeCommon.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libRuntimeCommon.a; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -1665,8 +1667,6 @@
 				C2DDEB67229EAC8100345BFE /* MetadataBuilder.h */,
 				C2DDEB71229EAC8200345BFE /* MetadataBuilder.mm */,
 				C2DDEB89229EAC8300345BFE /* ModuleInternal.h */,
-				AA8C47AF2E27114300649BF5 /* ModuleInternalCallbacks.h */,
-				AA8C47B02E27114300649BF5 /* ModuleInternalCallbacks.mm */,
 				B0E1A0012F0A000100000001 /* ModuleUrl.h */,
 				B0E1A0022F0A000100000001 /* ModuleUrl.cpp */,
 				C2DDEB81229EAC8200345BFE /* ModuleInternal.mm */,
@@ -1856,6 +1856,9 @@
 				5C0AA1C0000000000000006B /* GraphLoad.cpp */,
 				5C0AA1C0000000000000006C /* JsonModule.cpp */,
 				5C0AA1C0000000000000006D /* ModuleImport.cpp */,
+				5C0AA1C00000000000000080 /* CommonJsModule.cpp */,
+				5C0AA1C00000000000000081 /* NsModuleBinding.cpp */,
+				5C0AA1C00000000000000082 /* RequireEsm.cpp */,
 			);
 			path = "runtime-common";
 			sourceTree = "<group>";
@@ -1974,7 +1977,6 @@
 				C2C8EE7B22CF64E4001F8CEC /* SimpleAllocator.h in Headers */,
 				C247C16822F82842001D2CA2 /* libplatform-export.h in Headers */,
 				F1F30E762B58FC74006A62C0 /* URLSearchParamsImpl.h in Headers */,
-				AA8C47B12E27114300649BF5 /* ModuleInternalCallbacks.h in Headers */,
 				B0E1A0032F0A000100000001 /* ModuleUrl.h in Headers */,
 				C2DDEBA7229EAC8300345BFE /* ClassBuilder.h in Headers */,
 				6573B9ED291FE5B700B0ED7C /* JSIRuntime.h in Headers */,
@@ -2657,7 +2659,6 @@
 				4A5C201A2E2B000500000003 /* StructuredSerialization.cpp in Sources */,
 				4A5C201A2E2B000100000007 /* RuntimeBuiltins.cpp in Sources */,
 				C2A5F86A2359AEB600074AFA /* ExtVector.cpp in Sources */,
-				AA8C47B22E27114300649BF5 /* ModuleInternalCallbacks.mm in Sources */,
 				B0E1A0042F0A000100000001 /* ModuleUrl.cpp in Sources */,
 				C2DDEBAF229EAC8300345BFE /* ObjectManager.mm in Sources */,
 				1DE238EF3BDD0EF221E13C44 /* WrapperLifetime.mm in Sources */,
@@ -2794,6 +2795,9 @@
 				5C0AA1C0000000000000007B /* GraphLoad.cpp in Sources */,
 				5C0AA1C0000000000000007C /* JsonModule.cpp in Sources */,
 				5C0AA1C0000000000000007D /* ModuleImport.cpp in Sources */,
+				5C0AA1C00000000000000090 /* CommonJsModule.cpp in Sources */,
+				5C0AA1C00000000000000091 /* NsModuleBinding.cpp in Sources */,
+				5C0AA1C00000000000000092 /* RequireEsm.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

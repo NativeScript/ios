@@ -629,7 +629,12 @@ diagnostic that takes a string and throws
 build with `allowRemoteModules` on would fetch `url` under a
 `security.remoteModuleAllowlist` of `entries` (`true` for `[]`) and throws
 `remoteUrlMatchesAllowlist expects a URL string and an array of strings`
-otherwise; release builds omit both. Missing members are simply absent — never
+otherwise. They also carry `httpFetchDiagnostics(url)`, which returns how the
+loader would fetch `url` (`{ transport, hostClass, concurrency }`) and throws
+`httpFetchDiagnostics expects a URL string` otherwise, and
+`streamedCompileStats()`, which returns the process's background module
+compile counters (`{ finalized, discarded, fellBack, running, teardownWaits }`).
+Release builds omit all four. Missing members are simply absent — never
 present-but-throwing — so feature checks work. The module is registered in
 every build: the security boundary for remote module loading sits at the
 network layer (`security.allowRemoteModules` in nativescript.config, enforced
