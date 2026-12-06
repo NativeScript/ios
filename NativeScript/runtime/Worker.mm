@@ -387,15 +387,15 @@ void Worker::ConstructorCallback(const FunctionCallbackInfo<Value>& info) {
       throw NativeScriptException("Worker constructor expects a string URL or URL object.");
     }
 
-    // Entry names follow Node's Worker (loader::ResolveEntry): "./" and "../"
-    // resolve here, against the calling module, since only this thread can
-    // see it; app-root ("~/", "~x") and "/" names and URLs resolve on the
-    // worker's thread; any other name, "~" alone included, throws
-    // ERR_WORKER_PATH from this constructor. A module loaded over HTTP
-    // resolves "./" and "../" against its URL instead.
-    const bool resolvesOnWorker = workerPath.find("://") != std::string::npos ||
-                                  (workerPath.size() > 1 && workerPath[0] == '~') ||
-                                  workerPath.rfind("/", 0) == 0;
+    // Entry names follow Node's Worker (loader::ResolveEntry): app-root ("~/",
+    // "~x") and "/" names resolve on the worker's thread. Everything else
+    // resolves here: "./" and "../" against the calling module, since only
+    // this thread can see it, and URLs, so that a name ResolveEntry refuses
+    // ("~" alone, a bare name, a data: URL) throws from this constructor. An
+    // http(s) URL stays a URL. A module loaded over HTTP resolves "./" and
+    // "../" against its URL instead.
+    const bool resolvesOnWorker =
+        (workerPath.size() > 1 && workerPath[0] == '~') || workerPath.rfind("/", 0) == 0;
     std::string entryError;
     if (!resolvesOnWorker) {
       std::string callerScript;
@@ -427,10 +427,11 @@ void Worker::ConstructorCallback(const FunctionCallbackInfo<Value>& info) {
         const nativescript::common::loader::RequireResolution resolution =
             nativescript::common::loader::ResolveEntry(workerPath, callerDir, config, packages);
         using Kind = nativescript::common::loader::RequireResolution::Kind;
-        if (resolution.kind == Kind::kInvalidEntryPath) {
+        if (resolution.kind == Kind::kInvalidEntryPath ||
+            resolution.kind == Kind::kInvalidEntryUrl) {
           throw nativescript::common::loader::RequireError(isolate, resolution);
         }
-        if (resolution.kind == Kind::kFile) {
+        if (resolution.kind == Kind::kFile || resolution.kind == Kind::kUrl) {
           workerPath = resolution.path;
         } else {
           // A missing entry is the worker's error, reported through onerror.
