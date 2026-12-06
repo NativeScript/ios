@@ -618,9 +618,11 @@ const config = require("./config.json");
 const helper = require("./helpers/format.js");
 ```
 
-Neither require implements `require.resolve`, `require.cache`, or
-`require.main`. They are **absent** rather than throwing, so a feature check
-works; adding them is a change to this specification first.
+Every require has `require.resolve(request[, { paths }])`,
+`require.resolve.paths(request)` and `require.main` (see
+[`require()` resolution](#require-resolution)). `require.cache` is **absent**
+rather than throwing, so a feature check works; adding it is a change to this
+specification first.
 
 Debug builds additionally carry `canonicalizeHttpUrlKey(url)`, a pure test
 diagnostic that takes a string and throws
@@ -1057,7 +1059,7 @@ unmodified where a shim exists:
 |---|---|---|
 | `node:util` | `inspect`, `format`, `TextEncoder`, `TextDecoder` | Re-exports `ns:util`'s members unchanged (`nodeUtil.inspect === nsUtil.inspect`) from a **distinct, separately frozen module object**. `TextEncoder`/`TextDecoder` are the globals of those names, as they are in Node. Documented as partial. |
 | `node:url` | `URL`, `URLSearchParams`, `fileURLToPath`, `pathToFileURL` | Re-exports all four of [`ns:url`](#nsurl)'s members unchanged (`nodeUrl.fileURLToPath === nsUrl.fileURLToPath`) from a **distinct, separately frozen module object**; the converters' behavior and error messages are specified there. Documented as partial — no legacy `url.parse`/`format`/`resolve`, and no `URLPattern` (Node's `node:url` has none either). |
-| `node:module` | `createRequire` | Re-exports `ns:module`'s `createRequire` unchanged from a **distinct, separately frozen module object**. `createPumpingRequire` is deliberately absent: it has no Node counterpart, so code written against this shim keeps running on Node. `require.resolve`/`.cache`/`.main` are not implemented, and neither is any other `node:module` member (`Module`, `builtinModules`, `isBuiltin`, `register`, `syncBuiltinESMExports`). Documented as partial. |
+| `node:module` | `createRequire` | Re-exports `ns:module`'s `createRequire` unchanged from a **distinct, separately frozen module object**. `createPumpingRequire` is deliberately absent: it has no Node counterpart, so code written against this shim keeps running on Node. `require.resolve` and `require.main` are implemented, `require.cache` is not, and neither is any other `node:module` member (`Module`, `builtinModules`, `isBuiltin`, `register`, `syncBuiltinESMExports`). Documented as partial. |
 | `node:worker_threads` | the messaging and thread surface — see [worker-threads.md](worker-threads.md) | The channel half (`MessagePort`, `MessageChannel`, `BroadcastChannel`, `receiveMessageOnPort`) is the real implementation, the same objects the globals of those names hold; the thread half is a bridge over the `Worker` that `ns:worker_threads` exports. The channel half has no `ns:` counterpart — its surface tracks Node's, so there is nothing for a standard module to own. The one place it breaks the absent-not-throwing rule below is deliberate: `postMessageToThread` and `moveMessagePortToContext` are present and throw an `Error` naming themselves, because silently missing thread-addressed messaging reads as a delivery bug rather than as an unsupported call. Documented as partial. |
 
 ## Loading ES modules
@@ -1164,6 +1166,58 @@ The "id" argument must be of type string. Received <what>
 `<what>` follows Node's `determineSpecificType`: `undefined`, `null`,
 `type number (42)`, `an instance of Object`, `function foo`, and so on.
 
+### `require()` resolution
+
+`require()` is the runtime-common core's, the same on iOS and Android. A
+string specifier is handled in this order:
+
+1. `ns:` and `node:` names are builtins: the module's exports object.
+2. A bare name a Node-API addon registered is that addon (see
+   [Node-API](node-api.md)).
+3. An `http(s)` URL throws `NativeScript: require() of URL module is not
+   supported: <id>. Use dynamic import() instead.`
+4. Anything else is resolved to a file with Node's CommonJS algorithm:
+   - `./`, `../`, `.` and `..` join the requiring module's directory; `~/`
+     and `~` name the app root, and `..` never climbs above it; `/x` is a
+     device path.
+   - A package name is looked up in `node_modules` in the requiring module's
+     directory and each of its parents, nearest first, up to the app root's
+     own `node_modules`; then in `app/tns_modules` and
+     `app/tns_modules/tns-core-modules`.
+   - A candidate `X` is tried as a file (`X`, `X.js`, `X.mjs`, `X.json`),
+     then as a directory: its `package.json` `main` (as a file, then as a
+     directory's `index.*`), then `X/index.js`, `X/index.mjs`,
+     `X/index.json`. A specifier ending in `/`, `.` or `..` names a
+     directory only, so `require("./")` is the requiring directory's
+     package. Paths are lexical: `require()` and `import` name a file by the
+     same canonical path, and a file is evaluated once whichever loads it
+     first.
+
+The format follows the extension: `.json` is JSON (any JSON value,
+primitives included; a parse error is the `SyntaxError` `<path>: <message>`),
+`.mjs` is an ES module, and everything else is CommonJS, `.cjs` included. A
+`.js` file with ES module syntax loads as an ES module.
+
+A CommonJS module runs as a function of `exports`, `require`, `module`,
+`__filename` and `__dirname`, with a fresh empty object as `this`. The app's
+`bundle.js` is an ordinary CommonJS module. The module object has `id`,
+`path`, `exports`, `filename`, `loaded`, `paths` and `require`; `id` is the
+canonical path, except `"."` for the main entry. A module that throws leaves
+the require cache, so the next `require()` runs it again; the throw reaches
+the caller as it was thrown.
+
+Nothing found throws an `Error` `Cannot find module '<specifier>' (tried
+<last candidate>)` with `code` `MODULE_NOT_FOUND`; an unreadable
+`package.json` on the way throws `Unable to locate main entry in
+<package.json>: <why>` with `code` `ERR_INVALID_PACKAGE_CONFIG`.
+
+`require.resolve(request)` returns the path `require()` would load (or a
+builtin's name) and throws what it would throw; each of `options.paths` is a
+directory to resolve from instead. `require.resolve.paths(request)` returns
+the directories a package name is looked up in (`null` for a builtin).
+`require.main` is the CommonJS main entry's module object, undefined when
+the main entry is an ES module.
+
 ### `require()` of an ES module
 
 `require()` of an ES module works, under Node's `require(esm)` rule: the graph
@@ -1175,9 +1229,7 @@ require() cannot load ES module '<canonical path>': the module graph contains to
 ```
 
 The refusal never evicts the module: the graph stays instantiated, so the very
-same module still loads through `import()`. The text above is wrapped in
-`require()`'s usual context block, so match it with `toContain`-style
-substring checks rather than full-string equality.
+same module still loads through `import()`.
 
 ### What `require()` of an ES module returns
 
@@ -1567,7 +1619,8 @@ module whose exports are populated from the same per-realm exports object. The
 internal require is a fixed parameter of the builtin function wrapper
 (`exports`, `require`, `module`, `binding`, `primordials`).
 
-A local entry counts as an ES module when its path ends in `.mjs`. The module
+A local entry counts as an ES module when its path ends in `.mjs`, or when it
+is a `.js` file with ES module syntax. The module
 deadline is a single constant (60 seconds) shared by the main entry's load and
 boot hold, a pumping require, an HTTP worker or tooling entry and the pumped
 graph walk; each of these takes one deadline for its walk and its settle

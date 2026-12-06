@@ -285,6 +285,23 @@ code relies on. Transfer is not part of that leniency — a port in a worker
 transfer list is validated exactly as it is everywhere else, since degrading a
 transfer would strand the port's sibling.
 
+## Entry names
+
+A worker's entry name follows Node's `Worker`:
+
+- `./` and `../` names resolve against the calling module's directory and,
+  when nothing is found there, against the app root, which stands in for
+  Node's working directory. A module loaded over `http(s)` resolves them
+  against its URL instead.
+- `~/` names resolve below the app root, `/` names are device paths, and a
+  URL is used as it is.
+- Any other name, a bare one included, throws Node's `TypeError` with `code`
+  `ERR_WORKER_PATH` from the constructor.
+
+Names resolve as `require()` resolves them (`X`, `X.js`, a package's `main`,
+`X/index.js`, …). An entry that is not found is reported through the
+worker's `error` event, not thrown.
+
 ## Worker options
 
 The runtime's `Worker` constructor takes two options of its own, and the
