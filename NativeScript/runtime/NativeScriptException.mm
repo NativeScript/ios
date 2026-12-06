@@ -55,8 +55,9 @@ static std::mutex& PolicyThrowMutex() {
   static std::mutex* mutex = new std::mutex();
   return *mutex;
 }
-static std::unordered_map<v8::Isolate*, NSException * __strong>& PendingPolicyThrows() {
-  static auto* map = new std::unordered_map<v8::Isolate*, NSException * __strong>();
+// Built without ARC: the registry owns a reference to every exception it holds.
+static std::unordered_map<v8::Isolate*, NSException*>& PendingPolicyThrows() {
+  static auto* map = new std::unordered_map<v8::Isolate*, NSException*>();
   return *map;
 }
 
@@ -270,13 +271,19 @@ static void ScheduleDeferredThrow(Isolate* isolate, NSException* e) {
     return;
   }
   // bare entry: runs with no V8 scopes and outside the loop's exception
-  // guard, so the NSException unwinds into the runloop frame
-  loop->PostInternalBare([e]() { @throw e; });
+  // guard, so the NSException unwinds into the runloop frame. The task owns a
+  // reference: `e` is usually autoreleased, and the pool drains before it runs.
+  [e retain];
+  if (!loop->PostInternalBare([e]() { @throw [e autorelease]; })) {
+    [e release];
+  }
 }
 
 void NativeScriptException::DepositPendingPolicyThrow(Isolate* isolate, id exception) {
   std::lock_guard<std::mutex> lock(PolicyThrowMutex());
-  PendingPolicyThrows()[isolate] = (NSException*)exception;  // overwrites any prior entry
+  NSException*& slot = PendingPolicyThrows()[isolate];  // overwrites any prior entry
+  [slot release];
+  slot = [(NSException*)exception retain];
 }
 
 id NativeScriptException::ClaimPendingPolicyThrow(Isolate* isolate) {
@@ -287,7 +294,7 @@ id NativeScriptException::ClaimPendingPolicyThrow(Isolate* isolate) {
   }
   NSException* e = it->second;
   PendingPolicyThrows().erase(it);
-  return e;
+  return [e autorelease];
 }
 
 id NativeScriptException::ClaimPendingPolicyThrowIfEqual(Isolate* isolate, id expected) {
@@ -298,12 +305,16 @@ id NativeScriptException::ClaimPendingPolicyThrowIfEqual(Isolate* isolate, id ex
   }
   NSException* e = it->second;
   PendingPolicyThrows().erase(it);
-  return e;
+  return [e autorelease];
 }
 
 void NativeScriptException::OnIsolateTeardown(Isolate* isolate) {
   std::lock_guard<std::mutex> lock(PolicyThrowMutex());
-  PendingPolicyThrows().erase(isolate);
+  auto it = PendingPolicyThrows().find(isolate);
+  if (it != PendingPolicyThrows().end()) {
+    [it->second release];
+    PendingPolicyThrows().erase(it);
+  }
 }
 
 void NativeScriptException::ReportFatalTail(Isolate* isolate, Local<Value> error,
@@ -482,12 +493,19 @@ void NativeScriptException::ReportFatalTail(Isolate* isolate, Local<Value> error
       if (loop != nullptr) {
         // bare entry: clean, V8-scope-free frame, outside the loop's
         // exception guard
-        loop->PostInternalBare([isolate, fatal]() {
+        // The task holds `fatal` too, so no newer exception can reuse its
+        // address and pass the identity check.
+        [fatal retain];
+        bool posted = loop->PostInternalBare([isolate, fatal]() {
           id e = ClaimPendingPolicyThrowIfEqual(isolate, fatal);
+          [fatal release];
           if (e != nil) {
             @throw e;
           }
         });
+        if (!posted) {
+          [fatal release];
+        }
       }
     } else if (policy != "report") {
       static std::once_flag warnedPolicy;
