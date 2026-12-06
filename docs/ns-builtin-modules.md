@@ -1418,23 +1418,20 @@ be installed ahead of the imports that need it.
 
 **An ES module main entry is supported directly**, top-level await included.
 When the app's `main` resolves to an ES module, the entry is evaluated as a
-module rather than `require()`d, so `import`/`export` are legal there. A local
-entry is given a **short, non-throwing yield**: one brief in-place window in
-which the graph may settle, after which evaluation simply continues on the real
-event loop. Only nestable tasks can run while the entry's frames are on the
-stack, so a top-level await parked on anything else could never settle in
-place; returning instead of throwing is the Node shape. Should the entry's
-evaluation promise still be pending when the yield ends, a **boot backstop**
-holds the process until it settles, **bounded at twice the module deadline**.
+module rather than `require()`d, so `import`/`export` are legal there. Boot
+then **holds the thread**, running the event loop (timers included), until the
+entry's evaluation has settled and no module graph load the entry started is
+still running — an `import()` nobody awaited is not dropped — bounded at the
+module deadline. A CommonJS main entry gets the same hold after it has run.
 
 Three outcomes are fatal, in every build: the entry's evaluation **rejects**,
-the backstop's bound expires with it **still pending**, or execution starts
+the deadline passes with it **still pending**, or execution starts
 **terminating**. Termination outranks the other two — an entry that settles in
 the same slice a terminate lands still reports the terminating fatal, because
 carrying on would run app code on an isolate the engine has been told to stop.
-Each evicts the entry from the module registry before failing — a
-half-evaluated entry must not be reachable by a later import — and then throws
-rather than returning into an app whose entry never ran.
+An entry that failed is evicted from the module registry — a half-evaluated
+entry must not be reachable by a later import — and boot fails rather than
+returning into an app whose entry never ran.
 
 The trade-off: an ES module entry's own **static** imports resolve *before* its
 body runs, so anything that needs `configureLoader` to have run must be reached
@@ -1486,11 +1483,11 @@ Two warnings on that bootstrap, both load-bearing:
 Pick whichever fits the app: the ESM entry is simpler and needs no bootstrap
 file, the CommonJS bootstrap buys unconstrained ordering.
 
-*Platform note (iOS):* an entry whose top-level code reaches
-`UIApplicationMain` before its first `await` needs none of this — evaluation
-never returns, so no deadline ever arms and the app's own runloop services
-whatever is still in flight. The boot backstop only runs when the entry has
-*not* reached `UIApplicationMain`.
+*Platform note (iOS):* the hold ends as soon as the entry has called
+`UIApplicationMain`, which starts once boot returns; the app's own runloop
+then services whatever is still in flight. An entry evaluation still pending
+at that point is reported through the uncaught-error path if it later
+rejects. Android holds until the entry settles.
 
 ## The internal require
 
@@ -1567,12 +1564,11 @@ internal require is a fixed parameter of the builtin function wrapper
 (`exports`, `require`, `module`, `binding`, `primordials`).
 
 A local entry counts as an ES module when its path ends in `.mjs`. The module
-deadline is a single constant (60 seconds) shared by the entry's settle window,
-the pumped graph walk, and — doubled, at 120 seconds — the boot backstop in
-`NativeScript.mm`, so the waits stay ordered: transport timeouts < module
-deadline < boot backstop. The local entry's short yield is one second with
-`return-pending` behavior and no runloop slicing; an HTTP entry instead gets the
-full deadline, throws on expiry, and does slice the runloop, because the tooling
+deadline is a single constant (60 seconds) shared by the main entry's boot
+hold, a pumping require, an HTTP worker or tooling entry and the pumped graph
+walk; transport timeouts stay below it. A local worker or tooling entry is not
+pumped: its evaluation promise comes back at once and the worker's own loop
+settles it. An HTTP one is waited for, throwing on expiry, because the tooling
 driving it needs the rejection reason synchronously.
 
 Module fetches use ephemeral `NSURLSession`s (no persistent cookies or
