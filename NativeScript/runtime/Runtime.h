@@ -50,6 +50,9 @@ class Runtime {
   // (loader::CaptureLoaderConfig) for a worker.
   void Init(
       std::shared_ptr<const nativescript::common::LoaderConfig> loaderConfig);
+  // Boots the app's main entry and returns once it settled or queued
+  // UIApplicationMain (Tasks). A failed boot is fatal: it logs and throws
+  // NativeScriptException.
   void RunMainScript();
   v8::Isolate* GetIsolate();
 
@@ -71,20 +74,15 @@ class Runtime {
     return &stateBag_;
   }
 
-  // Runs `moduleName` as an entry module; throws NativeScriptException on
-  // failure (see ModuleInternal::RunModule).
-  void RunModule(const std::string moduleName);
+  // Runs `moduleName` as a worker's or a tool's entry module (see
+  // ModuleInternal::RunModule). The pending evaluation promise it may return
+  // lives in the caller's HandleScope.
+  v8::MaybeLocal<v8::Promise> RunModule(const std::string moduleName);
 
   void RunScript(const std::string script);
 
   // This isolate's CommonJS loader, or null before Init() has built it.
   ModuleInternal* GetModuleInternal() const { return moduleInternal_.get(); }
-
-  // Polls the main entry's evaluation promise, entering the isolate itself.
-  // kNone for a classic-script entry (it settled synchronously and needs no
-  // boot backstop). Used by the boot handoff to decide whether the process may
-  // fall off main() yet.
-  EntryEvaluationState PollMainEntryEvaluation(std::string* rejectionReason);
 
   // The event loop's termination flag (EventLoop::RequestTermination): set
   // before TerminateExecution, so the pumps bail on the request itself.
@@ -92,11 +90,6 @@ class Runtime {
   bool IsTerminationRequested() const {
     return eventLoop_->TerminationRequested();
   }
-
-  // Drops the main entry's module from the registry, entering the isolate the
-  // same way PollMainEntryEvaluation does. Boot calls it before reporting a
-  // fatal so a half-evaluated entry cannot be handed to a later import.
-  void EvictMainEntry();
 
   static void Initialize();
 

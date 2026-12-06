@@ -398,6 +398,9 @@
 		5C0AA1C00000000000000090 /* CommonJsModule.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000080 /* CommonJsModule.cpp */; };
 		5C0AA1C00000000000000091 /* NsModuleBinding.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000081 /* NsModuleBinding.cpp */; };
 		5C0AA1C00000000000000092 /* RequireEsm.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000082 /* RequireEsm.cpp */; };
+		5C0AA1C00000000000000093 /* Boot.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000083 /* Boot.cpp */; };
+		5C0AA1C00000000000000094 /* Evaluate.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000084 /* Evaluate.cpp */; };
+		5C0AA1C00000000000000095 /* EvaluationPolicy.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000085 /* EvaluationPolicy.cpp */; };
 		5C0AA1C00000000000000031 /* RuntimeCommonPlatform.mm in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000030 /* RuntimeCommonPlatform.mm */; };
 		5C0AA1C00000000000000007 /* libRuntimeCommon.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000003 /* libRuntimeCommon.a */; };
 /* End PBXBuildFile section */
@@ -1006,6 +1009,9 @@
 		5C0AA1C00000000000000080 /* CommonJsModule.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = CommonJsModule.cpp; path = src/loader/CommonJsModule.cpp; sourceTree = "<group>"; };
 		5C0AA1C00000000000000081 /* NsModuleBinding.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = NsModuleBinding.cpp; path = src/loader/NsModuleBinding.cpp; sourceTree = "<group>"; };
 		5C0AA1C00000000000000082 /* RequireEsm.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = RequireEsm.cpp; path = src/loader/RequireEsm.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000083 /* Boot.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = Boot.cpp; path = src/loader/Boot.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000084 /* Evaluate.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = Evaluate.cpp; path = src/loader/Evaluate.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000085 /* EvaluationPolicy.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = EvaluationPolicy.cpp; path = src/loader/EvaluationPolicy.cpp; sourceTree = "<group>"; };
 		5C0AA1C00000000000000030 /* RuntimeCommonPlatform.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = RuntimeCommonPlatform.mm; sourceTree = "<group>"; };
 		5C0AA1C00000000000000003 /* libRuntimeCommon.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libRuntimeCommon.a; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -1859,6 +1865,9 @@
 				5C0AA1C00000000000000080 /* CommonJsModule.cpp */,
 				5C0AA1C00000000000000081 /* NsModuleBinding.cpp */,
 				5C0AA1C00000000000000082 /* RequireEsm.cpp */,
+				5C0AA1C00000000000000083 /* Boot.cpp */,
+				5C0AA1C00000000000000084 /* Evaluate.cpp */,
+				5C0AA1C00000000000000085 /* EvaluationPolicy.cpp */,
 			);
 			path = "runtime-common";
 			sourceTree = "<group>";
@@ -2798,6 +2807,9 @@
 				5C0AA1C00000000000000090 /* CommonJsModule.cpp in Sources */,
 				5C0AA1C00000000000000091 /* NsModuleBinding.cpp in Sources */,
 				5C0AA1C00000000000000092 /* RequireEsm.cpp in Sources */,
+				5C0AA1C00000000000000093 /* Boot.cpp in Sources */,
+				5C0AA1C00000000000000094 /* Evaluate.cpp in Sources */,
+				5C0AA1C00000000000000095 /* EvaluationPolicy.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

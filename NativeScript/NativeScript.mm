@@ -4,10 +4,6 @@
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include "inspector/JsV8InspectorClient.h"
-#include "ns/Deadline.h"
-#include "ns/Loop.h"
-#include "ns/loader/GraphLoad.h"
-#include "runtime/Caches.h"
 #include "runtime/Console.h"
 #include "runtime/Helpers.h"
 #include "runtime/ModuleInternal.h"
@@ -132,108 +128,10 @@ static void DestroyMainRuntime() {
 - (void)runMainApplication {
   runtime_->RunMainScript();
 
+  // Outside the Locker: for a UI app this calls UIApplicationMain, which never
+  // returns.
   CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true);
   tns::Tasks::Drain();
-
-  // Async boot handoff. For UI apps Tasks::Drain() invokes UIApplicationMain
-  // and never returns — the app's main runloop services whatever is still in
-  // flight. When Drain returns, the entry has not reached UIApplicationMain,
-  // so pump a manual runloop until boot actually finishes, Node-like. A
-  // completion may itself register the UIApplicationMain task, so drain after
-  // each slice; if that drain calls UIApplicationMain it takes over and never
-  // returns.
-  //
-  // Two independent things can leave boot unfinished, and BOTH must hold the
-  // pump: an in-flight module-graph load, and an entry whose own evaluation
-  // promise is still pending — a top-level await parked on anything at all
-  // (a nested import() that does its own async work, a native init that will
-  // call UIApplicationMain later). Gating on graph work alone let the second
-  // case reach counter == 0 and fall off the end of main().
-  std::string entryRejectionReason;
-  bool entryPending = runtime_->PollMainEntryEvaluation(&entryRejectionReason) ==
-                      tns::EntryEvaluationState::kPending;
-  bool entryRejected = false;
-
-  if (entryPending || nativescript::common::loader::HasPendingGraphWork()) {
-    using nativescript::common::Deadline;
-    using nativescript::common::PumpMode;
-    using nativescript::common::PumpResult;
-    // Short, so a completion that registers the UIApplicationMain task gets to
-    // the Drain below promptly.
-    constexpr double kSliceSeconds = 0.01;
-
-    const Deadline deadline =
-        nativescript::common::DeadlineAfterSeconds(2 * tns::kModuleEvaluateDeadlineSeconds);
-    Isolate* isolate = runtime_->GetIsolate();
-    std::shared_ptr<tns::EventLoop> eventLoop = runtime_->GetEventLoop();
-    bool terminated = false;
-    for (;;) {
-      PumpResult result;
-      {
-        v8::Locker locker(isolate);
-        Isolate::Scope isolate_scope(isolate);
-        HandleScope handle_scope(isolate);
-        Context::Scope context_scope(Caches::Get(isolate)->GetContext());
-        Deadline slice = nativescript::common::DeadlineAfterSeconds(kSliceSeconds);
-        if (deadline.has_value() && slice.has_value() && *deadline < *slice) {
-          slice = deadline;
-        }
-        result = eventLoop->PumpUntil(
-            slice,
-            [&]() {
-              return !(entryPending || nativescript::common::loader::HasPendingGraphWork());
-            },
-            PumpMode::kPlatformWork);
-      }
-      if (result == PumpResult::kTerminated) {
-        // Outranks an entry that settled in the same slice: boot must report
-        // the terminating fatal rather than take the normal exit and carry on
-        // into an app on a stopping isolate. Nothing pending can complete now.
-        terminated = true;
-        break;
-      }
-      if (result == PumpResult::kSettled || nativescript::common::DeadlinePassed(deadline)) {
-        break;
-      }
-      // Outside every scope above: it may call UIApplicationMain and never
-      // return, and nothing held here may outlive that.
-      tns::Tasks::Drain();
-
-      if (entryPending) {
-        tns::EntryEvaluationState state = runtime_->PollMainEntryEvaluation(&entryRejectionReason);
-        // Once it settles, stop probing for good.
-        entryPending = state == tns::EntryEvaluationState::kPending;
-        if (state == tns::EntryEvaluationState::kRejected) {
-          entryRejected = true;
-          break;
-        }
-      }
-    }
-    tns::Tasks::Drain();
-
-    // A settled entry that never called UIApplicationMain is a script-style app
-    // finishing normally. The failures below are fatal in every build: each one
-    // evicts the entry first, so nothing can later import the half-evaluated
-    // module the failure left behind, and then throws rather than logging and
-    // returning into an app whose entry never ran.
-    std::string fatal;
-    if (terminated) {
-      fatal = "boot ended with execution terminating before the main entry settled";
-    } else if (entryRejected) {
-      fatal = "the main entry module's evaluation rejected during boot: " + entryRejectionReason;
-    } else if (entryPending) {
-      char within[64];
-      snprintf(within, sizeof(within), "%.0fs", 2 * tns::kModuleEvaluateDeadlineSeconds);
-      fatal = std::string("main entry never settled and UIApplicationMain was never reached "
-                          "within ") +
-              within;
-    }
-    if (!fatal.empty()) {
-      runtime_->EvictMainEntry();
-      Log(@"Fatal: %s", fatal.c_str());
-      throw tns::NativeScriptException("Fatal: " + fatal);
-    }
-  }
 }
 
 - (bool)liveSync {

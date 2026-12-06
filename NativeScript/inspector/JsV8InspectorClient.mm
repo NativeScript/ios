@@ -1511,6 +1511,18 @@ void JsV8InspectorClient::PauseBeforeApp() {
   }
 }
 
+// Inspector modules are optional tooling: a top-level await that rejects
+// after registerModules returned is logged, like a failure before it.
+static void InspectorModulesRejected(const FunctionCallbackInfo<Value>& info) {
+  Isolate* isolate = info.GetIsolate();
+  if (isolate->IsExecutionTerminating()) {
+    return;
+  }
+  TryCatch tc(isolate);
+  std::string reason = info.Length() > 0 ? tns::ToString(isolate, info[0]) : std::string();
+  Log(@"Inspector modules failed to load: %s", reason.c_str());
+}
+
 void JsV8InspectorClient::registerModules() {
   Isolate* isolate = isolate_;
   Local<Context> context = isolate->GetEnteredOrMicrotaskContext();
@@ -1557,7 +1569,12 @@ void JsV8InspectorClient::registerModules() {
     }
 
     try {
-      runtime_->RunModule(modulePath);
+      Local<Promise> pendingEntry;
+      Local<v8::Function> onRejected;
+      if (runtime_->RunModule(modulePath).ToLocal(&pendingEntry) &&
+          v8::Function::New(context, InspectorModulesRejected).ToLocal(&onRejected)) {
+        std::ignore = pendingEntry->Catch(context, onRejected);
+      }
     } catch (tns::NativeScriptException& ex) {
       // Inspector modules are optional tooling; a failure must not take the
       // app down, but it must be visible.

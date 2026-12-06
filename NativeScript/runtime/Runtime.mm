@@ -26,10 +26,12 @@
 #include "SpinLock.h"
 #include "StructuredClone.h"
 #include "TSHelpers.h"
+#include "Tasks.h"
 #include "WeakRef.h"
 #include "Worker.h"
 #include "generated/Version.h"
 #include "ns/JsError.h"
+#include "ns/loader/Boot.h"
 #include "ns/loader/CodeCacheQueue.h"
 #include "ns/loader/LoaderState.h"
 #include "ns/loader/ModuleImport.h"
@@ -39,6 +41,7 @@
 
 #include <TargetConditionals.h>
 #include <mutex>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 #if TARGET_OS_MACCATALYST
@@ -458,70 +461,93 @@ void Runtime::Init(std::shared_ptr<const nativescript::common::LoaderConfig> loa
   this->napiEnv_ = NapiEnv::Create(context);
 }
 
+namespace loader = nativescript::common::loader;
+
+// The text a boot failure is logged and thrown with: the JsError's message,
+// and the stack of the value it carries when that is an error with one.
+static std::string BootFailureText(Isolate* isolate, Local<Context> context,
+                                   const nativescript::common::JsError& error) {
+  std::string text = error.what();
+  Local<Value> value = error.ToV8(isolate);
+  if (value.IsEmpty() || !value->IsObject()) {
+    return text;
+  }
+  TryCatch tc(isolate);
+  Local<Value> stack;
+  if (value.As<Object>()->Get(context, tns::ToV8String(isolate, "stack")).ToLocal(&stack) &&
+      stack->IsString()) {
+    text += "\n" + tns::ToString(isolate, stack);
+  }
+  return text;
+}
+
+// The rejection handler of a main entry still pending when boot handed off to
+// UIApplicationMain. It runs as a microtask under the UI run loop, so it
+// reports through the uncaught-error path and never throws C++ through V8.
+static void OnMainEntryRejectedAfterHandOff(const FunctionCallbackInfo<Value>& info) {
+  Isolate* isolate = info.GetIsolate();
+  if (isolate->IsExecutionTerminating()) {
+    return;
+  }
+  Local<Value> reason = info.Length() > 0 ? info[0] : Local<Value>(v8::Undefined(isolate));
+  try {
+    NativeScriptException::ReportToJsHandlersAndLog(
+        isolate, reason, Local<v8::Message>(), "",
+        "The main entry module's evaluation rejected after UIApplicationMain started:");
+  } catch (...) {
+    Log(@"Fatal: the main entry module's evaluation rejected after UIApplicationMain started, "
+        @"and reporting it failed");
+  }
+}
+
 void Runtime::RunMainScript() {
   Isolate* isolate = this->GetIsolate();
   v8::Locker locker(isolate);
   Isolate::Scope isolate_scope(isolate);
   HandleScope handle_scope(isolate);
+  Local<Context> context = Caches::Get(isolate)->GetContext();
+  Context::Scope context_scope(context);
+
+  // Boot hands off as soon as the entry queued UIApplicationMain, whose run
+  // loop then settles the entry. A null handOff holds until it settles.
+  loader::BootOptions options;
+  options.handOff = [] { return !Tasks::Empty(); };
+
+  std::string failure;
   try {
-    this->moduleInternal_->RunModule(isolate, "./");
+    loader::BootResult result = this->moduleInternal_->RunMainModule(isolate, options);
+    Local<v8::Function> onRejected;
+    if (!result.pendingEntry.IsEmpty() &&
+        v8::Function::New(context, OnMainEntryRejectedAfterHandOff).ToLocal(&onRejected)) {
+      std::ignore = result.pendingEntry->Catch(context, onRejected);
+    }
+    return;
   } catch (NativeScriptException& ex) {
-    // A failed entry module is fatal in every build — an app whose main
-    // module did not run has no defined state to continue in. Log the cause
-    // before unwinding so it survives even if the terminate handler doesn't
-    // print exception details.
+    // An app whose main module did not run has no defined state to continue
+    // in. Logged before unwinding, in case the terminate handler prints
+    // nothing.
     Log(@"Fatal: the main module failed to run: %s", ex.getMessage().c_str());
     throw;
   } catch (nativescript::common::JsError& ex) {
-    Log(@"Fatal: the main module failed to run: %s", ex.what());
-    throw;
+    failure = BootFailureText(isolate, context, ex);
   } catch (nativescript::common::Terminated& ex) {
-    Log(@"Fatal: the main module failed to run: %s", ex.what());
-    throw;
+    failure = ex.what();
   }
+  // Thrown as NativeScriptException so nothing holding a V8 handle unwinds
+  // past the Locker.
+  Log(@"Fatal: the main module failed to run: %s", failure.c_str());
+  throw NativeScriptException("Fatal: the main module failed to run: " + failure);
 }
 
-void Runtime::RunModule(const std::string moduleName) {
+MaybeLocal<Promise> Runtime::RunModule(const std::string moduleName) {
   Isolate* isolate = this->GetIsolate();
   Isolate::Scope isolate_scope(isolate);
-  HandleScope handle_scope(isolate);
-  this->moduleInternal_->RunModule(isolate, moduleName);
-}
-
-EntryEvaluationState Runtime::PollMainEntryEvaluation(std::string* rejectionReason) {
-  Isolate* isolate = this->GetIsolate();
-  if (isolate == nullptr || this->moduleInternal_ == nullptr) {
-    return EntryEvaluationState::kNone;
+  EscapableHandleScope handle_scope(isolate);
+  Local<Promise> pendingEntry;
+  if (!this->moduleInternal_->RunModule(isolate, moduleName).ToLocal(&pendingEntry)) {
+    return MaybeLocal<Promise>();
   }
-  v8::Locker locker(isolate);
-  Isolate::Scope isolate_scope(isolate);
-  HandleScope handle_scope(isolate);
-  Local<Context> context = Caches::Get(isolate)->GetContext();
-  if (context.IsEmpty()) {
-    return EntryEvaluationState::kNone;
-  }
-  Context::Scope context_scope(context);
-
-  // RunMainScript launches "./"; the promise lives under the resolved path.
-  const std::string entryPath = ResolveMainEntryFromPackageJson(RuntimeConfig.ApplicationPath);
-  return ModuleInternal::PollEntryEvaluation(isolate, entryPath, rejectionReason);
-}
-
-void Runtime::EvictMainEntry() {
-  Isolate* isolate = this->GetIsolate();
-  if (isolate == nullptr || this->moduleInternal_ == nullptr) {
-    return;
-  }
-  v8::Locker locker(isolate);
-  Isolate::Scope isolate_scope(isolate);
-  HandleScope handle_scope(isolate);
-  Local<Context> context = Caches::Get(isolate)->GetContext();
-  if (context.IsEmpty()) {
-    return;
-  }
-  Context::Scope context_scope(context);
-  nativescript::common::loader::RemoveModuleFromRegistry(
-      isolate, ResolveMainEntryFromPackageJson(RuntimeConfig.ApplicationPath));
+  return handle_scope.Escape(pendingEntry);
 }
 
 void Runtime::RunScript(const std::string script) {

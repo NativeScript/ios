@@ -8,9 +8,7 @@
 #include <string>
 #include "BuiltinLoader.h"
 #include "Caches.h"
-#include "EventLoop.h"
 #include "Helpers.h"
-#include "HttpLoader.h"
 #include "ModuleUrl.h"
 #include "NativeScriptException.h"
 #include "NsBuiltinModules.h"
@@ -18,27 +16,17 @@
 #include "RuntimeConfig.h"
 #include "napi/NapiModules.h"
 #include "ns/JsError.h"
+#include "ns/loader/Boot.h"
+#include "ns/loader/Evaluate.h"
 #include "ns/loader/FileCompile.h"
-#include "ns/loader/GraphLoad.h"
 #include "ns/loader/LoaderState.h"
-#include "ns/loader/ModuleImport.h"
-#include "ns/loader/ModuleRegistry.h"
-#include "ns/loader/RequireEsm.h"
 #include "ns/loader/Transitional.h"
 
 using namespace v8;
-using nativescript::common::PumpMode;
-using nativescript::common::PumpResult;
 
 namespace tns {
 
 namespace loader = nativescript::common::loader;
-
-// Helper function to check if a file path is an ES module (.mjs) but not a source map (.mjs.map)
-bool IsESModule(const std::string& path) {
-  return path.size() >= 4 && path.compare(path.size() - 4, 4, ".mjs") == 0 &&
-         !(path.size() >= 8 && path.compare(path.size() - 8, 8, ".mjs.map") == 0);
-}
 
 // A package-style specifier: neither a path nor a scheme, so it may be claimed
 // by a registry rather than resolved on disk.
@@ -49,60 +37,6 @@ static bool IsBareSpecifier(const std::string& specifier) {
   }
 
   return specifier.find(':') == std::string::npos;
-}
-
-// How an entry module's graph settles. For local modules the bound is a yield,
-// not a timeout: only nestable V8 tasks can run while these JS frames are on
-// the stack, so a TLA parked on a non-nestable foreground task can never settle
-// in-pump — give it one short window, then return and let the real event loop
-// finish it after the turn (the Node shape; EventLoopTests pins this). HTTP
-// entries must settle in-pump — the dev client needs the rejection reason
-// synchronously — so they get the full deadline and the runloop slices their
-// transport needs.
-static ModuleEvaluationOptions BootEntryEvaluationOptions(bool isHttpModule) {
-  ModuleEvaluationOptions options;
-  options.policy = ModuleEvaluationPolicy::kSyncPumping;
-  options.deadlineSeconds = isHttpModule ? kModuleEvaluateDeadlineSeconds : 1.0;
-  options.timeoutBehavior = isHttpModule ? ModuleEvaluationOptions::TimeoutBehavior::kThrow
-                                         : ModuleEvaluationOptions::TimeoutBehavior::kReturnPending;
-  options.pumpRunLoop = isHttpModule;
-  return options;
-}
-
-// How a graph reached through require() settles. A pumping require must settle
-// or throw — handing back a half-initialized namespace is what the strict
-// policy exists to prevent — so it gets the full deadline. It never slices the
-// Cocoa runloop: outside boot the loop belongs to the app, and re-entering
-// arbitrary runloop sources from the middle of a require would run UI callbacks
-// underneath JS frames.
-static ModuleEvaluationOptions RequireEvaluationOptions(ModuleEvaluationPolicy policy) {
-  ModuleEvaluationOptions options;
-  options.policy = policy;
-  if (policy == ModuleEvaluationPolicy::kSyncPumping) {
-    options.deadlineSeconds = kModuleEvaluateDeadlineSeconds;
-    options.timeoutBehavior = ModuleEvaluationOptions::TimeoutBehavior::kThrow;
-    options.pumpRunLoop = false;
-  }
-  return options;
-}
-
-static bool IsHttpModulePath(const std::string& path) {
-  return !NormalizeHttpModuleUrl(path).empty();
-}
-
-static std::string CanonicalizeModulePath(Isolate* isolate, const std::string& path) {
-  const std::string url = NormalizeHttpModuleUrl(path);
-  if (!url.empty()) {
-    return CanonicalizeNormalizedHttpUrlKey(url);
-  }
-
-  return CanonicalFilePath(path, loader::LoaderConfigFor(isolate));
-}
-
-// No module may be loaded or looked up once the runtime has begun tearing the
-// isolate down.
-static bool IsModuleLoaderClosed(Isolate* isolate) {
-  return Caches::IsTearingDown(isolate) || loader::IsClosing(isolate);
 }
 
 // Helper function to resolve main entry from package.json with proper extension handling
@@ -170,7 +104,8 @@ ModuleInternal::ModuleInternal(Local<Context> context) {
   std::string globalRequirePath = "/app";
 
   Local<v8::Function> globalRequire = GetRequireFunction(
-      isolate, globalRequirePath, RequireEvaluationOptions(ModuleEvaluationPolicy::kSyncStrict));
+      isolate, globalRequirePath,
+      loader::ModuleEvaluationOptions::Require(loader::ModuleEvaluationPolicy::kSyncStrict));
   bool success =
       global->Set(context, tns::ToV8String(isolate, "require"), globalRequire).FromMaybe(false);
   if (!success) {
@@ -178,91 +113,51 @@ ModuleInternal::ModuleInternal(Local<Context> context) {
   }
 }
 
-void ModuleInternal::RunModule(Isolate* isolate, std::string path) {
-  // The app entry arrives as "./"; resolve it before deciding how to run it so
-  // an ES module entry takes the module path instead of being require()d. A
-  // required entry would evaluate under the strict policy, which refuses a
-  // top-level-await graph outright — so this is what makes `import`/`export`,
-  // and a TLA entry, legal in an app's main module. Resolved with the same
-  // function the boot backstop's probe uses, so the evaluated module and the
-  // probe agree on the registry key. A CommonJS entry keeps "./" and the
-  // global-require route it has always taken.
-  if (path == "./") {
-    std::string mainEntry = ResolveMainEntryFromPackageJson(RuntimeConfig.ApplicationPath);
-    if (IsESModule(mainEntry) || IsHttpModulePath(mainEntry)) {
-      path = mainEntry;
+// ES module and CommonJS shims read global.__dirname.
+static void DefineGlobalDirname(Isolate* isolate, Local<Context> context) {
+  Local<Object> globalObject = context->Global();
+  Local<Value> dirVal;
+  bool hasDir = globalObject->Get(context, ToV8String(isolate, "__dirname")).ToLocal(&dirVal);
+  if (!hasDir || dirVal->IsUndefined()) {
+    bool setDir = globalObject
+                      ->Set(context, ToV8String(isolate, "__dirname"),
+                            ToV8String(isolate, RuntimeConfig.ApplicationPath))
+                      .FromMaybe(false);
+    if (!setDir) {
+      Log(@"Warning: Failed to set __dirname on global object");
     }
   }
+}
 
+loader::BootResult ModuleInternal::RunMainModule(Isolate* isolate,
+                                                 const loader::BootOptions& options) {
+  Local<Context> context = Caches::Get(isolate)->GetContext();
+  Context::Scope context_scope(context);
+  DefineGlobalDirname(isolate, context);
+  const std::string mainEntry = ResolveMainEntryFromPackageJson(RuntimeConfig.ApplicationPath);
+  if (loader::IsEsModuleEntry(mainEntry)) {
+    return loader::RunMainEntry(context, mainEntry, options);
+  }
+  // A CommonJS entry keeps "./" and the global require's resolution of it.
+  RunModule(isolate, "./");
+  loader::BootResult result;
+  result.outcome = loader::HoldBoot(context, options);
+  return result;
+}
+
+MaybeLocal<Promise> ModuleInternal::RunModule(Isolate* isolate, std::string path) {
   std::shared_ptr<Caches> cache = Caches::Get(isolate);
   Local<Context> context = cache->GetContext();
-  // The ES module branch compiles and links against isolate->GetCurrentContext(),
-  // and a caller that enters the isolate through a fresh Isolate::Scope
-  // (RunMainScript) has no current context: the one Runtime::Init entered was
-  // popped with Init's own scope. The require branch never needed this because
-  // Function::Call enters the context it is handed.
+  // A caller that enters the isolate through a fresh Isolate::Scope has no
+  // current context, and the ES module branch needs one.
   Context::Scope context_scope(context);
   Local<Object> globalObject = context->Global();
-  bool isHttpModule = IsHttpModulePath(path);
-  // Ensure global.__dirname is defined so ESM/CommonJS shims relying on it work.
-  {
-    Local<Value> dirVal;
-    bool hasDir = globalObject->Get(context, ToV8String(isolate, "__dirname")).ToLocal(&dirVal);
-    if (!hasDir || dirVal->IsUndefined()) {
-      bool setDir = globalObject
-                        ->Set(context, ToV8String(isolate, "__dirname"),
-                              ToV8String(isolate, RuntimeConfig.ApplicationPath))
-                        .FromMaybe(false);
-      if (!setDir) {
-        Log(@"Warning: Failed to set __dirname on global object");
-      }
-    }
+  DefineGlobalDirname(isolate, context);
+
+  if (loader::IsEsModuleEntry(path)) {
+    return loader::RunEsModuleEntry(context, path);
   }
 
-  // ES module fast path
-  if (IsESModule(path) || isHttpModule) {
-    Local<Value> moduleNamespace;
-    if (isHttpModule) {
-      TNS_DEBUG(Esm, "run-module http-esm begin %s", NormalizeHttpModuleUrl(path).c_str());
-    }
-    try {
-      // The entry runs before this thread's event loop does, so its graph can
-      // only make progress from the pump inside LoadESModule.
-      moduleNamespace =
-          ModuleInternal::LoadESModule(isolate, path, BootEntryEvaluationOptions(isHttpModule));
-    } catch (const NativeScriptException& ex) {
-      Runtime* runtime = Runtime::GetRuntime(isolate);
-      bool terminating = isolate->IsExecutionTerminating() ||
-                         (runtime != nullptr && runtime->IsTerminationRequested());
-      if (RuntimeConfig.IsDebug && !terminating) {
-        Log(@"***** JavaScript exception occurred *****");
-        Log(@"Error loading ES module: %s", path.c_str());
-        Log(@"Exception: %s", ex.getMessage().c_str());
-      }
-      throw;
-    } catch (const nativescript::common::JsError& ex) {
-      if (RuntimeConfig.IsDebug) {
-        Log(@"***** JavaScript exception occurred *****");
-        Log(@"Error loading ES module: %s", path.c_str());
-        Log(@"Exception: %s", ex.what());
-      }
-      throw;
-    }
-    if (moduleNamespace.IsEmpty()) {
-      // `LoadESModule` returned an empty value without throwing. Provide a
-      // directional hint; this is the only case with no actual reason text.
-      throw NativeScriptException(
-          std::string("ES module returned empty namespace for ") + path +
-          " — likely a top-level await that never settled; check the device "
-          "console for the matching [esm][evaluate][promise-timeout] entry.");
-    }
-    if (isHttpModule) {
-      TNS_DEBUG(Esm, "run-module http-esm ok %s", NormalizeHttpModuleUrl(path).c_str());
-    }
-    return;
-  }
-
-  // For CommonJS modules (.js), use the traditional require() approach
   Local<Value> requireObj;
   bool success = globalObject->Get(context, ToV8String(isolate, "require")).ToLocal(&requireObj);
   if (!success || !requireObj->IsFunction()) {
@@ -278,8 +173,8 @@ void ModuleInternal::RunModule(Isolate* isolate, std::string path) {
   if (!success || tc.HasCaught()) {
     // A termination is caught like an exception but carries no error value;
     // naming it as the failure keeps it from being reported as one. All three
-    // signals, as in the settle pump: a native frame between here and the
-    // interrupted JS may have swallowed the sentinel on its way out.
+    // signals: a native frame between here and the interrupted JS may have
+    // swallowed the sentinel on its way out.
     Runtime* runtime = Runtime::GetRuntime(isolate);
     if (tc.HasTerminated() || isolate->IsExecutionTerminating() ||
         (runtime != nullptr && runtime->IsTerminationRequested())) {
@@ -301,6 +196,7 @@ void ModuleInternal::RunModule(Isolate* isolate, std::string path) {
     }
     throw NativeScriptException(std::string("require() failed for module ") + path);
   }
+  return MaybeLocal<Promise>();
 }
 
 void ModuleInternal::CreateRequireCallback(const FunctionCallbackInfo<Value>& info) {
@@ -321,8 +217,9 @@ void ModuleInternal::CreateRequireCallback(const FunctionCallbackInfo<Value>& in
 
   std::string dirName = tns::ToString(isolate, info[0].As<v8::String>());
   const bool pumping = info.Length() > 1 && info[1]->BooleanValue(isolate);
-  ModuleEvaluationOptions options = RequireEvaluationOptions(
-      pumping ? ModuleEvaluationPolicy::kSyncPumping : ModuleEvaluationPolicy::kSyncStrict);
+  loader::ModuleEvaluationOptions options = loader::ModuleEvaluationOptions::Require(
+      pumping ? loader::ModuleEvaluationPolicy::kSyncPumping
+              : loader::ModuleEvaluationPolicy::kSyncStrict);
 
   // ns-module.js validates these at mint time and passes undefined for
   // anything the caller left out, so each present value simply overrides its
@@ -340,12 +237,13 @@ void ModuleInternal::CreateRequireCallback(const FunctionCallbackInfo<Value>& in
     options.deadlineSeconds = deadlineSeconds;
   }
   if (info.Length() > 3 && info[3]->IsBoolean()) {
-    options.timeoutBehavior = info[3]->BooleanValue(isolate)
-                                  ? ModuleEvaluationOptions::TimeoutBehavior::kThrow
-                                  : ModuleEvaluationOptions::TimeoutBehavior::kReturnPending;
+    options.timeoutBehavior =
+        info[3]->BooleanValue(isolate)
+            ? loader::ModuleEvaluationOptions::TimeoutBehavior::kThrow
+            : loader::ModuleEvaluationOptions::TimeoutBehavior::kReturnPending;
   }
   if (info.Length() > 4 && info[4]->IsBoolean()) {
-    options.pumpRunLoop = info[4]->BooleanValue(isolate);
+    options.pumpPlatformWork = info[4]->BooleanValue(isolate);
   }
 
   info.GetReturnValue().Set(moduleInternal->GetRequireFunction(isolate, dirName, options));
@@ -362,8 +260,8 @@ bool ModuleInternal::InstallCreateRequireBinding(Local<Context> context, Local<O
       .FromMaybe(false);
 }
 
-Local<v8::Function> ModuleInternal::GetRequireFunction(Isolate* isolate, const std::string& dirName,
-                                                       const ModuleEvaluationOptions& options) {
+Local<v8::Function> ModuleInternal::GetRequireFunction(
+    Isolate* isolate, const std::string& dirName, const loader::ModuleEvaluationOptions& options) {
   Local<v8::Function> requireFuncFactory = requireFactoryFunction_->Get(isolate);
   Local<Context> context = isolate->GetCurrentContext();
   Local<v8::Function> requireInternalFunc = this->requireFunction_->Get(isolate);
@@ -372,9 +270,9 @@ Local<v8::Function> ModuleInternal::GetRequireFunction(Isolate* isolate, const s
       tns::ToV8String(isolate, dirName.c_str()),
       Integer::New(isolate, static_cast<int>(options.policy)),
       v8::Number::New(isolate, options.deadlineSeconds),
-      v8::Boolean::New(isolate,
-                       options.timeoutBehavior == ModuleEvaluationOptions::TimeoutBehavior::kThrow),
-      v8::Boolean::New(isolate, options.pumpRunLoop)};
+      v8::Boolean::New(isolate, options.timeoutBehavior ==
+                                    loader::ModuleEvaluationOptions::TimeoutBehavior::kThrow),
+      v8::Boolean::New(isolate, options.pumpPlatformWork)};
 
   Local<Value> result;
   Local<Object> thiz = Object::New(isolate);
@@ -526,22 +424,25 @@ void ModuleInternal::RequireCallback(const FunctionCallbackInfo<Value>& info) {
     callingModuleDirName = tns::ToString(isolate, info[1].As<v8::String>());
     // The require factory forwards the options its require was minted with;
     // an absent policy is the strict default every ordinary require uses.
-    ModuleEvaluationPolicy policy = ModuleEvaluationPolicy::kSyncStrict;
+    loader::ModuleEvaluationPolicy policy = loader::ModuleEvaluationPolicy::kSyncStrict;
     if (info.Length() > 2 && info[2]->IsInt32() &&
-        info[2].As<Int32>()->Value() == static_cast<int>(ModuleEvaluationPolicy::kSyncPumping)) {
-      policy = ModuleEvaluationPolicy::kSyncPumping;
+        info[2].As<Int32>()->Value() ==
+            static_cast<int>(loader::ModuleEvaluationPolicy::kSyncPumping)) {
+      policy = loader::ModuleEvaluationPolicy::kSyncPumping;
     }
-    ModuleEvaluationOptions evaluationOptions = RequireEvaluationOptions(policy);
+    loader::ModuleEvaluationOptions evaluationOptions =
+        loader::ModuleEvaluationOptions::Require(policy);
     if (info.Length() > 3 && info[3]->IsNumber()) {
       evaluationOptions.deadlineSeconds = info[3].As<v8::Number>()->Value();
     }
     if (info.Length() > 4 && info[4]->IsBoolean()) {
       evaluationOptions.timeoutBehavior =
-          info[4]->BooleanValue(isolate) ? ModuleEvaluationOptions::TimeoutBehavior::kThrow
-                                         : ModuleEvaluationOptions::TimeoutBehavior::kReturnPending;
+          info[4]->BooleanValue(isolate)
+              ? loader::ModuleEvaluationOptions::TimeoutBehavior::kThrow
+              : loader::ModuleEvaluationOptions::TimeoutBehavior::kReturnPending;
     }
     if (info.Length() > 5 && info[5]->IsBoolean()) {
-      evaluationOptions.pumpRunLoop = info[5]->BooleanValue(isolate);
+      evaluationOptions.pumpPlatformWork = info[5]->BooleanValue(isolate);
     }
 
     // Expand shortened paths back to full paths for file resolution
@@ -639,7 +540,7 @@ void ModuleInternal::RequireCallback(const FunctionCallbackInfo<Value>& info) {
 
 Local<Object> ModuleInternal::LoadImpl(Isolate* isolate, const std::string& moduleName,
                                        const std::string& baseDir, bool& isData,
-                                       const ModuleEvaluationOptions& options) {
+                                       const loader::ModuleEvaluationOptions& options) {
   // The specifier goes into the key verbatim. Stripping its extension made
   // './config.js' and './config.json' the same key, so whichever loaded first
   // answered for both. Specifier spellings that differ but resolve to one file
@@ -696,71 +597,9 @@ Local<Object> ModuleInternal::LoadImpl(Isolate* isolate, const std::string& modu
   return moduleObj;
 }
 
-static bool NamespaceHasOwn(Isolate* isolate, Local<Context> context, Local<Object> ns,
-                            const char* name) {
-  return ns->HasOwnProperty(context, tns::ToV8String(isolate, name)).FromMaybe(false);
-}
-
-// The live compiled module behind a registry key, or empty.
-static Local<Module> RegisteredModuleForPath(Isolate* isolate, const std::string& canonicalPath) {
-  if (IsModuleLoaderClosed(isolate)) {
-    return Local<Module>();
-  }
-  return loader::FindRegisteredModule(isolate, canonicalPath);
-}
-
-// What `require()` of an ES module hands back, per Node's
-// populateCJSExportsFromESM: an explicit `module.exports` export wins outright;
-// a namespace with no default export, or one that already declares
-// __esModule, passes through untouched; everything else gets the facade so
-// transpiled consumers reading `_mod.__esModule ? _mod.default : _mod` find the
-// default. Export names are arbitrary strings, hence the own-property probes.
-static Local<Value> RequireExportsForNamespace(Isolate* isolate, Local<Context> context,
-                                               Local<Object> ns, const std::string& canonicalPath) {
-  TryCatch tc(isolate);
-
-  if (NamespaceHasOwn(isolate, context, ns, "module.exports")) {
-    Local<Value> moduleExports;
-    if (!ns->Get(context, tns::ToV8String(isolate, "module.exports")).ToLocal(&moduleExports)) {
-      throw NativeScriptException(isolate, tc,
-                                  "Cannot read the 'module.exports' export of " + canonicalPath);
-    }
-    return moduleExports;
-  }
-
-  bool hasDefault = NamespaceHasOwn(isolate, context, ns, "default");
-  bool hasEsModuleMarker = NamespaceHasOwn(isolate, context, ns, "__esModule");
-  if (!hasDefault || hasEsModuleMarker) {
-    return ns;
-  }
-
-  Local<Module> target = RegisteredModuleForPath(isolate, canonicalPath);
-  if (target.IsEmpty()) {
-    // The load that produced this namespace registered the module under this
-    // very key, so a miss means the registry and the namespace disagree —
-    // returning the bare namespace would drop __esModule and misroute every
-    // transpiled consumer downstream.
-    throw NativeScriptException(
-        "require() cannot build the exports facade for " + canonicalPath +
-        ": the module evaluated but is absent from the registry under its canonical key");
-  }
-
-  Local<Module> facade;
-  try {
-    facade = loader::GetOrCreateRequireFacade(context, target, canonicalPath);
-  } catch (nativescript::common::JsError& ex) {
-    ex.ThrowToV8(isolate);
-    throw NativeScriptException(isolate, tc, ex.what());
-  } catch (nativescript::common::Terminated&) {
-    throw NativeScriptException("Module evaluation interrupted by isolate termination: " +
-                                canonicalPath);
-  }
-  return facade->GetModuleNamespace();
-}
-
 Local<Object> ModuleInternal::LoadModule(Isolate* isolate, const std::string& modulePath,
                                          const std::string& cacheKey,
-                                         const ModuleEvaluationOptions& options) {
+                                         const loader::ModuleEvaluationOptions& options) {
   Local<Object> moduleObj = Object::New(isolate);
   Local<Object> exportsObj = Object::New(isolate);
   Local<Context> context = isolate->GetCurrentContext();
@@ -785,38 +624,19 @@ Local<Object> ModuleInternal::LoadModule(Isolate* isolate, const std::string& mo
       std::make_shared<Persistent<Object>>(isolate, moduleObj);
   TempModule tempModule(this, modulePath, cacheKey, poModuleObj);
 
-  // Compile/load the JavaScript/ESM source
-  Local<Value> scriptValue = LoadScript(isolate, modulePath, options);
-
-  if (scriptValue.IsEmpty()) {
-    throw NativeScriptException(isolate, "Script loading failed for " + modulePath);
-  }
-
-  // Check if this is an ES module
-  bool isESM = IsESModule(modulePath);
-
-  if (isESM) {
-    // For ES modules, the returned value is the namespace object
-
-    if (scriptValue.IsEmpty()) {
-      throw NativeScriptException(isolate, "ES module load returned empty value " + modulePath);
-    }
-
-    if (!scriptValue->IsObject()) {
-      throw NativeScriptException(isolate, "Failed to load ES module " + modulePath);
-    }
-
-    Local<Value> esmExports = RequireExportsForNamespace(
-        isolate, context, scriptValue.As<Object>(), CanonicalizeModulePath(isolate, modulePath));
-
-    bool succ =
-        moduleObj->Set(context, tns::ToV8String(isolate, "exports"), esmExports).FromMaybe(false);
-    if (!succ) {
+  if (loader::IsEsModuleEntry(modulePath)) {
+    Local<Value> esmExports = loader::RequireEsModule(context, modulePath, options);
+    if (!moduleObj->Set(context, tns::ToV8String(isolate, "exports"), esmExports)
+             .FromMaybe(false)) {
       Log(@"Warning: Failed to set exports property after module execution");
     }
-
     tempModule.SaveToCache();
     return moduleObj;
+  }
+
+  Local<Value> scriptValue = LoadScript(isolate, modulePath);
+  if (scriptValue.IsEmpty()) {
+    throw NativeScriptException(isolate, "Script loading failed for " + modulePath);
   }
 
   // Check if this is the main application bundle (webpack-style IIFE)
@@ -924,15 +744,8 @@ Local<Object> ModuleInternal::LoadData(Isolate* isolate, const std::string& modu
   return json;
 }
 
-Local<Value> ModuleInternal::LoadScript(Isolate* isolate, const std::string& path,
-                                        const ModuleEvaluationOptions& options) {
+Local<Value> ModuleInternal::LoadScript(Isolate* isolate, const std::string& path) {
   std::string canonicalPath = CanonicalFilePath(path, loader::LoaderConfigFor(isolate));
-
-  if (IsESModule(canonicalPath)) {
-    // Treat all .mjs files as standard ES modules. require()'s default route
-    // cannot wait: an async graph is refused rather than pumped.
-    return ModuleInternal::LoadESModule(isolate, canonicalPath, options);
-  }
 
   Local<Script> script = ModuleInternal::LoadClassicScript(isolate, canonicalPath);
 
@@ -966,7 +779,7 @@ Local<Value> ModuleInternal::LoadScript(Isolate* isolate, const std::string& pat
 // top-level import/export syntax, and the app's bundle.js is a webpack-style
 // IIFE that runs as it is.
 static loader::SourceWrap ClassicScriptWrap(const std::string& path) {
-  if (IsESModule(path) || path == RuntimeConfig.ApplicationPath + "/bundle.js") {
+  if (loader::IsEsModuleEntry(path) || path == RuntimeConfig.ApplicationPath + "/bundle.js") {
     return {};
   }
   return {"(function(module, exports, require, __filename, __dirname) { ", "\n})"};
@@ -994,607 +807,6 @@ Local<Script> ModuleInternal::LoadClassicScript(Isolate* isolate, const std::str
     throw NativeScriptException(isolate, tc, "Cannot compile script " + canonicalPath);
   }
   return script;
-}
-
-MaybeLocal<Module> ModuleInternal::CompileFileEsModule(Isolate* isolate, const std::string& path,
-                                                       const std::string& query) {
-  const nativescript::common::LoaderConfig& config = loader::LoaderConfigFor(isolate);
-  std::string canonicalPath = CanonicalFilePath(path, config);
-  return nativescript::common::loader::CompileFileModule(
-      isolate, isolate->GetCurrentContext(), canonicalPath,
-      ReportedModuleUrl(canonicalPath + query, config));
-}
-
-// The shared probe behind both entry-evaluation queries: a registry hit plus
-// Evaluate(), which hands back the SAME capability promise rather than
-// re-running anything, so it is cheap enough to call from a pump loop.
-static MaybeLocal<Promise> EntryEvaluationPromise(Isolate* isolate, const std::string& path) {
-  if (!IsESModule(path) && !IsHttpModulePath(path)) {
-    return MaybeLocal<Promise>();
-  }
-  if (IsModuleLoaderClosed(isolate)) {
-    return MaybeLocal<Promise>();
-  }
-  Local<Module> mod = loader::FindRegisteredModule(isolate, CanonicalizeModulePath(isolate, path));
-  // A TLA-parked module reports kEvaluated while its promise is still
-  // pending, so the status is the gate to *having* a promise, never to its
-  // state.
-  if (mod.IsEmpty() || mod->GetStatus() != Module::kEvaluated) {
-    return MaybeLocal<Promise>();
-  }
-  TryCatch tc(isolate);
-  Local<Context> context = isolate->GetCurrentContext();
-  Local<Value> result;
-  if (!mod->Evaluate(context).ToLocal(&result) || !result->IsPromise()) {
-    return MaybeLocal<Promise>();
-  }
-  return MaybeLocal<Promise>(result.As<Promise>());
-}
-
-MaybeLocal<Promise> ModuleInternal::PendingEntryEvaluation(Isolate* isolate,
-                                                           const std::string& path) {
-  Local<Promise> promise;
-  if (!EntryEvaluationPromise(isolate, path).ToLocal(&promise)) {
-    return MaybeLocal<Promise>();
-  }
-  if (promise->State() != Promise::kPending) {
-    return MaybeLocal<Promise>();
-  }
-  return MaybeLocal<Promise>(promise);
-}
-
-EntryEvaluationState ModuleInternal::PollEntryEvaluation(Isolate* isolate, const std::string& path,
-                                                         std::string* rejectionReason) {
-  Local<Promise> promise;
-  if (!EntryEvaluationPromise(isolate, path).ToLocal(&promise)) {
-    return EntryEvaluationState::kNone;
-  }
-  switch (promise->State()) {
-    case Promise::kPending:
-      return EntryEvaluationState::kPending;
-    case Promise::kFulfilled:
-      return EntryEvaluationState::kFulfilled;
-    case Promise::kRejected:
-      break;
-  }
-  if (rejectionReason != nullptr) {
-    Local<Value> reason = promise->Result();
-    *rejectionReason = reason.IsEmpty() ? "<no reason>" : tns::ToString(isolate, reason);
-  }
-  return EntryEvaluationState::kRejected;
-}
-
-// Phase diagnostics for one module's trip through the loader.
-static void LogEsmPhase(const std::string& canonicalPath, const char* phase, const char* status,
-                        const char* classification = "", const char* extra = "") {
-  if (classification && classification[0] != '\0') {
-    if (extra && extra[0] != '\0') {
-      TNS_DEBUG(Esm, "[%s][%s][%s] %s %s", phase, status, classification, canonicalPath.c_str(),
-                extra);
-    } else {
-      TNS_DEBUG(Esm, "[%s][%s][%s] %s", phase, status, classification, canonicalPath.c_str());
-    }
-  } else {
-    if (extra && extra[0] != '\0') {
-      TNS_DEBUG(Esm, "[%s][%s] %s %s", phase, status, canonicalPath.c_str(), extra);
-    } else {
-      TNS_DEBUG(Esm, "[%s][%s] %s", phase, status, canonicalPath.c_str());
-    }
-  }
-}
-
-// `require()` cannot wait, so an async graph is refused rather than evaluated.
-// Never evicts: the module is perfectly loadable through import().
-[[noreturn]] static void ThrowAsyncGraphRefusal(const std::string& canonicalPath) {
-  LogEsmPhase(canonicalPath, "evaluate", "refused", "async-graph");
-  throw NativeScriptException("require() cannot load ES module '" + canonicalPath +
-                              "': the module graph contains top-level await. Use import() or "
-                              "createPumpingRequire from ns:module instead.");
-}
-
-// The pump advances the loop by running tasks and draining microtasks, and
-// neither can happen re-entrantly: V8 ignores a microtask checkpoint while the
-// isolate is already draining the queue, so a graph whose top-level await
-// resumes through a promise reaction can never settle from here. Refused
-// before evaluation, like the strict refusal, so the graph stays instantiated
-// and import() can still load it.
-[[noreturn]] static void ThrowMicrotaskPumpRefusal(const std::string& canonicalPath) {
-  LogEsmPhase(canonicalPath, "evaluate", "refused", "microtask-context");
-  throw NativeScriptException(
-      "createPumpingRequire cannot settle module graph '" + canonicalPath +
-      "' from inside a microtask (after an await or inside a promise callback): the event loop "
-      "cannot be pumped re-entrantly. Call it from a task context, or use import().");
-}
-
-// Evicts the module and surfaces the rejection reason. Always throws — debug
-// adds the modal and the detailed log, never recovery.
-[[noreturn]] static void ThrowModuleEvaluationRejection(Isolate* isolate, Local<Promise> promise,
-                                                        TryCatch& tc,
-                                                        const std::string& canonicalPath) {
-  loader::RemoveModuleFromRegistry(isolate, canonicalPath);
-  LogEsmPhase(canonicalPath, "evaluate", "promise-rejected");
-
-  // Reason extraction runs in every build. A release build that can only say
-  // "a module evaluation rejected", without naming which module or why, is a
-  // release build that cannot be diagnosed; debug adds the modal and the
-  // verbose log on top of this, never a different message.
-  std::string errorMessage;
-  std::string stackTrace;
-
-  Local<Value> reason = promise->State() == Promise::kRejected ? promise->Result() : Local<Value>();
-  if (!reason.IsEmpty()) {
-    Local<Context> context = isolate->GetCurrentContext();
-    if (reason->IsObject()) {
-      Local<Object> errorObj = reason.As<Object>();
-
-      Local<Value> messageVal;
-      if (errorObj->Get(context, tns::ToV8String(isolate, "message")).ToLocal(&messageVal) &&
-          messageVal->IsString()) {
-        errorMessage = tns::ToString(isolate, messageVal);
-      }
-
-      Local<Value> stackVal;
-      if (errorObj->Get(context, tns::ToV8String(isolate, "stack")).ToLocal(&stackVal) &&
-          stackVal->IsString()) {
-        stackTrace = ReplaceAll(tns::ToString(isolate, stackVal), RuntimeConfig.BaseDir, "");
-      }
-    } else {
-      Local<v8::String> reasonStr;
-      if (reason->ToString(context).ToLocal(&reasonStr)) {
-        errorMessage = tns::ToString(isolate, reasonStr);
-      }
-    }
-  }
-
-  if (RuntimeConfig.IsDebug) {
-    const std::string displayMessage =
-        errorMessage.empty() ? "Module evaluation promise rejected" : errorMessage;
-    Log(@"NativeScript encountered a fatal error: %s", displayMessage.c_str());
-    if (!stackTrace.empty()) {
-      Log(@"JavaScript stack trace:\n%s", stackTrace.c_str());
-    }
-    if (tc.HasCaught()) {
-      tns::LogError(isolate, tc);
-    }
-    Log(@"***** End stack trace - Fix to continue *****");
-
-    std::string modalStack = stackTrace.empty()
-                                 ? tns::GetSmartStackTrace(isolate)
-                                 : tns::RemapStackTraceIfAvailable(isolate, stackTrace);
-    if (tns::LogCategoryEnabled(tns::LogCategory::Esm)) {
-      std::string stackPreview =
-          modalStack.size() > 240 ? modalStack.substr(0, 240) + "…" : modalStack;
-      TNS_DEBUG(Esm, "[evaluate][promise-rejected:detail] path=%s message=%s stack=%s",
-                canonicalPath.c_str(), displayMessage.c_str(), stackPreview.c_str());
-    }
-    NativeScriptException::ShowErrorModal(isolate, "Uncaught JavaScript Exception", displayMessage,
-                                          modalStack);
-    LogEsmPhase(canonicalPath, "evaluate", "promise-rejected-handled");
-  }
-
-  // One failure, carrying both halves, in both builds. The spliced text names
-  // the module and the reason for boundaries that read a message; arming the
-  // original reason first means the exception also carries the actual JS error,
-  // so its class and its own properties survive to any boundary that re-arms it
-  // through ReThrowToV8. Choosing one or the other would lose a boundary.
-  std::string detail = "Module evaluation promise rejected: " + canonicalPath;
-  if (!errorMessage.empty()) {
-    detail += " — ";
-    detail += errorMessage;
-  }
-  if (!tc.HasCaught() && !reason.IsEmpty()) {
-    isolate->ThrowException(reason);
-  }
-  throw NativeScriptException(isolate, tc, detail);
-}
-
-MaybeLocal<Promise> EvaluateModuleGraph(Isolate* isolate, Local<Context> context,
-                                        Local<Module> module, const std::string& canonicalPath,
-                                        const ModuleEvaluationOptions& options) {
-  if (options.policy == ModuleEvaluationPolicy::kSyncStrict) {
-    if (module->IsGraphAsync()) {
-      // Refusing before evaluation leaves the graph at kInstantiated, so a
-      // later import() can still evaluate it, and keeps this diagnosis ahead
-      // of whatever runtime error the graph would have produced first.
-      ThrowAsyncGraphRefusal(canonicalPath);
-    }
-    if (module->GetStatus() == Module::kEvaluating) {
-      // Re-entered through a cycle while the graph is still on the stack; its
-      // namespace holds whatever has been initialized so far.
-      return MaybeLocal<Promise>();
-    }
-  }
-
-  if (options.policy == ModuleEvaluationPolicy::kSyncPumping && module->IsGraphAsync() &&
-      MicrotasksScope::IsRunningMicrotasks(isolate)) {
-    // Only an async graph needs the pump; a synchronous one settles on its own
-    // and stays legal from anywhere. Entry modules also arrive here, but from
-    // native at task level, so they never trip this.
-    ThrowMicrotaskPumpRefusal(canonicalPath);
-  }
-
-  LogEsmPhase(canonicalPath, "evaluate", "begin");
-  TryCatch tcEval(isolate);
-  Local<Value> result;
-  if (!module->Evaluate(context).ToLocal(&result)) {
-    loader::RemoveModuleFromRegistry(isolate, canonicalPath);
-    // Same rule as the pump below: a termination outranks any failure detail,
-    // and reading the TryCatch as an error would run JS on the dying isolate.
-    Runtime* runtime = Runtime::GetRuntime(isolate);
-    if (tcEval.HasTerminated() || isolate->IsExecutionTerminating() ||
-        (runtime != nullptr && runtime->IsTerminationRequested())) {
-      LogEsmPhase(canonicalPath, "evaluate", "terminated");
-      throw NativeScriptException("Module evaluation interrupted by isolate termination: " +
-                                  canonicalPath);
-    }
-    const char* classification = "unknown";
-    if (tcEval.HasCaught()) {
-      Local<Message> msg = tcEval.Message();
-      if (!msg.IsEmpty()) {
-        v8::String::Utf8Value w(isolate, msg->Get());
-        if (*w) {
-          std::string m(*w);
-          if (m.find("is not defined") != std::string::npos)
-            classification = "reference";
-          else if (m.find("TypeError") != std::string::npos)
-            classification = "type";
-          else if (m.find("Cannot read properties") != std::string::npos)
-            classification = "type-nullish";
-        }
-      }
-    }
-    LogEsmPhase(canonicalPath, "evaluate", "fail", classification);
-    if (RuntimeConfig.IsDebug) {
-      Log(@"***** JavaScript exception occurred *****");
-      Log(@"Error evaluating ES module: %s", canonicalPath.c_str());
-      if (tcEval.HasCaught()) {
-        tns::LogError(isolate, tcEval);
-      }
-    }
-    throw NativeScriptException(isolate, tcEval, "Cannot evaluate module " + canonicalPath);
-  }
-  LogEsmPhase(canonicalPath, "evaluate", "ok");
-
-  if (!result->IsPromise()) {
-    return MaybeLocal<Promise>();
-  }
-  LogEsmPhase(canonicalPath, "evaluate", "promise");
-  Local<Promise> promise = result.As<Promise>();
-
-  if (options.policy == ModuleEvaluationPolicy::kAsync) {
-    return promise;
-  }
-
-  TryCatch promiseTc(isolate);
-
-  if (options.policy == ModuleEvaluationPolicy::kSyncStrict) {
-    Promise::PromiseState state = promise->State();
-    if (state == Promise::kRejected) {
-      ThrowModuleEvaluationRejection(isolate, promise, promiseTc, canonicalPath);
-    }
-    if (state == Promise::kPending) {
-      // V8 guarantees a settled capability for a graph that reported
-      // !IsGraphAsync, so reaching here means the graph classification and the
-      // evaluation disagree — never paper over it with a half-initialized
-      // namespace.
-      throw NativeScriptException("ES module " + canonicalPath +
-                                  " left its evaluation promise pending on a graph reported as "
-                                  "synchronous");
-    }
-    LogEsmPhase(canonicalPath, "evaluate", "promise-resolved");
-    return MaybeLocal<Promise>();
-  }
-
-  // Top-level await can depend on native async work such as fetch(), which requires
-  // both V8 microtasks and the Cocoa run loop to advance. Returning early here would
-  // let dynamic-import callers continue before the module finished evaluating.
-  // An await whose resolution arrives as a v8 foreground task (e.g.
-  // Atomics.waitAsync, streaming compilation) never settles from
-  // checkpoints alone; JS frames are on the stack, so like the inspector
-  // pause loops only nestable tasks may run here, unless the caller opted
-  // into runloop slices.
-  Runtime* runtime = Runtime::GetRuntime(isolate);
-  std::shared_ptr<EventLoop> eventLoop = runtime != nullptr ? runtime->GetEventLoop() : nullptr;
-
-  // Termination outranks a settled result and a timeout alike. Handing back a
-  // namespace would send the caller on to run more JS — enabling a queue,
-  // draining messages — on an isolate V8 has already been told to stop, and
-  // reporting a timeout would name a reason that is not the real one.
-  //
-  // Besides the pump's verdict, a termination that materialized inside a
-  // checkpoint lands in promiseTc, which the pump cannot see. Message-only
-  // exception: building a V8 error on a terminating isolate is not allowed.
-  auto throwIfTerminating = [&](bool pumpTerminated) {
-    if (!pumpTerminated && !promiseTc.HasTerminated() && !isolate->IsExecutionTerminating() &&
-        (runtime == nullptr || !runtime->IsTerminationRequested())) {
-      return;
-    }
-    LogEsmPhase(canonicalPath, "evaluate", "terminated");
-    // Probed, not consumed: only a still-pending promise leaves a
-    // half-evaluated module in the registry. One that already settled is
-    // complete, and evicting it would throw away a good entry for no reason
-    // — the result simply goes unused.
-    if (promise->State() == Promise::kPending) {
-      loader::RemoveModuleFromRegistry(isolate, canonicalPath);
-    }
-    throw NativeScriptException("Module evaluation interrupted by isolate termination: " +
-                                canonicalPath);
-  };
-
-  // Probed before the first slice: a synchronous graph's evaluation promise is
-  // already settled when Evaluate() returns, so it costs no slice. Anything
-  // promiseTc catches ends the wait as well.
-  auto settledOrCaught = [&]() {
-    return promiseTc.HasCaught() || promise->State() != Promise::kPending;
-  };
-  PumpResult pumpResult;
-  if (eventLoop != nullptr) {
-    pumpResult = eventLoop->PumpUntil(
-        nativescript::common::DeadlineAfterSeconds(options.deadlineSeconds), settledOrCaught,
-        options.pumpRunLoop ? PumpMode::kPlatformWork : PumpMode::kV8Tasks);
-  } else {
-    pumpResult = settledOrCaught() ? PumpResult::kSettled : PumpResult::kDeadline;
-  }
-  throwIfTerminating(pumpResult == PumpResult::kTerminated);
-
-  if (!promiseTc.HasCaught()) {
-    Promise::PromiseState state = promise->State();
-    if (state == Promise::kRejected) {
-      ThrowModuleEvaluationRejection(isolate, promise, promiseTc, canonicalPath);
-    }
-    if (state == Promise::kFulfilled) {
-      LogEsmPhase(canonicalPath, "evaluate", "promise-resolved");
-      return MaybeLocal<Promise>();
-    }
-  }
-
-  if (promise->State() == Promise::kPending) {
-    LogEsmPhase(canonicalPath, "evaluate", "promise-timeout");
-    if (options.timeoutBehavior == ModuleEvaluationOptions::TimeoutBehavior::kThrow) {
-      loader::RemoveModuleFromRegistry(isolate, canonicalPath);
-      // Throw even in debug so the TLA timeout reason flows
-      // through `ModuleInternal::RunModule`'s catch handler and
-      // into the rejected promise the JS dev client observes —
-      // a silent empty namespace here would surface only as a
-      // generic "failed to import" with no clue that TLA had
-      // timed out.
-      if (RuntimeConfig.IsDebug) {
-        Log(@"***** JavaScript exception occurred *****");
-        Log(@"Top-level await timed out for ES module: %s", canonicalPath.c_str());
-        Log(@"***** Debug mode - surfacing as exception so HMR dev session sees the reason *****");
-      }
-
-      throw NativeScriptException("Top-level await timed out for ES module " + canonicalPath);
-    }
-  }
-
-  return MaybeLocal<Promise>();
-}
-
-// A pumped graph walk bails on a termination request (or a stopped loop) but
-// reports nothing; what follows it would compile, fetch synchronously or
-// evaluate on an isolate that must not run anything more.
-static void ThrowIfLoadInterruptedByTermination(Isolate* isolate,
-                                                const std::string& canonicalPath) {
-  Runtime* runtime = Runtime::GetRuntime(isolate);
-  if (!isolate->IsExecutionTerminating() &&
-      (runtime == nullptr ||
-       (!runtime->IsTerminationRequested() && !runtime->GetEventLoop()->IsStopped()))) {
-    return;
-  }
-  LogEsmPhase(canonicalPath, "load", "terminated");
-  throw NativeScriptException("Module evaluation interrupted by isolate termination: " +
-                              canonicalPath);
-}
-
-Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& path,
-                                          const ModuleEvaluationOptions& options) {
-  const std::string httpUrl = NormalizeHttpModuleUrl(path);
-  bool isHttpModule = !httpUrl.empty();
-  if (IsModuleLoaderClosed(isolate)) {
-    return Local<Value>();
-  }
-  std::string canonicalPath = isHttpModule
-                                  ? CanonicalizeNormalizedHttpUrlKey(httpUrl)
-                                  : CanonicalFilePath(path, loader::LoaderConfigFor(isolate));
-  std::string requestPath = isHttpModule ? httpUrl : canonicalPath;
-  auto context = isolate->GetCurrentContext();
-  loader::SyncModuleLoadScope syncLoad(isolate);
-
-  auto describeModuleStatus = [](Module::Status status) -> const char* {
-    switch (status) {
-      case Module::kUninstantiated:
-        return "uninstantiated";
-      case Module::kInstantiating:
-        return "instantiating";
-      case Module::kInstantiated:
-        return "instantiated";
-      case Module::kEvaluating:
-        return "evaluating";
-      case Module::kEvaluated:
-        return "evaluated";
-      case Module::kErrored:
-        return "errored";
-    }
-
-    return "unknown";
-  };
-
-  Local<Module> reusedModule;
-  {
-    Local<Module> existing = loader::FindRegisteredModule(isolate, canonicalPath);
-    if (!existing.IsEmpty()) {
-      Module::Status existingStatus = existing->GetStatus();
-      TNS_DEBUG(Esm, "[cache] hit %s status=%s", canonicalPath.c_str(),
-                describeModuleStatus(existingStatus));
-      if (existingStatus == Module::kErrored) {
-        loader::RemoveModuleFromRegistry(isolate, canonicalPath);
-      } else if (existingStatus == Module::kEvaluated) {
-        // A top-level-await graph reports kEvaluated while its capability
-        // promise is still pending, so the namespace here may be in its TDZ;
-        // require() refuses the graph whatever the load order, matching Node.
-        if (options.policy == ModuleEvaluationPolicy::kSyncStrict && existing->IsGraphAsync()) {
-          ThrowAsyncGraphRefusal(canonicalPath);
-        }
-        return existing->GetModuleNamespace();
-      } else if (existingStatus == Module::kUninstantiated ||
-                 existingStatus == Module::kInstantiated) {
-        // Recompiling would mint a second module identity while importers
-        // still hold this one; reuse it and let InstantiateModule below
-        // no-op (kInstantiated) or link it (kUninstantiated).
-        reusedModule = existing;
-      }
-    }
-  }
-
-  auto logPhase = [&canonicalPath](const char* phase, const char* status,
-                                   const char* classification = "", const char* extra = "") {
-    LogEsmPhase(canonicalPath, phase, status, classification, extra);
-  };
-  Local<Module> module;
-  if (!reusedModule.IsEmpty()) {
-    logPhase("compile", "reuse-registry");
-    module = reusedModule;
-  } else if (isHttpModule) {
-    logPhase("compile", "delegate-http");
-    // Async-pipeline pre-pass: fetch + compile the entry's transitive
-    // closure with concurrent background fetches, pumping this thread's
-    // runloop until the graph settles (the "manual runloop until settled"
-    // boot handoff for static HTTP entries). Afterwards the load below is a
-    // registry hit and instantiation resolves as pure lookup. On timeout or
-    // partial coverage the legacy synchronous path still owns correctness.
-    loader::RunModuleGraphLoadPumped(isolate, context,
-                                     loader::ModuleGraphRoot::HttpUrl(requestPath),
-                                     kModuleEvaluateDeadlineSeconds);
-    ThrowIfLoadInterruptedByTermination(isolate, canonicalPath);
-    MaybeLocal<Module> maybeMod = loader::LoadHttpModuleForUrl(isolate, context, requestPath);
-    if (!maybeMod.ToLocal(&module)) {
-      logPhase("compile", "fail", "http-loader");
-      throw NativeScriptException("Cannot load ES module " + canonicalPath);
-    }
-    logPhase("compile", "ok", "http-loader");
-
-    if (module->GetStatus() == Module::kEvaluated) {
-      return module->GetModuleNamespace();
-    }
-  } else {
-    logPhase("compile", "begin");
-    // Discovery pre-pass for local roots too: a local graph can reach HTTP
-    // edges, and without this they hit the resolver cold and fetch serially,
-    // one blocking request at a time. The walk compiles and registers the
-    // whole closure up front, so instantiation resolves as pure lookup. A
-    // graph of small local files settles inside the call; large ones load in
-    // the background while this waits, running no timers or other JS.
-    //
-    // The deadline is the FETCH bound, independent of the evaluation policy's
-    // settle window: a strict require refuses an async EVALUATION, not an
-    // async fetch, so it legitimately waits here and then evaluates
-    // synchronously.
-    loader::RunModuleGraphLoadPumped(isolate, context,
-                                     loader::ModuleGraphRoot::FilePath(canonicalPath),
-                                     kModuleEvaluateDeadlineSeconds);
-    ThrowIfLoadInterruptedByTermination(isolate, canonicalPath);
-    Local<Module> walked = loader::FindRegisteredModule(isolate, canonicalPath);
-    if (!walked.IsEmpty() && walked->GetStatus() != Module::kErrored) {
-      module = walked;
-    }
-
-    if (module.IsEmpty()) {
-      TryCatch tcCompile(isolate);
-      MaybeLocal<Module> maybeMod = ModuleInternal::CompileFileEsModule(isolate, canonicalPath);
-
-      if (!maybeMod.ToLocal(&module)) {
-        // Attempt classification heuristics
-        const char* classification = "unknown";
-        if (tcCompile.HasCaught()) {
-          Local<Message> msg = tcCompile.Message();
-          if (!msg.IsEmpty()) {
-            v8::String::Utf8Value w(isolate, msg->Get());
-            if (*w) {
-              std::string m(*w);
-              if (m.find("Unexpected token") != std::string::npos ||
-                  m.find("SyntaxError") != std::string::npos)
-                classification = "syntax";
-              else if (m.find("Cannot use import statement outside a module") != std::string::npos)
-                classification = "not-a-module";
-            }
-          }
-        }
-        logPhase("compile", "fail", classification);
-        if (RuntimeConfig.IsDebug) {
-          Log(@"***** JavaScript exception occurred *****");
-          Log(@"Error compiling ES module: %s", canonicalPath.c_str());
-          if (tcCompile.HasCaught()) {
-            tns::LogError(isolate, tcCompile);
-          }
-        }
-        throw NativeScriptException(isolate, tcCompile,
-                                    "Cannot compile ES module " + canonicalPath);
-      }
-    }
-    logPhase("compile", "ok");
-
-    // Register for resolution callback
-    if (requestPath != canonicalPath || path != canonicalPath) {
-      TNS_DEBUG(Esm, "[register] raw=%s request=%s canonical=%s existing=%s", path.c_str(),
-                requestPath.c_str(), canonicalPath.c_str(),
-                loader::IsModuleRegistered(isolate, canonicalPath) ? "yes" : "no");
-    }
-    loader::SetRegisteredModule(isolate, canonicalPath, module, canonicalPath);
-  }
-
-  // 5) Instantiate (link) with its own TryCatch
-  logPhase("instantiate", "begin");
-  {
-    TryCatch tcLink(isolate);
-    bool linked =
-        module->InstantiateModule(context, &loader::ResolveModuleCallback).FromMaybe(false);
-
-    if (!linked) {
-      loader::RemoveModuleFromRegistry(isolate, canonicalPath);
-      Runtime* runtime = Runtime::GetRuntime(isolate);
-      if (tcLink.HasTerminated() || isolate->IsExecutionTerminating() ||
-          (runtime != nullptr && runtime->IsTerminationRequested())) {
-        logPhase("instantiate", "terminated");
-        throw NativeScriptException("Module evaluation interrupted by isolate termination: " +
-                                    canonicalPath);
-      }
-      const char* classification = "unknown";
-      if (tcLink.HasCaught()) {
-        Local<Message> msg = tcLink.Message();
-        if (!msg.IsEmpty()) {
-          v8::String::Utf8Value w(isolate, msg->Get());
-          if (*w) {
-            std::string m(*w);
-            if (m.find("Cannot find module") != std::string::npos ||
-                m.find("failed to resolve module specifier") != std::string::npos)
-              classification = "resolve";
-            else if (m.find("does not provide an export named") != std::string::npos)
-              classification = "link-export";
-          }
-        }
-      }
-      logPhase("instantiate", "fail", classification);
-      if (RuntimeConfig.IsDebug) {
-        Log(@"***** JavaScript exception occurred *****");
-        Log(@"Error instantiating module: %s", canonicalPath.c_str());
-        if (tcLink.HasCaught()) {
-          tns::LogError(isolate, tcLink);
-        }
-      }
-      if (tcLink.HasCaught()) {
-        throw NativeScriptException(isolate, tcLink, "Cannot instantiate module " + canonicalPath);
-      }
-      // V8 gave no exception object—throw plain text
-      throw NativeScriptException(isolate, "Cannot instantiate module " + canonicalPath);
-    }
-  }
-  logPhase("instantiate", "ok");
-
-  // 6) Evaluate the graph under the caller's policy.
-  EvaluateModuleGraph(isolate, context, module, canonicalPath, options);
-  // 7) Return the namespace
-  return module->GetModuleNamespace();
 }
 
 MaybeLocal<Value> ModuleInternal::RunScriptString(Isolate* isolate, Local<Context> context,
@@ -1809,8 +1021,9 @@ MaybeLocal<Value> ModuleInternal::RequireFileForImport(Local<Context> context,
     if (it != this->loadedModules_.end()) {
       moduleObj = it->second->Get(isolate);
     } else {
-      moduleObj = this->LoadModule(isolate, path, path,
-                                   RequireEvaluationOptions(ModuleEvaluationPolicy::kSyncStrict));
+      moduleObj = this->LoadModule(
+          isolate, path, path,
+          loader::ModuleEvaluationOptions::Require(loader::ModuleEvaluationPolicy::kSyncStrict));
     }
     Local<Value> exports;
     if (!moduleObj->Get(context, tns::ToV8String(isolate, "exports")).ToLocal(&exports)) {

@@ -4,6 +4,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <tuple>
 #include "BuiltinLoader.h"
 #include "Caches.h"
 #include "Constants.h"
@@ -530,8 +531,11 @@ void Worker::ConstructorCallback(const FunctionCallbackInfo<Value>& info) {
         }
       }
 
+      Isolate::Scope entry_isolate_scope(isolate);
+      HandleScope entry_handle_scope(isolate);
+      Local<Promise> pendingEntry;
       try {
-        runtime->RunModule(resolvedPath);
+        std::ignore = runtime->RunModule(resolvedPath).ToLocal(&pendingEntry);
       } catch (NativeScriptException& ex) {
         // Re-arm the failure as the pending V8 exception (the original JS
         // error when one was captured) so the tc.HasCaught() path below
@@ -562,18 +566,16 @@ void Worker::ConstructorCallback(const FunctionCallbackInfo<Value>& info) {
       }
 
       // WHATWG parity: enable the implicit port's message queue once the
-      // entry has finished evaluating. RunModule returns settled for classic
-      // scripts and pumped HTTP entries; a local top-level-await entry that
-      // outlived the settle window enables when its evaluation promise
-      // settles (fulfilled or rejected — a broken worker just dispatches
-      // into a listenerless global, as on the web).
+      // entry has finished evaluating. A classic script or an http(s) entry
+      // has settled when RunModule returns; a local ES module entry whose
+      // top-level await is still running enables when its evaluation promise
+      // settles (fulfilled or rejected — a broken worker just dispatches into
+      // a listenerless global, as on the web).
       {
-        Isolate::Scope isolate_scope(isolate);
         HandleScope handle_scope(isolate);
         Local<Context> context = Caches::Get(isolate)->GetContext();
         Context::Scope context_scope(context);
-        Local<Promise> pendingEntry;
-        if (!ModuleInternal::PendingEntryEvaluation(isolate, resolvedPath).ToLocal(&pendingEntry)) {
+        if (pendingEntry.IsEmpty()) {
           worker->EnableMessageQueue();
         } else {
           // Both handlers resolve the wrapper by id — never capture it across

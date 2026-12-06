@@ -6,6 +6,10 @@ void Tasks::Register(std::function<void()> task) {
     tasks_.push_back(task);
 }
 
+bool Tasks::Empty() {
+    return tasks_.empty();
+}
+
 void Tasks::Drain() {
     // Each task leaves the queue before it runs: it may register more tasks,
     // and UIApplicationMain never returns.
