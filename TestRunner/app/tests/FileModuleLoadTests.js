@@ -179,7 +179,8 @@ describe("Large file modules", function () {
 
     // The header of the code cache file at `file`: little-endian "NSCC",
     // version, kind, key length, u64 source size, token length, payload
-    // length, then the key and the freshness token.
+    // length, from version 2 the module format, then the key and the
+    // freshness token.
     function readCodeCacheHeader(file) {
         var data = NSData.dataWithContentsOfFile(file);
         if (!data || data.length < 32) {
@@ -190,8 +191,10 @@ describe("Large file modules", function () {
         if (String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]) !== "NSCC") {
             return null;
         }
+        var version = view.getUint32(4, true);
         var keyLength = view.getUint32(12, true);
         var tokenLength = view.getUint32(24, true);
+        var keyStart = version >= 2 ? 36 : 32;
         var decode = function (start, length) {
             return String.fromCharCode.apply(null, bytes.subarray(start, start + length));
         };
@@ -199,8 +202,8 @@ describe("Large file modules", function () {
             file: file,
             kind: view.getUint32(8, true),
             sourceSize: view.getUint32(16, true) + view.getUint32(20, true) * 0x100000000,
-            key: decode(32, keyLength),
-            token: decode(32 + keyLength, tokenLength),
+            key: decode(keyStart, keyLength),
+            token: decode(keyStart + keyLength, tokenLength),
         };
     }
 
