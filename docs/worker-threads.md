@@ -293,14 +293,15 @@ A worker's entry name follows Node's `Worker`:
   when nothing is found there, against the app root, which stands in for
   Node's working directory. A module loaded over `http(s)` resolves them
   against its URL instead.
-- `~/` names resolve below the app root, `/` names are device paths, and a
-  URL is used as it is.
-- Any other name, a bare one included, throws Node's `TypeError` with `code`
-  `ERR_WORKER_PATH` from the constructor.
+- App-root names (`~/x`, `~x`) resolve below the app root, `/` names are
+  device paths, and a URL is used as it is.
+- Any other name, a bare one and `~` alone included, throws Node's
+  `TypeError` with `code` `ERR_WORKER_PATH` from the constructor.
 
 Names resolve as `require()` resolves them (`X`, `X.js`, a package's `main`,
 `X/index.js`, …). An entry that is not found is reported through the
-worker's `error` event, not thrown.
+worker's `error` event, not thrown, as is an entry that is a JSON file
+(`Cannot run <path> as an entry: it is not a JavaScript module`).
 
 ## Worker options
 

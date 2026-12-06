@@ -1177,8 +1177,8 @@ string specifier is handled in this order:
 3. An `http(s)` URL throws `NativeScript: require() of URL module is not
    supported: <id>. Use dynamic import() instead.`
 4. Anything else is resolved to a file with Node's CommonJS algorithm:
-   - `./`, `../`, `.` and `..` join the requiring module's directory; `~/`
-     and `~` name the app root, and `..` never climbs above it; `/x` is a
+   - `./`, `../`, `.` and `..` join the requiring module's directory; `~/x`,
+     `~x` and `~` name the app root, and `..` never climbs above it; `/x` is a
      device path.
    - A package name is looked up in `node_modules` in the requiring module's
      directory and each of its parents, nearest first, up to the app root's
