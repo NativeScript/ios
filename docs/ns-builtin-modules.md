@@ -1223,7 +1223,7 @@ ignored.
 
 | option | values | default | meaning |
 |---|---|---|---|
-| `deadlineSeconds` | positive finite number | `60` | how long the graph gets to settle in-pump. Governs the **evaluation-settle phase only** — the graph walk's fetch deadline is separate and unaffected. |
+| `deadlineSeconds` | positive finite number | `60` | how long the graph gets in-pump: one deadline covers an http(s) graph walk and the settle together. |
 | `onTimeout` | `"throw"` \| `"return-pending"` | `"throw"` | what an expired deadline means. `"return-pending"` hands back a namespace whose evaluation is still in flight. |
 | `pumpRunLoop` | boolean | `false` | also give the platform runloop a slice per pump iteration, for graphs whose progress depends on native transports rather than engine tasks. |
 
@@ -1422,7 +1422,9 @@ module rather than `require()`d, so `import`/`export` are legal there. Boot
 then **holds the thread**, running the event loop (timers included), until the
 entry's evaluation has settled and no module graph load the entry started is
 still running — an `import()` nobody awaited is not dropped — bounded at the
-module deadline. A CommonJS main entry gets the same hold after it has run.
+module deadline, which covers loading the entry (an http(s) graph walk
+included) and the hold together. A CommonJS main entry gets the same hold
+after it has run.
 
 Three outcomes are fatal, in every build: the entry's evaluation **rejects**,
 the deadline passes with it **still pending**, or execution starts
@@ -1486,8 +1488,10 @@ file, the CommonJS bootstrap buys unconstrained ordering.
 *Platform note (iOS):* the hold ends as soon as the entry has called
 `UIApplicationMain`, which starts once boot returns; the app's own runloop
 then services whatever is still in flight. An entry evaluation still pending
-at that point is reported through the uncaught-error path if it later
-rejects. Android holds until the entry settles.
+at that point stays fatal if it later rejects: the process terminates with
+`Fatal: the main module failed to run: Module evaluation promise rejected
+after UIApplicationMain started: …`, in every build and whatever the
+`uncaughtErrorPolicy`. Android holds until the entry settles.
 
 ## The internal require
 
@@ -1564,9 +1568,10 @@ internal require is a fixed parameter of the builtin function wrapper
 (`exports`, `require`, `module`, `binding`, `primordials`).
 
 A local entry counts as an ES module when its path ends in `.mjs`. The module
-deadline is a single constant (60 seconds) shared by the main entry's boot
-hold, a pumping require, an HTTP worker or tooling entry and the pumped graph
-walk; transport timeouts stay below it. A local worker or tooling entry is not
+deadline is a single constant (60 seconds) shared by the main entry's load and
+boot hold, a pumping require, an HTTP worker or tooling entry and the pumped
+graph walk; each of these takes one deadline for its walk and its settle
+together, and transport timeouts stay below it. A local worker or tooling entry is not
 pumped: its evaluation promise comes back at once and the worker's own loop
 settles it. An HTTP one is waited for, throwing on expiry, because the tooling
 driving it needs the rejection reason synchronously.
