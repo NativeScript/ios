@@ -389,11 +389,13 @@ void Worker::ConstructorCallback(const FunctionCallbackInfo<Value>& info) {
 
     // Entry names follow Node's Worker (loader::ResolveEntry): "./" and "../"
     // resolve here, against the calling module, since only this thread can
-    // see it; "~/" and "/" names and URLs resolve on the worker's thread; any
-    // other name throws ERR_WORKER_PATH from this constructor. A module loaded
-    // over HTTP resolves "./" and "../" against its URL instead.
+    // see it; app-root ("~/", "~x") and "/" names and URLs resolve on the
+    // worker's thread; any other name, "~" alone included, throws
+    // ERR_WORKER_PATH from this constructor. A module loaded over HTTP
+    // resolves "./" and "../" against its URL instead.
     const bool resolvesOnWorker = workerPath.find("://") != std::string::npos ||
-                                  workerPath.rfind("~/", 0) == 0 || workerPath.rfind("/", 0) == 0;
+                                  (workerPath.size() > 1 && workerPath[0] == '~') ||
+                                  workerPath.rfind("/", 0) == 0;
     std::string entryError;
     if (!resolvesOnWorker) {
       std::string callerScript;
