@@ -192,6 +192,10 @@ require("./EsmInteropTests");
 // ns:module / node:module createRequire and the pumping require
 require("./CreateRequireTests");
 
+// require() through the runtime-common CommonJS core: module objects,
+// require.resolve / require.main, formats and worker entry names
+require("./RequireCoreTests");
+
 // Loader defects found by the Android parity port (NativeScript/ios#443)
 require("./LoaderHardeningTests");
 
