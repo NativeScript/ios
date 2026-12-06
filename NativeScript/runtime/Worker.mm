@@ -17,7 +17,9 @@
 #include "Runtime.h"
 #include "RuntimeConfig.h"
 #include "ns/JsError.h"
+#include "ns/loader/CommonJs.h"
 #include "ns/loader/LoaderState.h"
+#include "ns/loader/RequireResolver.h"
 
 using namespace v8;
 
@@ -385,12 +387,15 @@ void Worker::ConstructorCallback(const FunctionCallbackInfo<Value>& info) {
       throw NativeScriptException("Worker constructor expects a string URL or URL object.");
     }
 
-    // Relative worker paths are resolved against the calling module's directory,
-    // matching the Android runtime and the legacy JSC iOS runtime. If no file is
-    // found there, fall back to app-root-relative resolution, which is what this
-    // runtime historically did. A module loaded over HTTP resolves them against
-    // its URL instead and never reaches the app root.
-    if (workerPath.rfind("./", 0) == 0 || workerPath.rfind("../", 0) == 0) {
+    // Entry names follow Node's Worker (loader::ResolveEntry): "./" and "../"
+    // resolve here, against the calling module, since only this thread can
+    // see it; "~/" and "/" names and URLs resolve on the worker's thread; any
+    // other name throws ERR_WORKER_PATH from this constructor. A module loaded
+    // over HTTP resolves "./" and "../" against its URL instead.
+    const bool resolvesOnWorker = workerPath.find("://") != std::string::npos ||
+                                  workerPath.rfind("~/", 0) == 0 || workerPath.rfind("/", 0) == 0;
+    std::string entryError;
+    if (!resolvesOnWorker) {
       std::string callerScript;
       Local<StackTrace> stack = StackTrace::CurrentStackTrace(isolate, 1);
       if (!stack.IsEmpty() && stack->GetFrameCount() > 0) {
@@ -400,34 +405,35 @@ void Worker::ConstructorCallback(const FunctionCallbackInfo<Value>& info) {
         }
       }
 
-      if (IsHttpRegistryKey(callerScript)) {
+      const bool relative = workerPath.rfind("./", 0) == 0 || workerPath.rfind("../", 0) == 0;
+      if (relative && IsHttpRegistryKey(callerScript)) {
         const ModuleUrl resolved = ParseModuleUrl(workerPath, callerScript);
         if (!resolved.parsed || !resolved.http) {
           throw NativeScriptException("Cannot resolve worker path \"" + workerPath +
                                       "\" against the calling module's URL " + callerScript);
         }
         workerPath = resolved.href;
-      } else if (const std::optional<std::string> callerPath = OriginToPath(
-                     callerScript, nativescript::common::loader::LoaderConfigFor(isolate))) {
-        NSString* callerDir =
-            [[NSString stringWithUTF8String:callerPath->c_str()] stringByDeletingLastPathComponent];
-        NSString* candidate = [[callerDir
-            stringByAppendingPathComponent:[NSString stringWithUTF8String:workerPath.c_str()]]
-            stringByStandardizingPath];
-        if (tns::Exists([candidate fileSystemRepresentation]) ||
-            tns::Exists(
-                [[candidate stringByAppendingPathExtension:@"js"] fileSystemRepresentation]) ||
-            tns::Exists([[candidate stringByAppendingPathComponent:@"index.js"]
-                fileSystemRepresentation])) {
-          workerPath = [candidate UTF8String];
+      } else {
+        const nativescript::common::LoaderConfig& config =
+            nativescript::common::loader::LoaderConfigFor(isolate);
+        std::string callerDir;
+        if (const std::optional<std::string> callerPath = OriginToPath(callerScript, config)) {
+          const size_t slash = callerPath->find_last_of('/');
+          callerDir = slash == std::string::npos ? std::string() : callerPath->substr(0, slash);
         }
-      }
-
-      if (workerPath.rfind("./", 0) == 0 || workerPath.rfind("../", 0) == 0) {
-        NSString* fallback = [[[NSString stringWithUTF8String:RuntimeConfig.ApplicationPath.c_str()]
-            stringByAppendingPathComponent:[NSString stringWithUTF8String:workerPath.c_str()]]
-            stringByStandardizingPath];
-        workerPath = [fallback UTF8String];
+        nativescript::common::loader::PackageJsonCache packages;
+        const nativescript::common::loader::RequireResolution resolution =
+            nativescript::common::loader::ResolveEntry(workerPath, callerDir, config, packages);
+        using Kind = nativescript::common::loader::RequireResolution::Kind;
+        if (resolution.kind == Kind::kInvalidEntryPath) {
+          throw nativescript::common::loader::RequireError(isolate, resolution);
+        }
+        if (resolution.kind == Kind::kFile) {
+          workerPath = resolution.path;
+        } else {
+          // A missing entry is the worker's error, reported through onerror.
+          entryError = nativescript::common::loader::RequireErrorMessage(resolution);
+        }
       }
     }
 
@@ -461,8 +467,8 @@ void Worker::ConstructorCallback(const FunctionCallbackInfo<Value>& info) {
     nativescript::common::loader::LoaderVocabulary inheritedVocabulary =
         nativescript::common::loader::CaptureLoaderVocabulary(isolate);
 
-    std::function<void()> func([worker, workerPath, inheritedConfig, inheritedVocabulary,
-                                resourceLimits]() {
+    std::function<void()> func([worker, workerPath, entryError, inheritedConfig,
+                                inheritedVocabulary, resourceLimits]() {
       // Name the looper thread after its entry script so a crash report
       // identifies which worker died instead of an anonymous NSOperationQueue
       // thread. Darwin caps thread names at 63 bytes; keep the basename only.
@@ -479,13 +485,18 @@ void Worker::ConstructorCallback(const FunctionCallbackInfo<Value>& info) {
         pthread_setname_np(threadName.c_str());
       }
 
-      // Resolve tilde paths before creating the runtime
       std::string resolvedPath = workerPath;
-      if (!workerPath.empty() && workerPath[0] == '~') {
-        // Convert ~/path to ApplicationPath/path
-        std::string tail = workerPath.size() >= 2 && workerPath[1] == '/' ? workerPath.substr(2)
-                                                                          : workerPath.substr(1);
-        resolvedPath = RuntimeConfig.ApplicationPath + "/" + tail;
+      std::string resolveError = entryError;
+      if (resolveError.empty() && workerPath.find("://") == std::string::npos) {
+        nativescript::common::loader::PackageJsonCache packages;
+        const nativescript::common::loader::RequireResolution resolution =
+            nativescript::common::loader::ResolveEntry(workerPath, std::string_view(),
+                                                       *inheritedConfig, packages);
+        if (resolution.kind == nativescript::common::loader::RequireResolution::Kind::kFile) {
+          resolvedPath = resolution.path;
+        } else {
+          resolveError = nativescript::common::loader::RequireErrorMessage(resolution);
+        }
       }
 
       int workerId = worker->WorkerId();
@@ -515,20 +526,13 @@ void Worker::ConstructorCallback(const FunctionCallbackInfo<Value>& info) {
 
       TryCatch tc(isolate);
 
-      // If the script can be determined missing up-front, report it through
-      // worker.onerror instead of running, and stop the worker: there is
-      // nothing left for it to do, so it does not park in its runloop waiting
-      // for the parent to call terminate().
-      if (!resolvedPath.empty() && resolvedPath[0] == '/' && !tns::Exists(resolvedPath.c_str())) {
-        NSString* path = [NSString stringWithUTF8String:resolvedPath.c_str()];
-        if (!tns::Exists([[path stringByAppendingPathExtension:@"js"] fileSystemRepresentation]) &&
-            !tns::Exists(
-                [[path stringByAppendingPathComponent:@"index.js"] fileSystemRepresentation])) {
-          worker->PassUncaughtExceptionFromWorkerToMain(
-              "Worker script does not exist: " + resolvedPath, resolvedPath, "", 1, true);
-          worker->Terminate();
-          return;
-        }
+      // A missing entry is reported through worker.onerror instead of running,
+      // and the worker stops: there is nothing left for it to do, so it does
+      // not park in its runloop waiting for the parent to call terminate().
+      if (!resolveError.empty()) {
+        worker->PassUncaughtExceptionFromWorkerToMain(resolveError, resolvedPath, "", 1, true);
+        worker->Terminate();
+        return;
       }
 
       Isolate::Scope entry_isolate_scope(isolate);
@@ -658,6 +662,8 @@ void Worker::ConstructorCallback(const FunctionCallbackInfo<Value>& info) {
     worker->RootWorkerObject();
   } catch (NativeScriptException& ex) {
     ex.ReThrowToV8(isolate);
+  } catch (nativescript::common::JsError& ex) {
+    ex.ThrowToV8(isolate);
   }
 }
 

@@ -40,6 +40,7 @@
 #include "Runtime.h"
 #include "RuntimeConfig.h"
 #include "ada/ada.h"
+#include "napi/NapiModules.h"
 
 namespace nativescript::common::platform {
 
@@ -173,6 +174,21 @@ v8::MaybeLocal<v8::Module> BuiltinModule(v8::Local<v8::Context> context,
   isolate->ThrowException(v8::Exception::Error(
       tns::ToV8String(isolate, tns::NsBuiltinModules::NotFoundMessage(specifier))));
   return v8::MaybeLocal<v8::Module>();
+}
+
+std::optional<v8::MaybeLocal<v8::Value>> RequireNativeAddon(v8::Local<v8::Context> context,
+                                                            const std::string& request,
+                                                            v8::Local<v8::Object> module) {
+  // iOS loads Node-API modules by their registered name only; no file is an
+  // addon here.
+  if (!module.IsEmpty() || !tns::NapiModules::IsRegistered(request)) {
+    return std::nullopt;
+  }
+  v8::Local<v8::Object> exports;
+  if (!tns::NapiModules::GetExports(context, request).ToLocal(&exports)) {
+    return v8::MaybeLocal<v8::Value>();
+  }
+  return v8::MaybeLocal<v8::Value>(exports);
 }
 
 void(Log)(std::string_view message) {
@@ -396,6 +412,10 @@ void RefreshLoaderConfig() {
         appRoot != nil ? std::string([appRoot UTF8String]) : RuntimeConfig.ApplicationPath, config);
   }
   config.virtualFileRoots = {"/app"};
+  config.walkNodeModules = true;
+  config.globalModuleRoots = {config.appRoot + "/tns_modules",
+                              config.appRoot + "/tns_modules/tns-core-modules"};
+  config.commonJsThisHasExtends = false;
   // `"appSchemeOrigins": true` in the app's package.json opts into the
   // LoaderConfig defaults: app:// origins and absolute import.meta paths.
   id appSchemeOrigins = tns::Runtime::GetAppConfigValue("appSchemeOrigins");

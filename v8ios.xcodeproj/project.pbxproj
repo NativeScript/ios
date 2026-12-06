@@ -401,6 +401,9 @@
 		5C0AA1C00000000000000093 /* Boot.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000083 /* Boot.cpp */; };
 		5C0AA1C00000000000000094 /* Evaluate.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000084 /* Evaluate.cpp */; };
 		5C0AA1C00000000000000095 /* EvaluationPolicy.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000085 /* EvaluationPolicy.cpp */; };
+		5C0AA1C00000000000000096 /* CommonJs.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000086 /* CommonJs.cpp */; };
+		5C0AA1C00000000000000097 /* PackageJson.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000087 /* PackageJson.cpp */; };
+		5C0AA1C00000000000000098 /* RequireResolver.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000088 /* RequireResolver.cpp */; };
 		5C0AA1C00000000000000031 /* RuntimeCommonPlatform.mm in Sources */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000030 /* RuntimeCommonPlatform.mm */; };
 		5C0AA1C00000000000000007 /* libRuntimeCommon.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 5C0AA1C00000000000000003 /* libRuntimeCommon.a */; };
 /* End PBXBuildFile section */
@@ -1012,6 +1015,9 @@
 		5C0AA1C00000000000000083 /* Boot.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = Boot.cpp; path = src/loader/Boot.cpp; sourceTree = "<group>"; };
 		5C0AA1C00000000000000084 /* Evaluate.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = Evaluate.cpp; path = src/loader/Evaluate.cpp; sourceTree = "<group>"; };
 		5C0AA1C00000000000000085 /* EvaluationPolicy.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = EvaluationPolicy.cpp; path = src/loader/EvaluationPolicy.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000086 /* CommonJs.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = CommonJs.cpp; path = src/loader/CommonJs.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000087 /* PackageJson.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = PackageJson.cpp; path = src/loader/PackageJson.cpp; sourceTree = "<group>"; };
+		5C0AA1C00000000000000088 /* RequireResolver.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = RequireResolver.cpp; path = src/loader/RequireResolver.cpp; sourceTree = "<group>"; };
 		5C0AA1C00000000000000030 /* RuntimeCommonPlatform.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = RuntimeCommonPlatform.mm; sourceTree = "<group>"; };
 		5C0AA1C00000000000000003 /* libRuntimeCommon.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libRuntimeCommon.a; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -1868,6 +1874,9 @@
 				5C0AA1C00000000000000083 /* Boot.cpp */,
 				5C0AA1C00000000000000084 /* Evaluate.cpp */,
 				5C0AA1C00000000000000085 /* EvaluationPolicy.cpp */,
+				5C0AA1C00000000000000086 /* CommonJs.cpp */,
+				5C0AA1C00000000000000087 /* PackageJson.cpp */,
+				5C0AA1C00000000000000088 /* RequireResolver.cpp */,
 			);
 			path = "runtime-common";
 			sourceTree = "<group>";
@@ -2810,6 +2819,9 @@
 				5C0AA1C00000000000000093 /* Boot.cpp in Sources */,
 				5C0AA1C00000000000000094 /* Evaluate.cpp in Sources */,
 				5C0AA1C00000000000000095 /* EvaluationPolicy.cpp in Sources */,
+				5C0AA1C00000000000000096 /* CommonJs.cpp in Sources */,
+				5C0AA1C00000000000000097 /* PackageJson.cpp in Sources */,
+				5C0AA1C00000000000000098 /* RequireResolver.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

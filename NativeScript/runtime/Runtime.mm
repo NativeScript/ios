@@ -541,10 +541,10 @@ void Runtime::RunMainScript() {
 
   std::string failure;
   try {
-    loader::BootResult result = this->moduleInternal_->RunMainModule(isolate, options);
+    const std::string mainEntry = this->moduleInternal_->ResolveMainEntry(isolate);
+    loader::BootResult result = this->moduleInternal_->RunMainModule(isolate, mainEntry, options);
     if (!result.pendingEntry.IsEmpty()) {
-      Local<v8::String> entry =
-          tns::ToV8String(isolate, ResolveMainEntryFromPackageJson(RuntimeConfig.ApplicationPath));
+      Local<v8::String> entry = tns::ToV8String(isolate, mainEntry);
       Local<v8::Function> onRejected;
       if (v8::Function::New(context, OnMainEntryRejectedAfterHandOff, entry).ToLocal(&onRejected)) {
         std::ignore = result.pendingEntry->Catch(context, onRejected);

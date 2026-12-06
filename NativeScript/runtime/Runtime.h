@@ -81,9 +81,6 @@ class Runtime {
 
   void RunScript(const std::string script);
 
-  // This isolate's CommonJS loader, or null before Init() has built it.
-  ModuleInternal* GetModuleInternal() const { return moduleInternal_.get(); }
-
   // The event loop's termination flag (EventLoop::RequestTermination): set
   // before TerminateExecution, so the pumps bail on the request itself.
   void RequestTermination() { eventLoop_->RequestTermination(); }
