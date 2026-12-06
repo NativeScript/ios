@@ -485,9 +485,9 @@ describe("event loop workers", function () {
         jasmine.DEFAULT_TIMEOUT_INTERVAL = this.originalTimeout;
     });
 
-    // An ES module worker entry takes the same RunModule ESM branch — and the
-    // same boot evaluation options — the app's main entry now takes, so these
-    // pin that destination even though the suite cannot re-drive main().
+    // A local ES module worker entry is evaluated without a pump: one whose
+    // top-level await is still running returns its evaluation promise, and
+    // the worker's own loop settles it.
     it("runs a synchronous ES module worker entry, statics and all", function (done) {
         const worker = new Worker("~/tests/esmEntrySyncWorker.mjs");
         worker.onmessage = function (msg) {
@@ -498,11 +498,10 @@ describe("event loop workers", function () {
         worker.postMessage("ping");
     });
 
-    it("runs an ES module worker entry whose top-level await parks past the yield window",
+    it("runs an ES module worker entry whose top-level await parks on a foreground task",
        function (done) {
-        // The park is non-nestable, so the in-place window cannot settle it:
-        // the entry finishes from the real event loop afterwards, and the
-        // message queue enables on settle rather than being lost.
+        // The entry finishes from the worker's event loop, and the message
+        // queue enables on settle rather than losing the message.
         const worker = new Worker("~/tests/esmEntryTlaWorker.mjs");
         worker.onmessage = function (msg) {
             expect(msg.data).toBe("tla-entry:ok:ping");

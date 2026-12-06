@@ -327,6 +327,32 @@ describe("createRequire", function () {
                 });
             });
 
+            it("waits for a module whose top-level await is still running", function (done) {
+                import("~/tests/esm/createrequire/tla-running.mjs").catch(function () {});
+                (function whenAwaiting() {
+                    if (globalThis.__tlaRunningState !== "awaiting") {
+                        __ns__setTimeout(whenAwaiting, 5);
+                        return;
+                    }
+                    onFreshTask(function () {
+                        var req = nsModule.createPumpingRequire(fixtureDir + "/anything.js", {
+                            pumpRunLoop: true,
+                            deadlineSeconds: 5,
+                        });
+                        var stateBefore = globalThis.__tlaRunningState;
+                        var result;
+                        try {
+                            result = req("./tla-running.mjs").value;
+                        } catch (e) {
+                            result = "threw: " + ((e && e.message) || e);
+                        }
+                        expect(stateBefore).toBe("awaiting");
+                        expect(result).toBe("settled");
+                        done();
+                    });
+                })();
+            });
+
             it("keeps the microtask guard unconditional even with pumpRunLoop", function (done) {
                 var req = nsModule.createPumpingRequire(fixtureDir + "/anything.js", {
                     pumpRunLoop: true,

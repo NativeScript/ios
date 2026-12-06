@@ -168,3 +168,49 @@ describe("import of a file that is not .mjs", function () {
         }).catch(fail(done));
     });
 });
+
+// A file module is one instance whichever of import and require() reaches it
+// first, and require() of a module still evaluating further up the stack
+// throws Node's ERR_REQUIRE_CYCLE_MODULE.
+describe("ES module identity across import and require()", function () {
+    function evaluations(name) {
+        return (globalThis.__evaluationCounts || {})[name] || 0;
+    }
+
+    function fail(done) {
+        return function (e) {
+            expect("rejected: " + String((e && e.message) || e)).toBe("resolved");
+            done();
+        };
+    }
+
+    it("gives require() the module import() loaded", function (done) {
+        import("~/tests/esm/evaluation/import-then-require.mjs").then(function (ns) {
+            var required = require("./esm/evaluation/import-then-require.mjs");
+            expect(required).toBe(ns);
+            expect(required.token).toBe(ns.token);
+            expect(evaluations("import-then-require")).toBe(1);
+            done();
+        }, fail(done));
+    });
+
+    it("gives import() the module require() loaded", function (done) {
+        var required = require("./esm/evaluation/require-then-import.mjs");
+        import("~/tests/esm/evaluation/require-then-import.mjs").then(function (ns) {
+            expect(ns).toBe(required);
+            expect(ns.token).toBe(required.token);
+            expect(evaluations("require-then-import")).toBe(1);
+            done();
+        }, fail(done));
+    });
+
+    it("throws ERR_REQUIRE_CYCLE_MODULE for a require() of a module still evaluating",
+       function (done) {
+        import("~/tests/esm/evaluation/cycle-root.mjs").then(function (ns) {
+            expect(ns.code).toBe("ERR_REQUIRE_CYCLE_MODULE");
+            expect(ns.message).toContain("Cannot require() ES Module");
+            expect(ns.message).toContain("in a cycle.");
+            done();
+        }, fail(done));
+    });
+});
