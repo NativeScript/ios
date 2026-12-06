@@ -463,12 +463,9 @@ void Runtime::Init(std::shared_ptr<const nativescript::common::LoaderConfig> loa
 
 namespace loader = nativescript::common::loader;
 
-// The text a boot failure is logged and thrown with: the JsError's message,
-// and the stack of the value it carries when that is an error with one.
-static std::string BootFailureText(Isolate* isolate, Local<Context> context,
-                                   const nativescript::common::JsError& error) {
-  std::string text = error.what();
-  Local<Value> value = error.ToV8(isolate);
+// `text`, then the stack of `value` when it is an error with one.
+static std::string WithStack(Isolate* isolate, Local<Context> context, Local<Value> value,
+                             std::string text) {
   if (value.IsEmpty() || !value->IsObject()) {
     return text;
   }
@@ -481,22 +478,51 @@ static std::string BootFailureText(Isolate* isolate, Local<Context> context,
   return text;
 }
 
+// The one fatal path of a main entry that failed. A C++ exception that no
+// frame catches: the process terminates, in every build and under every
+// uncaughtErrorPolicy.
+[[noreturn]] static void FailMainModule(const std::string& text) {
+  Log(@"Fatal: the main module failed to run: %s", text.c_str());
+  throw NativeScriptException("Fatal: the main module failed to run: " + text);
+}
+
 // The rejection handler of a main entry still pending when boot handed off to
-// UIApplicationMain. It runs as a microtask under the UI run loop, so it
-// reports through the uncaught-error path and never throws C++ through V8.
+// UIApplicationMain. It runs as a microtask under the UI run loop, where no
+// C++ exception may cross V8, so the failure is thrown from a task of its own
+// with no V8 scopes on the stack; the noexcept frame keeps it from unwinding
+// into the run loop.
 static void OnMainEntryRejectedAfterHandOff(const FunctionCallbackInfo<Value>& info) {
   Isolate* isolate = info.GetIsolate();
   if (isolate->IsExecutionTerminating()) {
     return;
   }
+  Local<Context> context = isolate->GetCurrentContext();
   Local<Value> reason = info.Length() > 0 ? info[0] : Local<Value>(v8::Undefined(isolate));
-  try {
-    NativeScriptException::ReportToJsHandlersAndLog(
-        isolate, reason, Local<v8::Message>(), "",
-        "The main entry module's evaluation rejected after UIApplicationMain started:");
-  } catch (...) {
-    Log(@"Fatal: the main entry module's evaluation rejected after UIApplicationMain started, "
-        @"and reporting it failed");
+  std::string message;
+  {
+    TryCatch tc(isolate);
+    Local<Value> messageValue;
+    if (reason->IsObject() &&
+        reason.As<Object>()
+            ->Get(context, tns::ToV8String(isolate, "message"))
+            .ToLocal(&messageValue) &&
+        messageValue->IsString()) {
+      message = tns::ToString(isolate, messageValue);
+    } else if (!reason->IsObject()) {
+      Local<v8::String> reasonText;
+      if (reason->ToString(context).ToLocal(&reasonText)) {
+        message = tns::ToString(isolate, reasonText);
+      }
+    }
+  }
+  const std::string text =
+      WithStack(isolate, context, reason,
+                "Module evaluation promise rejected after UIApplicationMain started: " +
+                    tns::ToString(isolate, info.Data()) + " — " + message);
+  Runtime* runtime = Runtime::GetRuntime(isolate);
+  if (runtime == nullptr ||
+      !runtime->GetEventLoop()->PostInternalBare([text]() noexcept { FailMainModule(text); })) {
+    Log(@"Fatal: the main module failed to run: %s", text.c_str());
   }
 }
 
@@ -516,27 +542,26 @@ void Runtime::RunMainScript() {
   std::string failure;
   try {
     loader::BootResult result = this->moduleInternal_->RunMainModule(isolate, options);
-    Local<v8::Function> onRejected;
-    if (!result.pendingEntry.IsEmpty() &&
-        v8::Function::New(context, OnMainEntryRejectedAfterHandOff).ToLocal(&onRejected)) {
-      std::ignore = result.pendingEntry->Catch(context, onRejected);
+    if (!result.pendingEntry.IsEmpty()) {
+      Local<v8::String> entry =
+          tns::ToV8String(isolate, ResolveMainEntryFromPackageJson(RuntimeConfig.ApplicationPath));
+      Local<v8::Function> onRejected;
+      if (v8::Function::New(context, OnMainEntryRejectedAfterHandOff, entry).ToLocal(&onRejected)) {
+        std::ignore = result.pendingEntry->Catch(context, onRejected);
+      }
     }
     return;
   } catch (NativeScriptException& ex) {
-    // An app whose main module did not run has no defined state to continue
-    // in. Logged before unwinding, in case the terminate handler prints
-    // nothing.
+    // Logged before unwinding, in case the terminate handler prints nothing.
     Log(@"Fatal: the main module failed to run: %s", ex.getMessage().c_str());
     throw;
   } catch (nativescript::common::JsError& ex) {
-    failure = BootFailureText(isolate, context, ex);
+    failure = WithStack(isolate, context, ex.ToV8(isolate), ex.what());
   } catch (nativescript::common::Terminated& ex) {
     failure = ex.what();
   }
-  // Thrown as NativeScriptException so nothing holding a V8 handle unwinds
-  // past the Locker.
-  Log(@"Fatal: the main module failed to run: %s", failure.c_str());
-  throw NativeScriptException("Fatal: the main module failed to run: " + failure);
+  // Out of the catch so nothing holding a V8 handle unwinds past the Locker.
+  FailMainModule(failure);
 }
 
 MaybeLocal<Promise> Runtime::RunModule(const std::string moduleName) {
