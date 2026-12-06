@@ -1574,7 +1574,8 @@ describe("HTTP ESM Loader", function() {
                             "createRequire", "getLoadedModuleUrls", "invalidateModules",
                             "setHttpCacheEnabled"];
             if (typeof nsModule.canonicalizeHttpUrlKey === "function") {
-                expected.push("canonicalizeHttpUrlKey", "remoteUrlMatchesAllowlist");
+                expected.push("canonicalizeHttpUrlKey", "remoteUrlMatchesAllowlist",
+                              "httpFetchDiagnostics", "streamedCompileStats");
             }
             expect(Object.keys(nsModule).sort()).toEqual(expected.sort());
         });

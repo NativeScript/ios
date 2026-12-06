@@ -68,6 +68,30 @@ describe("createRequire", function () {
             expect(req("./target.js").tag).toBe("createrequire-target");
         });
 
+        // The runtime spells a path verbatim after file:// (import.meta.url),
+        // so a '#' in a file URL string is part of the path. A URL object's
+        // href is serialized, so there it starts the fragment.
+        it("keeps a '#' in a file URL string's path", function () {
+            var dir = fixtureDir + "/hash#dir";
+            var fileManager = NSFileManager.defaultManager;
+            fileManager.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(
+                dir, true, null, null);
+            var body = NSString.stringWithString("exports.tag = \"hash-dir-target\";\n");
+            fileManager.createFileAtPathContentsAttributes(
+                dir + "/target.js", body.dataUsingEncoding(NSUTF8StringEncoding), null);
+            try {
+                var req = nsModule.createRequire("file://" + dir + "/anything.js");
+                expect(req("./target.js").tag).toBe("hash-dir-target");
+            } finally {
+                fileManager.removeItemAtPathError(dir, null);
+            }
+        });
+
+        it("drops a URL object's fragment", function () {
+            var req = nsModule.createRequire(new URL("file://" + fixtureDir + "/anything.js#frag"));
+            expect(req("./target.js").tag).toBe("createrequire-target");
+        });
+
         it("still resolves ~ specifiers against the app root", function () {
             var req = nsModule.createRequire(fixtureDir + "/anything.js");
             expect(req("~/tests/esm/createrequire/target.js").tag).toBe("createrequire-target");
