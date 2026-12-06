@@ -174,6 +174,9 @@ describe("import() resolution table", function () {
         ["esm", "./throws.mjs", "rejected:TypeError:import-pin evaluation error"],
         ["esm", "./tla.mjs", "ok:tla"],
         ["esm", "", "rejected:Error:Cannot find module '' (tried )"],
+        ["esmStatic", "static-empty.mjs",
+         "rejected:Error:Failed to instantiate module: ~/tests/esm/import-pin/static-empty.mjs" +
+         " \u2014 Error: Cannot find module '' (tried )"],
         ["esm", "/../tests/esm/import-pin/leaf.mjs", "ok:leaf"],
         ["esm", "~/../tests/esm/import-pin/leaf.mjs", "ok:leaf"],
         ["esm", "/../../etc/x.mjs", "rejected:Error:Cannot find module '/../../etc/x.mjs' (tried <app>/etc/x.mjs)"],
@@ -701,7 +704,8 @@ describe("JSON modules", function () {
     var dir = "~/tests/esm/json-modules/";
 
     function rejection(spec) {
-        return import(dir + spec).then(function () {
+        var options = /\.json$/.test(spec) ? { with: { type: "json" } } : undefined;
+        return import(dir + spec, options).then(function () {
             return null;
         }, function (e) {
             return e;
@@ -741,7 +745,7 @@ describe("JSON modules", function () {
     });
 
     it("keep __proto__ as an own property", function (done) {
-        import(dir + "proto.json").then(function (m) {
+        import(dir + "proto.json", { with: { type: "json" } }).then(function (m) {
             var value = m.default;
             expect(Object.prototype.hasOwnProperty.call(value, "__proto__")).toBe(true);
             expect(Object.getPrototypeOf(value)).toBe(Object.prototype);

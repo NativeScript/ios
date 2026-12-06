@@ -3,8 +3,9 @@
 onmessage = function (msg) {
     close();
     msg.data.forEach(function (spec) {
-        import(spec).then(function () {
-            return import(spec + "?again");
+        var options = /\.json$/.test(spec) ? { with: { type: "json" } } : undefined;
+        import(spec, options).then(function () {
+            return import(spec + "?again", options);
         }).catch(function () {});
     });
 };
