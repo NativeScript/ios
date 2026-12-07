@@ -53,6 +53,26 @@ StringView Make8BitStringView(const std::string& value) {
 // with Network.loadNetworkResource, which we answer from disk.
 constexpr const char* kSourceMapScheme = "nsruntime://";
 
+// A disk path as a URL path: the way back decodes escapes, so a literal '%'
+// (and anything else outside the path characters) must be escaped.
+std::string EncodeUrlPath(const std::string& path) {
+  static constexpr char kHex[] = "0123456789ABCDEF";
+  std::string out;
+  out.reserve(path.size());
+  for (const char ch : path) {
+    const auto c = static_cast<unsigned char>(ch);
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+        (c != 0 && strchr("-._~/!$&'()*+,;=:@", c) != nullptr)) {
+      out += ch;
+    } else {
+      out += '%';
+      out += kHex[c >> 4];
+      out += kHex[c & 0xF];
+    }
+  }
+  return out;
+}
+
 // Opt-out via nativescript.config.ts (serialized into the bundled
 // package.json): `ios: { disableSourceMapURLRewrite: true }`, or the same key
 // at the top level.
@@ -121,7 +141,7 @@ std::string MaybeRewriteSourceMapURL(const std::string& message,
   const std::string origin = tns::ReportedModuleUrl(*path, config);
   params["sourceMapURL"] = origin.rfind("file://", 0) == 0
                                ? kSourceMapScheme + origin.substr(strlen("file://"))
-                               : kSourceMapScheme + *path;
+                               : kSourceMapScheme + EncodeUrlPath(*path);
   return parsed.dump();
 }
 
