@@ -108,21 +108,18 @@ require("./Marshalling/RecordTests");
 require("./Marshalling/VectorTests");
 require("./Marshalling/MatrixTests");
 require("./Marshalling/NSStringTests");
-//import "./Marshalling/TypesTests";
 require("./Marshalling/PointerTests");
 require("./Marshalling/ReferenceTests");
 require("./Marshalling/FunctionPointerTests");
 require("./Marshalling/EnumTests");
 require("./Marshalling/ProtocolTests");
 //
-// import "./Inheritance/ConstructorResolutionTests";
 require("./Inheritance/InheritanceTests");
 require("./Inheritance/ProtocolImplementationTests");
 require("./Inheritance/TypeScriptTests");
 //
 require("./MethodCallsTests");
 require("./StaleWrapperCacheTests");
-//import "./FunctionsTests";
 require("./VersionDiffTests");
 require("./ObjCConstructors");
 //
