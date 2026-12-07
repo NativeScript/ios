@@ -97,7 +97,7 @@ std::string MaybeRewriteSourceMapURL(const std::string& message,
   }
 
   std::optional<std::string> path;
-  if (sourceMapURL.rfind("file://", 0) == 0) {
+  if (sourceMapURL.rfind("file://", 0) == 0 || sourceMapURL.rfind("app:", 0) == 0) {
     path = tns::OriginToPath(sourceMapURL, config);
   } else if (sourceMapURL[0] == '/') {
     path = tns::OriginToPath("file://" + sourceMapURL, config);
@@ -116,12 +116,12 @@ std::string MaybeRewriteSourceMapURL(const std::string& message,
   }
 
   // Spelled as the script's own origin is (file:///app/... for an app file),
-  // which does not change between installs.
+  // which does not change between installs. An app: origin has no file path
+  // to carry, so the map's real path stands in.
   const std::string origin = tns::ReportedModuleUrl(*path, config);
-  if (origin.rfind("file://", 0) != 0) {
-    return message;
-  }
-  params["sourceMapURL"] = kSourceMapScheme + origin.substr(strlen("file://"));
+  params["sourceMapURL"] = origin.rfind("file://", 0) == 0
+                               ? kSourceMapScheme + origin.substr(strlen("file://"))
+                               : kSourceMapScheme + *path;
   return parsed.dump();
 }
 
@@ -1264,6 +1264,11 @@ void JsV8InspectorClient::HandleLoadNetworkResource(uint64_t connectionId, int m
     std::optional<std::string> decoded = tns::FileUrlToPath(fileUrl, *loaderConfig_);
     if (decoded && (!verbatim || *decoded != *verbatim)) {
       candidates.push_back(*decoded);
+    }
+  } else if (url.rfind("app:", 0) == 0) {
+    std::optional<std::string> path = tns::OriginToPath(url, *loaderConfig_);
+    if (path) {
+      candidates.push_back(*path);
     }
   } else {
     // Reply with a protocol error (not success:false) so DevTools falls back

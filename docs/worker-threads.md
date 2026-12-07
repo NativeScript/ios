@@ -294,7 +294,9 @@ A worker's entry name follows Node's `Worker`:
   Node's working directory. A module loaded over `http(s)` resolves them
   against its URL instead.
 - App-root names (`~/x`, `~x`) resolve below the app root, `/` names are
-  device paths, and a URL is used as it is.
+  device paths. A `file:` or `app:` URL names a file the same way, an
+  `http(s)` URL is loaded as it is, and any other scheme throws
+  `ERR_INVALID_URL_SCHEME`.
 - Any other name, a bare one and `~` alone included, throws Node's
   `TypeError` with `code` `ERR_WORKER_PATH` from the constructor.
 
