@@ -348,7 +348,8 @@ MaybeLocal<Object> NsUrlBinding(Local<Context> context) {
       !binding
            ->Set(context, tns::ToV8String(isolate, "URLSearchParams"),
                  searchParams)
-           .FromMaybe(false)) {
+           .FromMaybe(false) ||
+      !nativescript::common::loader::BuildNsUrlBinding(context, binding)) {
     return MaybeLocal<Object>();
   }
   return binding;

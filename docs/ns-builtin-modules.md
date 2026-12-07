@@ -809,7 +809,7 @@ iOS-only** until the Android runtime ships it.
 |---|---|
 | `URL` | The runtime's `URL` constructor: the very function the global of that name was created with, so `require("ns:url").URL === globalThis.URL` unless the app has reassigned the global. |
 | `URLSearchParams` | The runtime's `URLSearchParams` constructor, with the same identity guarantee. |
-| `fileURLToPath(url)` | Converts a `file:` URL — a string or a URL-like object with a string `href` — to a path. |
+| `fileURLToPath(url)` | Converts a `file:` or `app:` URL — a string or a URL-like object with a string `href` — to a path. |
 | `pathToFileURL(path)` | Converts an absolute path to a `file:` URL, returned as an instance of this module's `URL`. |
 
 `URLPattern` remains a global only for now; it has no `node:url` counterpart,
@@ -818,17 +818,27 @@ and nothing in the module needs it.
 The converters parse through `URL`, so `file://localhost/x` is accepted (the
 URL spec folds a `localhost` authority to none) while any other host throws,
 and the query and fragment are never part of the path. `fileURLToPath`
-rejects a non-`file:` scheme and rejects `%2F` in the path rather than
-decoding a separator into it. `pathToFileURL` requires an **absolute** path:
+rejects any other scheme and rejects `%2F` in the path rather than
+decoding a separator into it. An `app:` URL (`app:///<path below the app
+root>`, the runtime's name for an app file, also taken by `import`,
+`require` and `new Worker`) converts to the file's real path in every origin
+mode, so the result works with file APIs; Node accepts only `file:`. A
+`file:` URL in the runtime's own spelling of an app file (the `/app` virtual
+root, so iOS's default `import.meta.url`) gives the real path the same way,
+and every result is the canonical path `require.resolve` gives. Its host
+must be empty or `localhost` too: `app://images/x.png` names no file, where
+`app:///images/x.png` does. A trailing `/` is kept, as for `file:`. `pathToFileURL` requires an **absolute** path:
 Node resolves a relative one against the process working directory, and there
 is no such thing here.
 
 ```js
 import { URL, fileURLToPath, pathToFileURL } from "ns:url";
 
-fileURLToPath("file:///app/src/main.js"); // "/app/src/main.js"
-fileURLToPath("file://localhost/app/a.js"); // "/app/a.js"
-fileURLToPath("file:///app/a.js?v=2#frag"); // "/app/a.js"
+fileURLToPath("file:///data/src/main.js"); // "/data/src/main.js"
+fileURLToPath("file://localhost/data/a.js"); // "/data/a.js"
+fileURLToPath("file:///data/a.js?v=2#frag"); // "/data/a.js"
+fileURLToPath("app:///images/logo.png"); // "<app root>/images/logo.png"
+fileURLToPath("file:///app/images/logo.png"); // the same file
 
 pathToFileURL("/app/my file.js").href; // "file:///app/my%20file.js"
 new URL("./b.js", pathToFileURL("/app/a.js")).pathname; // "/app/b.js"
@@ -839,7 +849,8 @@ The converters' `TypeError` messages are Node's:
 | condition | message |
 |---|---|
 | argument is neither a string nor a URL-like object, or is unparseable | `The "path" argument must be of type string or an instance of URL.` |
-| non-`file:` scheme | `The URL must be of scheme file` |
+| a scheme other than `file:` and `app:` | `The URL must be of scheme file` |
+| an `app:` URL with an opaque path (`app:x.png`) | `File URL path must be absolute` |
 | a host other than `localhost` or empty | `File URL host must be "localhost" or empty` |
 | `%2F` in the path | `File URL path must not include encoded / characters` |
 | `pathToFileURL` given a non-string | `The "path" argument must be of type string.` |
