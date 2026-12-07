@@ -16,11 +16,6 @@ describe("createRequire", function () {
     }
 
     describe("surface", function () {
-        it("ns:module exposes both require factories", function () {
-            expect(typeof nsModule.createRequire).toBe("function");
-            expect(typeof nsModule.createPumpingRequire).toBe("function");
-        });
-
         it("node:module re-exports createRequire and nothing else", function () {
             var nodeModule = require("node:module");
             expect(Object.isFrozen(nodeModule)).toBe(true);
@@ -339,7 +334,7 @@ describe("createRequire", function () {
             it("does not run JS timers under the default pump options", function (done) {
                 onFreshTask(function () {
                     var req = nsModule.createPumpingRequire(fixtureDir + "/anything.js", {
-                        deadlineSeconds: 0.5,
+                        deadlineSeconds: 0.2,
                     });
                     expect(messageOf(function () { req("./timer-tla-gated.mjs"); }))
                         .toContain("Top-level await timed out for ES module");

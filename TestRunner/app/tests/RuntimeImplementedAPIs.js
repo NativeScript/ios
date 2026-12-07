@@ -28,10 +28,6 @@ describe("Performance API canary", () => {
 });
 
 describe("queueMicrotask", () => {
-  it("should be defined as a function", () => {
-    expect(typeof queueMicrotask).toBe("function");
-  });
-
   it("should throw TypeError when callback is not a function", () => {
     expect(() => queueMicrotask(null)).toThrow();
     expect(() => queueMicrotask(42)).toThrow();

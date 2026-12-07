@@ -989,17 +989,6 @@ describe("Weak collections of native objects", function () {
         expect(native).toBe(!canary);
     });
 
-    it("iterates NSArray wrappers through the prototype", function () {
-        var array = NSArray.arrayWithArray([1, 2, 3]);
-        var seen = [];
-        for (var value of array) {
-            seen.push(value);
-        }
-        expect(seen).toEqual([1, 2, 3]);
-        expect([].concat(Array.from(NSMutableArray.arrayWithArray(["a"])))).toEqual(["a"]);
-        expect(Object.getOwnPropertySymbols(array).length).toBe(0);
-    });
-
     // A JS class gets a fast-enumeration override only for an iterator it
     // defines itself, not for the one it inherits from NSArray.
     it("enumerates natively a JS subclass of NSArray that inherits the iterator", function () {

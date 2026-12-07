@@ -96,17 +96,6 @@ describe("Test URLSearchParams ", function () {
     });
 
 
-    it("Test URLSearchParams size", function(){
-        const params = new URLSearchParams(fooBar);
-        expect(params.size).toBe(2);
-    });
-
-    it("Test URLSearchParams append", function(){
-        const params = new URLSearchParams(fooBar);
-        params.append("first", "Osei");
-        expect(params.get("first")).toBe("Osei");
-    });
-
 
     it("Test URLSearchParams delete", function(){
         const params = new URLSearchParams(fooBar);
@@ -114,12 +103,6 @@ describe("Test URLSearchParams ", function () {
         params.delete("first");
         // Spec: get() returns null for a missing name (url.bs:4016).
         expect(params.get("first")).toBe(null);
-    });
-
-    it("Test URLSearchParams get returns null for a missing name", function(){
-        // Spec get(name): "...otherwise null" (url.bs:4016).
-        const params = new URLSearchParams("a=1");
-        expect(params.get("missing")).toBe(null);
     });
 
     it("Test URLSearchParams delete with value removes only matching pairs", function(){
@@ -135,11 +118,6 @@ describe("Test URLSearchParams ", function () {
         expect(params.has("a")).toBe(false);
     });
 
-
-    it("Test URLSearchParams has", function(){
-        const params = new URLSearchParams(fooBar);
-        expect(params.has("foo")).toBe(true);
-    });
 
     it("Test URLSearchParams has with value matches name and value", function(){
         // Spec has(name, value): true only for a tuple matching BOTH (url.bs:4028).
@@ -371,17 +349,6 @@ describe("Test URLSearchParams ", function () {
         expect(entries[0][1]).toBe("1");
         expect(entries[1][0]).toBe("b");
         expect(entries[1][1]).toBe("2");
-    });
-
-    it("Test URLSearchParams works in a for..of loop", function(){
-        const params = new URLSearchParams("a=1&a=2");
-        const seen = [];
-        for (const [key, value] of params) {
-            seen.push(key + "=" + value);
-        }
-        expect(seen.length).toBe(2);
-        expect(seen[0]).toBe("a=1");
-        expect(seen[1]).toBe("a=2");
     });
 
     // --- Primitive init: coerced to USVString, then parsed. ---

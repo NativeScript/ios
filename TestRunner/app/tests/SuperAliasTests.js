@@ -252,8 +252,12 @@ describe("this.super aliases at worker teardown", function () {
         var worker = new Worker("~/shared/Workers/EvalWorker.js");
         worker.onmessage = function (msg) {
             expect(msg.data).toBe("ready");
+            // Posted only after the worker runtime's teardown has disposed
+            // its registered objects.
+            worker.addEventListener("nsworkerended", function () {
+                done();
+            });
             worker.terminate();
-            setTimeout(done, 600);
         };
         worker.onerror = function (e) {
             expect(String(e && e.message ? e.message : e)).toBe("<no worker error>");

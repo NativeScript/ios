@@ -1126,9 +1126,6 @@ describe(module.id, function () {
         expect(actual).toBe('static setDerivedCategoryProperty: calledstatic derivedCategoryProperty called');
     });
 
-    // Runs on both simulator and device: libffi 3.7.1 (this branch's libffi
-    // update) fixed ObjC exception unwinding through ffi_call on the arm64
-    // simulator, so the former isSimulator skip is obsolete.
     it('Throw_ObjC_exceptions_to_JavaScript', function () {
         try {
             NSArray.alloc().init().objectAtIndex(3);
@@ -1139,8 +1136,7 @@ describe(module.id, function () {
             expect(e.nativeException.reason).toContain("beyond bounds");
             expect(e.nativeException.name).toBe("NSRangeException");
 
-            // The callstack-content assertions below are environmental (symbol
-            // names differ across simulator/device); keep only a loose count check.
+            // Symbol names differ between simulator and device builds.
             expect(e.nativeException.callStackSymbols.count).toBeGreaterThan(0);
         }
     });
@@ -1165,15 +1161,4 @@ describe(module.id, function () {
 
         expect(i.x).toBe(2);
     });
-
-    //  it("Prototype.put", function () {
-    //     var i = TNSBaseInterface.extend({}).alloc().init();
-    //     TNSBaseInterface.prototype.baseMethod = function(x) {
-    //         this.x = x;
-    //     }
-    //     i.callBaseMethod(false);
-    //     expect(i.x).toBe(undefined);
-    //     i.callBaseMethod(true);
-    //     expect(i.x).toBe(2);
-    //  });
 });

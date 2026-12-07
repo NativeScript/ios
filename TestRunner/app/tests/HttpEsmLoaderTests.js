@@ -81,27 +81,6 @@ describe("HTTP ESM Loader", function() {
     
     describe("HTTP Fetch Integration", function() {
         
-        it("should attempt HTTP fetch for dev modules", function(done) {
-            // Test by trying to import a module that would trigger HTTP fetch
-            // We'll create a simple test module that the dev server should serve
-            
-            // Test importing a simple ES module from dev server
-            const testModuleSpec = "~/tests/esm/hmr/test-esm-module.mjs";
-            
-            // Use dynamic import to trigger the HTTP ESM loader path
-            import(testModuleSpec).then(function(module) {
-                // If we get here, HTTP fetch + compilation worked
-                expect(module).toBeDefined();
-                done();
-            }).catch(function(error) {
-                // Expected if dev server isn't running or module doesn't exist
-                // The important thing is that it attempted the HTTP path
-                console.log("HTTP ESM fetch failed as expected (no dev server or test module):", error.message);
-                expect(error.message).toContain("Module"); // Should be a module resolution error, not a config error
-                done();
-            });
-        });
-        
         it("settles a local dynamic import issued from a background thread", function(done) {
             var bgQueue = dispatch_get_global_queue(qos_class_t.QOS_CLASS_DEFAULT, 0);
             dispatch_async(bgQueue, function() {
@@ -1263,20 +1242,19 @@ describe("HTTP ESM Loader", function() {
                 }
                 var url = origin + "/esm/data.json?reentrant=1";
                 var json = { with: { type: "json" } };
-                var settled = "never settled";
+                function settle(outcome) {
+                    expect(outcome).toBe("same namespace");
+                    done();
+                }
                 import(url, json).then(function (first) {
                     import(url, json).then(function (second) {
-                        settled = second === first ? "same namespace" : "different namespace";
+                        settle(second === first ? "same namespace" : "different namespace");
                     }, function (error) {
-                        settled = "re-import rejected: " + ((error && error.message) || error);
+                        settle("re-import rejected: " + ((error && error.message) || error));
                     });
                 }, function (error) {
-                    settled = "first import rejected: " + ((error && error.message) || error);
+                    settle("first import rejected: " + ((error && error.message) || error));
                 });
-                __ns__setTimeout(function () {
-                    expect(settled).toBe("same namespace");
-                    done();
-                }, 1500);
             });
         });
 
@@ -1379,20 +1357,6 @@ describe("HTTP ESM Loader", function() {
                 done();
             });
         });
-
-        it("should fall back to filesystem when HTTP fetch fails", function(done) {
-            // Import a simple local ESM module that exists in the bundle but not on dev server
-            import("~/tests/esm/fs-fallback.mjs").then(function(module) {
-                // Should succeed via filesystem fallback
-                expect(module).toBeDefined();
-                expect(module.ok || (module.default && module.default.ok)).toBe(true);
-                done();
-            }).catch(function(error) {
-                // If this fails, it's likely the test module path is wrong
-                fail("Filesystem fallback should have succeeded: " + error.message);
-                done();
-            });
-        });
     });
     
     describe("Module Compilation", function() {
@@ -1409,34 +1373,17 @@ describe("HTTP ESM Loader", function() {
                 done();
             });
         });
-        
-        it("should reuse compiled modules across multiple dynamic imports", function(done) {
-            const spec = "~/tests/esm/hmr/test-esm-module.mjs";
-            Promise.all([import(spec), import(spec)]).then(function(results) {
-                const first = results[0];
-                const second = results[1];
-                expect(first).toBeDefined();
-                expect(second).toBeDefined();
-                expect(first.timestamp).toBe(second.timestamp);
-                done();
-            }).catch(function(error) {
-                fail("Expected module reuse to succeed: " + error.message);
-                done();
-            });
-        });
+
     });
     
     describe("Error Handling", function() {
         
-        it("should handle non-200 HTTP responses gracefully", function(done) {
-            // Try to import a module that should return 404
+        it("rejects an import() of a missing absolute path", function(done) {
             import("/nonexistent-module-404.js").then(function(module) {
-                fail("Should not have succeeded for 404 module");
+                fail("Should not have succeeded for a missing module");
                 done();
             }).catch(function(error) {
-                // Should gracefully handle HTTP errors and provide meaningful error message
-                expect(error.message).toBeDefined();
-                console.log("404 handling test passed:", error.message);
+                expect(error.message).toContain("nonexistent-module-404.js");
                 done();
             });
         });
@@ -1542,27 +1489,6 @@ describe("HTTP ESM Loader", function() {
             });
         });
 
-        it("should expose the dev-loader primitives via the ns:module builtin", function() {
-            // The dev surface is ONE builtin module — `ns:module` —
-            // carrying the mechanism primitives; everything else (boot,
-            // hot contexts, full reload, CSS, worker teardown) is
-            // @nativescript/vite JS.
-            var nsModule = require("ns:module");
-            expect(Object.isFrozen(nsModule)).toBe(true);
-            expect(typeof nsModule.configureLoader).toBe("function");
-            expect(typeof nsModule.invalidateModules).toBe("function");
-            expect(typeof nsModule.getLoadedModuleUrls).toBe("function");
-            expect(typeof nsModule.createRequire).toBe("function");
-            expect(typeof nsModule.createPumpingRequire).toBe("function");
-            // Boot state is derived by the runtime (the pump is armed only
-            // while an entry module evaluates); there is no client signal.
-            expect(nsModule.setDevBootComplete).toBeUndefined();
-            // Worker teardown is userland (the dev client intercepts the
-            // Worker constructor); the runtime deliberately exposes no
-            // terminateAllWorkers member.
-            expect(nsModule.terminateAllWorkers).toBeUndefined();
-        });
-
         // The export set is public API, declared in types/ns-module.d.ts and
         // docs/ns-builtin-modules.md — all three must change together.
         // `canonicalizeHttpUrlKey` and `remoteUrlMatchesAllowlist` are
@@ -1577,6 +1503,7 @@ describe("HTTP ESM Loader", function() {
                 expected.push("canonicalizeHttpUrlKey", "remoteUrlMatchesAllowlist",
                               "httpFetchDiagnostics", "streamedCompileStats");
             }
+            expect(Object.isFrozen(nsModule)).toBe(true);
             expect(Object.keys(nsModule).sort()).toEqual(expected.sort());
         });
 

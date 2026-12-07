@@ -2,7 +2,7 @@
 // run timers to see it settle.
 globalThis.__tlaRunningState = "awaiting";
 await new Promise(function (resolve) {
-    __ns__setTimeout(resolve, 500);
+    __ns__setTimeout(resolve, 200);
 });
 export const value = "settled";
 globalThis.__tlaRunningState = "settled";

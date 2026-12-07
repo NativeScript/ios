@@ -185,22 +185,6 @@ describe("event loop ordered macrotasks", function () {
         }, 30);
     }
 
-    // Two matured runtime timers ahead of a foreign one: the default build
-    // yields a runloop pass between matured timers (setTimeout(fn, 0) is how
-    // apps yield to native), so the second is re-armed after the foreign
-    // timer. Only a build with NS_EXACT_TIMER_ORDERING=1 passes these.
-    xit("keeps due-time order with foreign timers behind an earlier overdue timer", function (done) {
-        const order = [];
-        __ns__setTimeout(() => order.push("ns10"), 10);
-        expectDueOrderAfterBusyWait(order, ["ns10", "ns20", "nstimer25", "ns30"], null, done);
-    });
-
-    xit("keeps due-time order with foreign timers behind an earlier macrotask", function (done) {
-        const order = [];
-        __ns__queueMacrotask(() => order.push("macro"));
-        expectDueOrderAfterBusyWait(order, ["macro", "ns20", "nstimer25", "ns30"], null, done);
-    });
-
     it("keeps due-time order with foreign timers when a timer is scheduled after they matured", function (done) {
         const order = [];
         let late;
@@ -250,18 +234,13 @@ describe("event loop unhandled rejections", function () {
                 e.preventDefault();
                 events.push("unhandled");
             };
-            const onHandled = () => events.push("handled");
-            global.addEventListener("unhandledrejection", onUnhandled);
-            global.addEventListener("rejectionhandled", onHandled);
-            let rejected;
-            const cleanup = schedule(() => {
-                rejected = Promise.reject(new Error("reported before the next task"));
-                events.push("reject");
-            }, () => {
-                rejected.catch(() => { });
-                events.push("handle");
-            });
-            foreignSetTimeout(() => {
+            let finished = false;
+            let cleanup;
+            const finish = () => {
+                if (finished) {
+                    return;
+                }
+                finished = true;
                 global.removeEventListener("unhandledrejection", onUnhandled);
                 global.removeEventListener("rejectionhandled", onHandled);
                 if (cleanup) {
@@ -269,7 +248,24 @@ describe("event loop unhandled rejections", function () {
                 }
                 expect(events).toEqual(["reject", "unhandled", "handle", "handled"]);
                 done();
-            }, 100);
+            };
+            // rejectionhandled is the last event of a passing run; without the
+            // early report it never fires and the timer settles the spec.
+            const onHandled = () => {
+                events.push("handled");
+                finish();
+            };
+            global.addEventListener("unhandledrejection", onUnhandled);
+            global.addEventListener("rejectionhandled", onHandled);
+            let rejected;
+            cleanup = schedule(() => {
+                rejected = Promise.reject(new Error("reported before the next task"));
+                events.push("reject");
+            }, () => {
+                rejected.catch(() => { });
+                events.push("handle");
+            });
+            foreignSetTimeout(finish, 1000);
         });
     }
 
@@ -457,21 +453,14 @@ describe("event loop top-level await", function () {
     });
 
     it("dynamic import of a TLA module blocked on a foreground task settles", function (done) {
-        let importSettled = false;
         import("~/tests/esm/tla-foreground-task-import.mjs").then(mod => {
-            importSettled = true;
-            expect(mod.value).toBe("ok");
-        }).catch(e => {
-            importSettled = true;
-            fail("dynamic import rejected: " + e);
-        });
-        __ns__setTimeout(() => {
-            // the module itself must have completed from the loop by now...
             expect(globalThis.__tlaImportProbeDone).toBe("ok");
-            // ...and the import promise must have observed that completion
-            expect(importSettled).toBe(true);
+            expect(mod.value).toBe("ok");
             done();
-        }, 300);
+        }).catch(e => {
+            expect("dynamic import rejected: " + e).toBe("dynamic import resolved");
+            done();
+        });
     });
 });
 
@@ -546,14 +535,18 @@ describe("event loop workers", function () {
             parentSawError = true;
         };
         worker.onmessage = function (msg) {
-            expect(msg.data).toBe("handled:entry-rejected-handled");
-            // Give the parent hop a turn it must not take: a truthy return from
-            // the worker's handler stops propagation, as it does on the web.
-            __ns__setTimeout(function () {
+            if (msg.data === "sync") {
+                // A truthy return from the worker's handler stops propagation,
+                // as it does on the web.
                 expect(parentSawError).toBe(false);
                 worker.terminate();
                 done();
-            }, 200);
+                return;
+            }
+            expect(msg.data).toBe("handled:entry-rejected-handled");
+            // Echoed only after the worker finished reporting the rejection,
+            // so a parent hop it wrongly took would arrive first.
+            worker.postMessage("sync");
         };
     });
 
@@ -665,8 +658,8 @@ describe("event loop workers", function () {
             for (let i = 0; i < 20; i++) {
                 worker.postMessage("queued-" + i);
             }
+            worker.addEventListener("nsworkerended", function () { done(); });
             worker.terminate();
-            __ns__setTimeout(done, 500);
         };
         worker.postMessage("alive");
     });

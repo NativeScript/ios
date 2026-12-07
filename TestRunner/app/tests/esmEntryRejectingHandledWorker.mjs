@@ -5,6 +5,9 @@ globalThis.onerror = function (error) {
     postMessage("handled:" + String((error && error.message) || error));
     return true;
 };
+globalThis.onmessage = function (msg) {
+    postMessage(msg.data);
+};
 
 const i32 = new Int32Array(new SharedArrayBuffer(4));
 const wait = Atomics.waitAsync(i32, 0, 0);
