@@ -1984,13 +1984,19 @@ Local<Value> Interop::CallFunctionInternal(MethodCall& methodCall) {
     ffi_call(parametrizedCall->Cif, FFI_FN(methodCall.functionPointer_), call.ResultBuffer(),
              call.ArgsArray());
   } @catch (NSException* e) {
+    std::free(errorRef);
+
+    // A call made with the isolate unlocked (UIApplicationMain, from Tasks) has
+    // no JS caller to hand the exception to, and V8 may not be touched here.
+    Isolate* isolate = v8::Isolate::TryGetCurrent();
+    if (isolate == nullptr || !v8::Locker::IsLocked(isolate)) {
+      @throw;
+    }
+
     // Preserve the original NSException: build a JS Error carrying its name and
     // reason, and attach the wrapped native object as `nativeException` (mirrors
     // the NSError-out path below). Throw it via NativeScriptException so the JS
     // catch handler receives exactly this object.
-    std::free(errorRef);
-
-    Isolate* isolate = v8::Isolate::GetCurrent();
     Local<Context> context = isolate->GetCurrentContext();
 
     NSString* nsName = [e name];

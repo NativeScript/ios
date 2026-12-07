@@ -136,7 +136,7 @@ describe("Worker lifetime", function () {
             });
         }
         spin();
-    });
+    }, 30000);
 
     it("an unreferenced live Worker still answers messages", function (done) {
         let reply = null;

@@ -3,6 +3,8 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 
+#include <atomic>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <limits>
@@ -13,6 +15,7 @@
 #include <vector>
 
 #include "Common.h"
+#include "ns/Loop.h"
 #include "v8-platform.h"
 
 // 1: JS timers keep exact fire-date order with foreign runloop timers at the
@@ -98,11 +101,11 @@ class OrderedTaskSource {
  * sibling, possibly on this loop), so Shutdown moves the lanes out and lets
  * them die after the unlock.
  */
-class EventLoop {
+class EventLoop : public nativescript::common::Loop {
  public:
   explicit EventLoop(v8::Isolate* isolate) : isolate_(isolate) {}
 
-  ~EventLoop();
+  ~EventLoop() override;
 
   /**
    * Attaches both lanes to the calling thread's CFRunLoop and flushes work
@@ -153,8 +156,8 @@ class EventLoop {
 
   // internal lane: runs on the home thread as soon as the runloop polls.
   // Returns false if the post was dropped (loop already shut down).
-  bool PostInternal(std::function<void()> fn);
-  bool PostInternalDelayed(std::function<void()> fn, double delayMs);
+  bool PostInternal(std::function<void()> fn) override;
+  bool PostInternalDelayed(std::function<void()> fn, double delayMs) override;
 
   /**
    * Internal-lane post whose fn does its OWN isolate ceremony: RunEntry skips
@@ -168,16 +171,17 @@ class EventLoop {
 
   /**
    * Posts a v8 foreground task into the internal lane. Called by the
-   * platform's per-isolate v8::TaskRunner adapter, from any thread.
+   * platform's per-isolate v8::TaskRunner adapter, from any thread. False
+   * when the loop has stopped and dropped the task.
    */
-  void PostV8Task(std::unique_ptr<v8::Task> task, bool nestable,
-                  double delaySeconds);
+  bool PostV8Task(std::unique_ptr<v8::Task> task, bool nestable,
+                  double delaySeconds) override;
 
   /**
    * True once Shutdown ran. A stopped loop found in the platform registry for
    * a (reused) isolate pointer is stale and must be replaced.
    */
-  bool IsStopped();
+  bool IsStopped() override;
 
   /**
    * Runs the internal-lane v8 tasks that are due and nestable, bounded to the
@@ -186,7 +190,30 @@ class EventLoop {
    * tasks and plain function posts stay queued and run from their own wakeups
    * after the loop unwinds.
    */
-  void RunNestableV8Tasks();
+  void RunNestableV8Tasks() override;
+
+  /**
+   * See nativescript::common::Loop::PumpUntil. A kPlatformWork slice is a
+   * default-mode CFRunLoop slice, so it also runs non-nestable tasks, bare
+   * posts, ordered entries and JS timers.
+   */
+  nativescript::common::PumpResult PumpUntil(
+      const nativescript::common::Deadline& deadline,
+      const std::function<bool()>& settled, nativescript::common::PumpMode mode,
+      const std::function<void(int waitMs)>& idle = nullptr) override;
+
+  /**
+   * Records that termination was requested for this loop's isolate. Called on
+   * the requesting thread before TerminateExecution: V8 reports a termination
+   * only once running JS materializes it, and a pump parked on a promise
+   * nothing settles runs none, so without the flag it would spend its whole
+   * deadline. One-way: a worker never un-terminates.
+   */
+  void RequestTermination();
+  bool TerminationRequested() const override;
+
+  // False until BindToCurrentThread has run.
+  bool IsOnHomeThread() const override;
 
   /**
    * Runs at most one due ordered-lane item (an entry, a timer, or a
@@ -271,6 +298,9 @@ class EventLoop {
   CFRunLoopSourceRef internalSource_ = nullptr;
   CFRunLoopTimerRef internalTimer_ = nullptr;
   bool stopped_ = false;
+  std::atomic<bool> terminationRequested_{false};
+  // pthread_threadid_np of the bound thread; 0 while unbound
+  std::atomic<uint64_t> homeThreadId_{0};
 };
 
 }  // namespace tns

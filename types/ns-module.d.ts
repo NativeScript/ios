@@ -120,6 +120,8 @@ declare module "ns:module" {
    * Empties the loader's HTTP cache for every origin, for the whole process.
    * The next fetch of any module goes to the server, in this launch and in
    * later ones. The app's own HTTP cache is not touched.
+   *
+   * Throws `Error` if the cache could not be removed from disk.
    */
   export function clearHttpCache(): void;
 

@@ -90,11 +90,14 @@ declare module "ns:url" {
   };
 
   /**
-   * Converts a `file:` URL to an absolute path, percent-decoding it. Accepts
-   * a string or any object with a string `href` (so a `URL` from another
-   * realm works too). Throws a `TypeError` for a value that does not parse as
-   * a URL, a scheme other than `file:`, a host other than empty or
-   * `localhost`, or an encoded `/` in the path.
+   * Converts a `file:` URL to an absolute path, percent-decoding it, or an
+   * `app:` URL (`app:///<path below the app root>`) to the app file's real
+   * path, as it does a `file:` URL in the runtime's own spelling of an app
+   * file (such as iOS's `file:///app/…`). Accepts a string or any object with a string `href` (so a `URL`
+   * from another realm works too). Throws a `TypeError` for a value that does
+   * not parse as a URL, a scheme other than `file:` or `app:`, a host other
+   * than empty or `localhost`, an encoded `/` in the path, or an `app:` URL
+   * with an opaque path (`app:x.png`).
    */
   export function fileURLToPath(url: string | { readonly href: string }): string;
 

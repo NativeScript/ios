@@ -89,22 +89,27 @@ describe("Large file modules", function () {
         return name + String((error && error.message) || error);
     }
 
-    function modifiedSeconds(path) {
+    function fileAttributes(path) {
         var attributes = fileManager.attributesOfItemAtPathError(path, null);
         // NSDate arrives as a JS Date.
         var date = attributes && attributes.objectForKey("NSFileModificationDate");
-        return date ? Math.floor(date.getTime() / 1000) : -1;
+        return {
+            seconds: date ? Math.floor(date.getTime() / 1000) : -1,
+            size: attributes ? Number(attributes.objectForKey("NSFileSize")) : -1,
+        };
     }
 
-    // Resolves once a code cache stamped with `path`'s current modification
-    // time exists, the one the runtime treats as fresh.
+    // Resolves once a code cache describing `path` as it is now exists: its
+    // header records the source's size and modification time (seconds, then
+    // nanoseconds), which the runtime checks before using it.
     function freshCodeCache(path) {
         var deadline = Date.now() + 5000;
         return new Promise(function (resolve, reject) {
             (function poll() {
-                var source = modifiedSeconds(path);
+                var source = fileAttributes(path);
                 if (codeCacheEntries(path).some(function (entry) {
-                        return modifiedSeconds(entry) === source;
+                        return entry.sourceSize === source.size &&
+                               entry.token.split(".")[0] === String(source.seconds);
                     })) {
                     resolve();
                 } else if (Date.now() > deadline) {
@@ -172,18 +177,57 @@ describe("Large file modules", function () {
         });
     }
 
-    // Names in the caches directory of `path`'s module code cache.
+    // The header of the code cache file at `file`: little-endian "NSCC",
+    // version, kind, key length, u64 source size, token length, payload
+    // length, from version 2 the module format, then the key and the
+    // freshness token.
+    function readCodeCacheHeader(file) {
+        var data = NSData.dataWithContentsOfFile(file);
+        if (!data || data.length < 32) {
+            return null;
+        }
+        var bytes = new Uint8Array(interop.bufferFromData(data));
+        var view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]) !== "NSCC") {
+            return null;
+        }
+        var version = view.getUint32(4, true);
+        var keyLength = view.getUint32(12, true);
+        var tokenLength = view.getUint32(24, true);
+        var keyStart = version >= 2 ? 36 : 32;
+        var decode = function (start, length) {
+            return String.fromCharCode.apply(null, bytes.subarray(start, start + length));
+        };
+        return {
+            file: file,
+            kind: view.getUint32(8, true),
+            sourceSize: view.getUint32(16, true) + view.getUint32(20, true) * 0x100000000,
+            key: decode(keyStart, keyLength),
+            token: decode(keyStart + keyLength, tokenLength),
+        };
+    }
+
+    // The ES module code caches whose header names `path`.
     function codeCacheEntries(path) {
-        // NSCachesDirectory in NSUserDomainMask, where the runtime keeps them.
+        // NSCachesDirectory in NSUserDomainMask, the same AppCachesDirectory()
+        // the runtime resolves.
         var caches = String(fileManager.URLsForDirectoryInDomains(13, 1).firstObject.path);
-        var suffix = "-" + path.split("/").slice(-1)[0] + ".mcache";
+        if (NSProcessInfo.processInfo.macCatalystApp && caches.indexOf("/Library/Containers/") < 0) {
+            caches += "/" + NSBundle.mainBundle.bundleIdentifier;
+        }
+        var dir = caches + "/NativeScript/CodeCache";
         var found = [];
-        var names = fileManager.contentsOfDirectoryAtPathError(caches, null);
+        var names = fileManager.contentsOfDirectoryAtPathError(dir, null);
         for (var i = 0; names && i < names.count; i++) {
             var name = String(names.objectAtIndex(i));
-            if (name.length > suffix.length && name.slice(-suffix.length) === suffix &&
-                name.indexOf("large-" + runId) !== -1) {
-                found.push(caches + "/" + name);
+            if (name.slice(-".mcache".length) !== ".mcache") {
+                continue;
+            }
+            var header = readCodeCacheHeader(dir + "/" + name);
+            // The key is the path relative to the app root.
+            if (header && header.kind === 2 &&
+                (path === header.key || path.slice(-header.key.length - 1) === "/" + header.key)) {
+                found.push(header);
             }
         }
         return found;
@@ -489,6 +533,28 @@ describe("Large file modules", function () {
         }).catch(failWith(done));
     });
 
+    it("reports source positions for a module loaded from its code cache", function (done) {
+        if (isDebugBuild) {
+            pending("the development flavor writes no code caches");
+            done();
+            return;
+        }
+        var module = writeBig("consume", "file-consume", CONSUME_LINES);
+        expect(module.body.length).toBeGreaterThan(CACHE_CONSUME_THRESHOLD);
+        var firstPosition;
+        import(module.spec + "?v=1").then(function (mod) {
+            firstPosition = errorPosition(mod);
+            expect(firstPosition.split(":")[0]).toBe(String(module.stackLine));
+            return freshCodeCache(module.path);
+        }).then(function () {
+            return import(module.spec + "?v=2");
+        }).then(function (mod) {
+            expectWholeBody(mod, "file-consume", CONSUME_LINES, 2);
+            expect(errorPosition(mod)).toBe(firstPosition);
+            done();
+        }).catch(failWith(done));
+    });
+
     it("writes a code cache only outside the development flavor", function (done) {
         var module = writeBig("cache-probe", "file-cache-probe", LINES);
         import(module.spec).then(function (mod) {
@@ -499,7 +565,7 @@ describe("Large file modules", function () {
                 if (entries.length > 0 || Date.now() > deadline) {
                     expect(entries.length).toBe(isDebugBuild ? 0 : 1);
                     for (var i = 0; i < entries.length; i++) {
-                        fileManager.removeItemAtPathError(entries[i], null);
+                        fileManager.removeItemAtPathError(entries[i].file, null);
                     }
                     done();
                     return;
@@ -546,6 +612,34 @@ describe("Large file modules", function () {
             done();
         };
     });
+
+    it("survives imports issued by workers that are closing themselves", function (done) {
+        var WORKERS = 6;
+        var large = writeBig("closing", "file-closing", 20000).spec;
+        var small = writeBig("closing-small", "file-closing-small", LINES).spec;
+        var wt = require("node:worker_threads");
+        var exits = [];
+
+        function importOnMain() {
+            var module = writeBig("after-closing", "file-after-closing", LINES);
+            import(module.spec).then(function (mod) {
+                expectWholeBody(mod, "file-after-closing", LINES);
+                done();
+            }).catch(failWith(done));
+        }
+
+        for (var i = 0; i < WORKERS; i++) {
+            var worker = new wt.Worker("~/tests/fileModuleCloseImportWorker.js");
+            worker.on("exit", function (code) {
+                exits.push(code);
+                if (exits.length === WORKERS) {
+                    expect(exits).toEqual(exits.map(function () { return 0; }));
+                    importOnMain();
+                }
+            });
+            worker.postMessage([large, small, "./esm/import-pin/data.json", "./esm/missing-" + i + ".mjs"]);
+        }
+    }, 60000);
 
     it("survives workers terminated while their large modules load", function (done) {
         // Each worker is terminated a little later after issuing its import,

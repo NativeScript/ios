@@ -551,7 +551,7 @@ apply, worker teardown) belongs to whatever tooling drives it.
 | `invalidateModules(urls)` | Evicts the given URLs (canonicalized) from the module registry, so the next import of each requests it again. While the HTTP cache is on, that request goes through it, so the server's caching headers decide whether it reaches the network; see [HTTP caching](#http-caching). Takes an array of strings; throws `TypeError` otherwise. |
 | `getLoadedModuleUrls()` | The **URL-like** keys currently in the module registry, as an array of strings (used to compute full-reload eviction sets). A key qualifies when it starts with `blob:` or contains `://` — plain filesystem paths are deliberately excluded, because a reload computes its eviction set from what a server can re-serve. |
 | `setHttpCacheEnabled(enabled)` | Turns the loader's HTTP cache on or off for the whole process, workers included; see [Turning the cache off and clearing it](#turning-the-cache-off-and-clearing-it). Throws `TypeError` unless `enabled` is a boolean. |
-| `clearHttpCache()` | Empties the loader's HTTP cache for every origin, for the whole process and for later launches. |
+| `clearHttpCache()` | Empties the loader's HTTP cache for every origin, for the whole process and for later launches. Throws `Error` if the cache could not be removed from disk. |
 | `createRequire(filenameOrURL)` | A `require` resolving against `filenameOrURL`'s directory (a trailing slash names the directory itself). Accepts an absolute path string, a `file:` URL string, or a URL object; anything else throws `TypeError`, and an `http(s)` base is refused outright because `require()` of a dev-served module is not supported — import those. ES module graphs load under Node's `require(esm)` rule: a graph containing top-level await is refused before it evaluates. |
 | `createPumpingRequire(filenameOrURL, options?)` | Same argument contract and same resolution, but an ES module graph with top-level await is evaluated by driving the loop until it settles, instead of being refused. **Callable only from a task context.** See [Pumping requires](#pumping-requires). |
 
@@ -618,9 +618,11 @@ const config = require("./config.json");
 const helper = require("./helpers/format.js");
 ```
 
-Neither require implements `require.resolve`, `require.cache`, or
-`require.main`. They are **absent** rather than throwing, so a feature check
-works; adding them is a change to this specification first.
+Every require has `require.resolve(request[, { paths }])`,
+`require.resolve.paths(request)` and `require.main` (see
+[`require()` resolution](#require-resolution)). `require.cache` is **absent**
+rather than throwing, so a feature check works; adding it is a change to this
+specification first.
 
 Debug builds additionally carry `canonicalizeHttpUrlKey(url)`, a pure test
 diagnostic that takes a string and throws
@@ -629,7 +631,12 @@ diagnostic that takes a string and throws
 build with `allowRemoteModules` on would fetch `url` under a
 `security.remoteModuleAllowlist` of `entries` (`true` for `[]`) and throws
 `remoteUrlMatchesAllowlist expects a URL string and an array of strings`
-otherwise; release builds omit both. Missing members are simply absent — never
+otherwise. They also carry `httpFetchDiagnostics(url)`, which returns how the
+loader would fetch `url` (`{ transport, hostClass, concurrency }`) and throws
+`httpFetchDiagnostics expects a URL string` otherwise, and
+`streamedCompileStats()`, which returns the process's background module
+compile counters (`{ finalized, discarded, fellBack, running, teardownWaits }`).
+Release builds omit all four. Missing members are simply absent — never
 present-but-throwing — so feature checks work. The module is registered in
 every build: the security boundary for remote module loading sits at the
 network layer (`security.allowRemoteModules` in nativescript.config, enforced
@@ -802,7 +809,7 @@ iOS-only** until the Android runtime ships it.
 |---|---|
 | `URL` | The runtime's `URL` constructor: the very function the global of that name was created with, so `require("ns:url").URL === globalThis.URL` unless the app has reassigned the global. |
 | `URLSearchParams` | The runtime's `URLSearchParams` constructor, with the same identity guarantee. |
-| `fileURLToPath(url)` | Converts a `file:` URL — a string or a URL-like object with a string `href` — to a path. |
+| `fileURLToPath(url)` | Converts a `file:` or `app:` URL — a string or a URL-like object with a string `href` — to a path. |
 | `pathToFileURL(path)` | Converts an absolute path to a `file:` URL, returned as an instance of this module's `URL`. |
 
 `URLPattern` remains a global only for now; it has no `node:url` counterpart,
@@ -811,17 +818,27 @@ and nothing in the module needs it.
 The converters parse through `URL`, so `file://localhost/x` is accepted (the
 URL spec folds a `localhost` authority to none) while any other host throws,
 and the query and fragment are never part of the path. `fileURLToPath`
-rejects a non-`file:` scheme and rejects `%2F` in the path rather than
-decoding a separator into it. `pathToFileURL` requires an **absolute** path:
+rejects any other scheme and rejects `%2F` in the path rather than
+decoding a separator into it. An `app:` URL (`app:///<path below the app
+root>`, the runtime's name for an app file, also taken by `import`,
+`require` and `new Worker`) converts to the file's real path in every origin
+mode, so the result works with file APIs; Node accepts only `file:`. A
+`file:` URL in the runtime's own spelling of an app file (the `/app` virtual
+root, so iOS's default `import.meta.url`) gives the real path the same way,
+and every result is the canonical path `require.resolve` gives. Its host
+must be empty or `localhost` too: `app://images/x.png` names no file, where
+`app:///images/x.png` does. A trailing `/` is kept, as for `file:`. `pathToFileURL` requires an **absolute** path:
 Node resolves a relative one against the process working directory, and there
 is no such thing here.
 
 ```js
 import { URL, fileURLToPath, pathToFileURL } from "ns:url";
 
-fileURLToPath("file:///app/src/main.js"); // "/app/src/main.js"
-fileURLToPath("file://localhost/app/a.js"); // "/app/a.js"
-fileURLToPath("file:///app/a.js?v=2#frag"); // "/app/a.js"
+fileURLToPath("file:///data/src/main.js"); // "/data/src/main.js"
+fileURLToPath("file://localhost/data/a.js"); // "/data/a.js"
+fileURLToPath("file:///data/a.js?v=2#frag"); // "/data/a.js"
+fileURLToPath("app:///images/logo.png"); // "<app root>/images/logo.png"
+fileURLToPath("file:///app/images/logo.png"); // the same file
 
 pathToFileURL("/app/my file.js").href; // "file:///app/my%20file.js"
 new URL("./b.js", pathToFileURL("/app/a.js")).pathname; // "/app/b.js"
@@ -832,7 +849,8 @@ The converters' `TypeError` messages are Node's:
 | condition | message |
 |---|---|
 | argument is neither a string nor a URL-like object, or is unparseable | `The "path" argument must be of type string or an instance of URL.` |
-| non-`file:` scheme | `The URL must be of scheme file` |
+| a scheme other than `file:` and `app:` | `The URL must be of scheme file` |
+| an `app:` URL with an opaque path (`app:x.png`) | `File URL path must be absolute` |
 | a host other than `localhost` or empty | `File URL host must be "localhost" or empty` |
 | `%2F` in the path | `File URL path must not include encoded / characters` |
 | `pathToFileURL` given a non-string | `The "path" argument must be of type string.` |
@@ -1052,7 +1070,7 @@ unmodified where a shim exists:
 |---|---|---|
 | `node:util` | `inspect`, `format`, `TextEncoder`, `TextDecoder` | Re-exports `ns:util`'s members unchanged (`nodeUtil.inspect === nsUtil.inspect`) from a **distinct, separately frozen module object**. `TextEncoder`/`TextDecoder` are the globals of those names, as they are in Node. Documented as partial. |
 | `node:url` | `URL`, `URLSearchParams`, `fileURLToPath`, `pathToFileURL` | Re-exports all four of [`ns:url`](#nsurl)'s members unchanged (`nodeUrl.fileURLToPath === nsUrl.fileURLToPath`) from a **distinct, separately frozen module object**; the converters' behavior and error messages are specified there. Documented as partial — no legacy `url.parse`/`format`/`resolve`, and no `URLPattern` (Node's `node:url` has none either). |
-| `node:module` | `createRequire` | Re-exports `ns:module`'s `createRequire` unchanged from a **distinct, separately frozen module object**. `createPumpingRequire` is deliberately absent: it has no Node counterpart, so code written against this shim keeps running on Node. `require.resolve`/`.cache`/`.main` are not implemented, and neither is any other `node:module` member (`Module`, `builtinModules`, `isBuiltin`, `register`, `syncBuiltinESMExports`). Documented as partial. |
+| `node:module` | `createRequire` | Re-exports `ns:module`'s `createRequire` unchanged from a **distinct, separately frozen module object**. `createPumpingRequire` is deliberately absent: it has no Node counterpart, so code written against this shim keeps running on Node. `require.resolve` and `require.main` are implemented, `require.cache` is not, and neither is any other `node:module` member (`Module`, `builtinModules`, `isBuiltin`, `register`, `syncBuiltinESMExports`). Documented as partial. |
 | `node:worker_threads` | the messaging and thread surface — see [worker-threads.md](worker-threads.md) | The channel half (`MessagePort`, `MessageChannel`, `BroadcastChannel`, `receiveMessageOnPort`) is the real implementation, the same objects the globals of those names hold; the thread half is a bridge over the `Worker` that `ns:worker_threads` exports. The channel half has no `ns:` counterpart — its surface tracks Node's, so there is nothing for a standard module to own. The one place it breaks the absent-not-throwing rule below is deliberate: `postMessageToThread` and `moveMessagePortToContext` are present and throw an `Error` naming themselves, because silently missing thread-addressed messaging reads as a delivery bug rather than as an unsupported call. Documented as partial. |
 
 ## Loading ES modules
@@ -1159,6 +1177,58 @@ The "id" argument must be of type string. Received <what>
 `<what>` follows Node's `determineSpecificType`: `undefined`, `null`,
 `type number (42)`, `an instance of Object`, `function foo`, and so on.
 
+### `require()` resolution
+
+`require()` is the runtime-common core's, the same on iOS and Android. A
+string specifier is handled in this order:
+
+1. `ns:` and `node:` names are builtins: the module's exports object.
+2. A bare name a Node-API addon registered is that addon (see
+   [Node-API](node-api.md)).
+3. An `http(s)` URL throws `NativeScript: require() of URL module is not
+   supported: <id>. Use dynamic import() instead.`
+4. Anything else is resolved to a file with Node's CommonJS algorithm:
+   - `./`, `../`, `.` and `..` join the requiring module's directory; `~/x`,
+     `~x` and `~` name the app root, and `..` never climbs above it; `/x` is a
+     device path.
+   - A package name is looked up in `node_modules` in the requiring module's
+     directory and each of its parents, nearest first, up to the app root's
+     own `node_modules`; then in `app/tns_modules` and
+     `app/tns_modules/tns-core-modules`.
+   - A candidate `X` is tried as a file (`X`, `X.js`, `X.mjs`, `X.json`),
+     then as a directory: its `package.json` `main` (as a file, then as a
+     directory's `index.*`), then `X/index.js`, `X/index.mjs`,
+     `X/index.json`. A specifier ending in `/`, `.` or `..` names a
+     directory only, so `require("./")` is the requiring directory's
+     package. Paths are lexical: `require()` and `import` name a file by the
+     same canonical path, and a file is evaluated once whichever loads it
+     first.
+
+The format follows the extension: `.json` is JSON (any JSON value,
+primitives included; a parse error is the `SyntaxError` `<path>: <message>`),
+`.mjs` is an ES module, and everything else is CommonJS, `.cjs` included. A
+`.js` file with ES module syntax loads as an ES module.
+
+A CommonJS module runs as a function of `exports`, `require`, `module`,
+`__filename` and `__dirname`, with a fresh empty object as `this`. The app's
+`bundle.js` is an ordinary CommonJS module. The module object has `id`,
+`path`, `exports`, `filename`, `loaded`, `paths` and `require`; `id` is the
+canonical path, except `"."` for the main entry. A module that throws leaves
+the require cache, so the next `require()` runs it again; the throw reaches
+the caller as it was thrown.
+
+Nothing found throws an `Error` `Cannot find module '<specifier>' (tried
+<last candidate>)` with `code` `MODULE_NOT_FOUND`; an unreadable
+`package.json` on the way throws `Unable to locate main entry in
+<package.json>: <why>` with `code` `ERR_INVALID_PACKAGE_CONFIG`.
+
+`require.resolve(request)` returns the path `require()` would load (or a
+builtin's name) and throws what it would throw; each of `options.paths` is a
+directory to resolve from instead. `require.resolve.paths(request)` returns
+the directories a package name is looked up in (`null` for a builtin).
+`require.main` is the CommonJS main entry's module object, undefined when
+the main entry is an ES module.
+
 ### `require()` of an ES module
 
 `require()` of an ES module works, under Node's `require(esm)` rule: the graph
@@ -1170,9 +1240,7 @@ require() cannot load ES module '<canonical path>': the module graph contains to
 ```
 
 The refusal never evicts the module: the graph stays instantiated, so the very
-same module still loads through `import()`. The text above is wrapped in
-`require()`'s usual context block, so match it with `toContain`-style
-substring checks rather than full-string equality.
+same module still loads through `import()`.
 
 ### What `require()` of an ES module returns
 
@@ -1218,7 +1286,7 @@ ignored.
 
 | option | values | default | meaning |
 |---|---|---|---|
-| `deadlineSeconds` | positive finite number | `60` | how long the graph gets to settle in-pump. Governs the **evaluation-settle phase only** — the graph walk's fetch deadline is separate and unaffected. |
+| `deadlineSeconds` | positive finite number | `60` | how long the graph gets in-pump: one deadline covers an http(s) graph walk and the settle together. |
 | `onTimeout` | `"throw"` \| `"return-pending"` | `"throw"` | what an expired deadline means. `"return-pending"` hands back a namespace whose evaluation is still in flight. |
 | `pumpRunLoop` | boolean | `false` | also give the platform runloop a slice per pump iteration, for graphs whose progress depends on native transports rather than engine tasks. |
 
@@ -1397,7 +1465,9 @@ main one. On the main session they then still reach a `Network` domain
 handler the app registered (`@nativescript/core` registers one, and can clear
 its own state there), and that handler's reply is the one the frontend gets;
 without such a handler the runtime replies `{}`. A worker session's reply is
-always the runtime's `{}`.
+always the runtime's `{}`. A `Network.clearBrowserCache` that could not remove
+the cache from disk is answered by the runtime with error `-32000`, on any
+session, and does not reach the handler.
 
 ### App entries and bootstraps
 
@@ -1411,23 +1481,22 @@ be installed ahead of the imports that need it.
 
 **An ES module main entry is supported directly**, top-level await included.
 When the app's `main` resolves to an ES module, the entry is evaluated as a
-module rather than `require()`d, so `import`/`export` are legal there. A local
-entry is given a **short, non-throwing yield**: one brief in-place window in
-which the graph may settle, after which evaluation simply continues on the real
-event loop. Only nestable tasks can run while the entry's frames are on the
-stack, so a top-level await parked on anything else could never settle in
-place; returning instead of throwing is the Node shape. Should the entry's
-evaluation promise still be pending when the yield ends, a **boot backstop**
-holds the process until it settles, **bounded at twice the module deadline**.
+module rather than `require()`d, so `import`/`export` are legal there. Boot
+then **holds the thread**, running the event loop (timers included), until the
+entry's evaluation has settled and no module graph load the entry started is
+still running — an `import()` nobody awaited is not dropped — bounded at the
+module deadline, which covers loading the entry (an http(s) graph walk
+included) and the hold together. A CommonJS main entry gets the same hold
+after it has run.
 
 Three outcomes are fatal, in every build: the entry's evaluation **rejects**,
-the backstop's bound expires with it **still pending**, or execution starts
+the deadline passes with it **still pending**, or execution starts
 **terminating**. Termination outranks the other two — an entry that settles in
 the same slice a terminate lands still reports the terminating fatal, because
 carrying on would run app code on an isolate the engine has been told to stop.
-Each evicts the entry from the module registry before failing — a
-half-evaluated entry must not be reachable by a later import — and then throws
-rather than returning into an app whose entry never ran.
+An entry that failed is evicted from the module registry — a half-evaluated
+entry must not be reachable by a later import — and boot fails rather than
+returning into an app whose entry never ran.
 
 The trade-off: an ES module entry's own **static** imports resolve *before* its
 body runs, so anything that needs `configureLoader` to have run must be reached
@@ -1479,11 +1548,13 @@ Two warnings on that bootstrap, both load-bearing:
 Pick whichever fits the app: the ESM entry is simpler and needs no bootstrap
 file, the CommonJS bootstrap buys unconstrained ordering.
 
-*Platform note (iOS):* an entry whose top-level code reaches
-`UIApplicationMain` before its first `await` needs none of this — evaluation
-never returns, so no deadline ever arms and the app's own runloop services
-whatever is still in flight. The boot backstop only runs when the entry has
-*not* reached `UIApplicationMain`.
+*Platform note (iOS):* the hold ends as soon as the entry has called
+`UIApplicationMain`, which starts once boot returns; the app's own runloop
+then services whatever is still in flight. An entry evaluation still pending
+at that point stays fatal if it later rejects: the process terminates with
+`Fatal: the main module failed to run: Module evaluation promise rejected
+after UIApplicationMain started: …`, in every build and whatever the
+`uncaughtErrorPolicy`. Android holds until the entry settles.
 
 ## The internal require
 
@@ -1559,19 +1630,21 @@ module whose exports are populated from the same per-realm exports object. The
 internal require is a fixed parameter of the builtin function wrapper
 (`exports`, `require`, `module`, `binding`, `primordials`).
 
-A local entry counts as an ES module when its path ends in `.mjs`. The module
-deadline is a single constant (60 seconds) shared by the entry's settle window,
-the pumped graph walk, and — doubled, at 120 seconds — the boot backstop in
-`NativeScript.mm`, so the waits stay ordered: transport timeouts < module
-deadline < boot backstop. The local entry's short yield is one second with
-`return-pending` behavior and no runloop slicing; an HTTP entry instead gets the
-full deadline, throws on expiry, and does slice the runloop, because the tooling
+A local entry counts as an ES module when its path ends in `.mjs`, or when it
+is a `.js` file with ES module syntax. The module
+deadline is a single constant (60 seconds) shared by the main entry's load and
+boot hold, a pumping require, an HTTP worker or tooling entry and the pumped
+graph walk; each of these takes one deadline for its walk and its settle
+together, and transport timeouts stay below it. A local worker or tooling entry is not
+pumped: its evaluation promise comes back at once and the worker's own loop
+settles it. An HTTP one is waited for, throwing on expiry, because the tooling
 driving it needs the rejection reason synchronously.
 
 Module fetches use ephemeral `NSURLSession`s (no persistent cookies or
 credentials). With the cache on, each origin has an on-disk `NSURLCache` of
 its own (8 MB memory, 256 MB disk) in
-`Library/Caches/ns-module-http-cache/origins/<origin>/<generation>`, shared by
+`Library/Caches/ns-module-http-cache/origins/<origin>/<generation>` (on a Mac
+Catalyst app outside the App Sandbox, under `Library/Caches/<bundle id>/`), shared by
 two sessions configured alike: one for the graph walk and one, created on
 first use, for the synchronous fallback, so a blocking fallback fetch never
 waits for a connection held by the walk. Opening

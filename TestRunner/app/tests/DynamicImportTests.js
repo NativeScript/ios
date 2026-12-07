@@ -154,9 +154,9 @@ describe("import() resolution table", function () {
         ["esm", "~/tests/esm/import-pin/leaf.mjs", "ok:leaf"],
         ["esm", "/tests/esm/import-pin/leaf.mjs", "ok:leaf"],
         ["esm", "/app/tests/esm/import-pin/leaf.mjs", "ok:leaf"],
-        ["esm", function () { return __dirname + "/esm/import-pin/leaf.mjs"; }, "rejected:Error:Cannot find module '<app>/tests/esm/import-pin/leaf.mjs' (tried <app><app>/tests/esm/import-pin/leaf.mjs)"],
+        ["esm", function () { return __dirname + "/esm/import-pin/leaf.mjs"; }, "ok:leaf"],
         ["esm", "file:///app/tests/esm/import-pin/leaf.mjs", "ok:leaf"],
-        ["esm", function () { return "file://" + __dirname + "/esm/import-pin/leaf.mjs"; }, "rejected:Error:Cannot find module 'file://<app>/tests/esm/import-pin/leaf.mjs' (tried <app><app>/tests/esm/import-pin/leaf.mjs)"],
+        ["esm", function () { return "file://" + __dirname + "/esm/import-pin/leaf.mjs"; }, "ok:leaf"],
         ["esm", "./data.json", "ok:default.name=json"],
         ["esm", "ns:module", "ok:createRequire=function"],
         ["esm", "node:url", "ok:keys=URL,URLSearchParams,default"],
@@ -173,7 +173,20 @@ describe("import() resolution table", function () {
         ["esm", "./throws.mjs", "rejected:TypeError:import-pin evaluation error"],
         ["esm", "./throws.mjs", "rejected:TypeError:import-pin evaluation error"],
         ["esm", "./tla.mjs", "ok:tla"],
-        ["esm", "", "rejected:Error:Module resolution failed for dynamic import: <empty>"],
+        ["esm", "", "rejected:Error:Cannot find module '' (tried )"],
+        ["esmStatic", "static-empty.mjs",
+         "rejected:Error:Failed to instantiate module: ~/tests/esm/import-pin/static-empty.mjs" +
+         " \u2014 Error: Cannot find module '' (tried )"],
+        ["esm", "/../tests/esm/import-pin/leaf.mjs", "ok:leaf"],
+        ["esm", "~/../tests/esm/import-pin/leaf.mjs", "ok:leaf"],
+        ["esm", "/../../etc/x.mjs", "rejected:Error:Cannot find module '/../../etc/x.mjs' (tried <app>/etc/x.mjs)"],
+        ["esm", "ns-pin-unmapped/../../etc/x.mjs", "rejected:Error:Cannot find module 'ns-pin-unmapped/../../etc/x.mjs' (tried <app>/etc/x.mjs)"],
+        ["esm", "ns-pin-dir/index.mjs\u0000x", "rejected:Error:Cannot resolve module specifier \"ns-pin-dir/index.mjs\\u0000x\": a module specifier must not contain U+0000"],
+        ["esm", "app:///tests/esm/import-pin/leaf.mjs", "ok:leaf"],
+        ["esm", "app://localhost/tests/esm/import-pin/leaf.mjs", "ok:leaf"],
+        ["esm", "app:tests/esm/import-pin/leaf.mjs", "rejected:Error:Cannot find module 'app:tests/esm/import-pin/leaf.mjs' (tried app:tests/esm/import-pin/leaf.mjs)"],
+        ["esm", "FILE:///app/tests/esm/import-pin/leaf.mjs", "ok:leaf"],
+        ["esm", "file:/app/tests/esm/import-pin/leaf.mjs", "ok:leaf"],
 
         ["esmEval", "./leaf.mjs", "ok:leaf"],
 
@@ -223,9 +236,10 @@ describe("import() resolution table", function () {
         ["http", "file:///app/tests/esm/import-pin/leaf.mjs", "ok:leaf"],
         ["http", "file:///app/tests/esm/import-pin/dir", "ok:dir-index"],
         ["http", "file:///app/tests/esm/import-pin/data.json", "ok:default.name=json"],
-        ["http", "file:///app/tests/esm/import-pin/missing.mjs", "rejected:Error:Cannot find module 'file:///app/tests/esm/import-pin/missing.mjs' (tried <app>/app/tests/esm/import-pin/missing.mjs)"],
+        ["http", "file:///app/tests/esm/import-pin/missing.mjs", "rejected:Error:Cannot find module 'file:///app/tests/esm/import-pin/missing.mjs' (tried <app>/tests/esm/import-pin/missing.mjs)"],
         ["http", "file:///app/tests/esm/import-pin/throws.mjs", "rejected:TypeError:import-pin evaluation error"],
         ["http", "ns:module", "ok:createRequire=function"],
+        ["http", "app:///tests/esm/import-pin/leaf.mjs", "ok:leaf"],
         ["http", function () { return blobUrl; }, "ok:blob"],
         ["http", function () { return blobUrl + "?x"; }, "rejected:Error:Blob not found: <blob>?x"],
         ["http", function () { return blobUrl + "#f"; }, "ok:blob"],
@@ -633,6 +647,123 @@ describe("a file specifier the URL parser rejects, with a query", function () {
             done();
         }, function (e) {
             expect("rejected: " + String((e && e.message) || e)).toBe("resolved");
+            done();
+        });
+    });
+});
+
+// A file scope key is the importer's own path, or a directory prefix of it
+// ending in '/'.
+describe("import-map scopes for file importers", function () {
+    var nsModule = require("ns:module");
+    var pinDir = __dirname + "/esm/import-pin";
+    var appRoot = __dirname.slice(0, __dirname.length - "/tests".length);
+
+    function importFromPinImporter(scopeKey) {
+        var scopes = {};
+        scopes[scopeKey] = { "ns-pin-scoped": "~/tests/esm/import-pin/leaf.mjs" };
+        nsModule.configureLoader({ importMap: { imports: {}, scopes: scopes } });
+        return import("~/tests/esm/import-pin/importer.mjs").then(function (m) {
+            return m.load("ns-pin-scoped");
+        }).then(function (ns) {
+            return "ok:" + ns.name;
+        }, function (e) {
+            return "rejected:" + String((e && e.message) || e).split(appRoot).join("<app>");
+        });
+    }
+
+    afterEach(function () {
+        nsModule.configureLoader({ importMap: { imports: {} } });
+    });
+
+    it("apply below a key ending in '/'", function (done) {
+        importFromPinImporter(pinDir + "/").then(function (actual) {
+            expect(actual).toBe("ok:leaf");
+            done();
+        });
+    });
+
+    it("apply to the module a key names exactly", function (done) {
+        importFromPinImporter(pinDir + "/importer.mjs").then(function (actual) {
+            expect(actual).toBe("ok:leaf");
+            done();
+        });
+    });
+
+    it("do not apply below a key without a trailing '/'", function (done) {
+        importFromPinImporter(pinDir).then(function (actual) {
+            expect(actual).toBe("rejected:Cannot find module 'ns-pin-scoped' (tried <app>/ns-pin-scoped)");
+            done();
+        });
+    });
+});
+
+// A JSON module's source goes through JSON.parse: anything that is valid
+// JavaScript but not JSON rejects, and nothing in the file ever runs.
+describe("JSON modules", function () {
+    var dir = "~/tests/esm/json-modules/";
+
+    function rejection(spec) {
+        var options = /\.json$/.test(spec) ? { with: { type: "json" } } : undefined;
+        return import(dir + spec, options).then(function () {
+            return null;
+        }, function (e) {
+            return e;
+        });
+    }
+
+    function expectSyntaxError(file, done) {
+        rejection(file).then(function (e) {
+            expect(e instanceof SyntaxError).toBe(true);
+            expect(String(e && e.message)).toContain("json-modules/" + file + ": ");
+            done();
+        });
+    }
+
+    it("reject a trailing comma", function (done) {
+        expectSyntaxError("trailing-comma.json", done);
+    });
+
+    it("reject a comment", function (done) {
+        expectSyntaxError("comment.json", done);
+    });
+
+    it("reject code after the value without running it", function (done) {
+        rejection("code-after.json").then(function (e) {
+            expect(e instanceof SyntaxError).toBe(true);
+            expect(globalThis.__jsonModuleCodeRan).toBeUndefined();
+            done();
+        });
+    });
+
+    it("reject an empty file", function (done) {
+        rejection("empty.json").then(function (e) {
+            expect(e instanceof SyntaxError).toBe(true);
+            expect(String(e && e.message)).toContain("json-modules/empty.json: Unexpected end of JSON input");
+            done();
+        });
+    });
+
+    it("keep __proto__ as an own property", function (done) {
+        import(dir + "proto.json", { with: { type: "json" } }).then(function (m) {
+            var value = m.default;
+            expect(Object.prototype.hasOwnProperty.call(value, "__proto__")).toBe(true);
+            expect(Object.getPrototypeOf(value)).toBe(Object.prototype);
+            expect(value.polluted).toBeUndefined();
+            expect(value.kind).toBe("proto");
+            done();
+        }, function (e) {
+            expect("rejected: " + String((e && e.message) || e)).toBe("resolved");
+            done();
+        });
+    });
+
+    it("fail the importing module's instantiation from a static import", function (done) {
+        rejection("static-bad.mjs").then(function (e) {
+            var message = String(e && e.message);
+            expect(message).toContain("Failed to instantiate module: ");
+            expect(message).toContain("SyntaxError: ");
+            expect(message).toContain("json-modules/trailing-comma.json: ");
             done();
         });
     });

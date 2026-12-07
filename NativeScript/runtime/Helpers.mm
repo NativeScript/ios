@@ -69,52 +69,8 @@ bool tns::Exists(const char* fullPath) {
   return false;
 }
 
-Local<v8::String> tns::ReadModule(Isolate* isolate, const std::string& filePath) {
-  static constexpr char prefix[] = "(function(module, exports, require, __filename, __dirname) { ";
-  static constexpr char suffix[] = "\n})";
-  constexpr size_t prefixLength = sizeof(prefix) - 1;
-  constexpr size_t suffixLength = sizeof(suffix) - 1;
-
-  int file = open(filePath.c_str(), O_RDONLY);
-  if (file < 0) {
-    throw NativeScriptException(isolate, "Cannot read module " + filePath);
-  }
-
-  struct stat finfo;
-  if (fstat(file, &finfo) != 0) {
-    close(file);
-    throw NativeScriptException(isolate, "Cannot read module " + filePath);
-  }
-  size_t length = finfo.st_size;
-
-  size_t sourceLength = prefixLength + length + suffixLength;
-  std::unique_ptr<char[]> source(new char[sourceLength]);
-  memcpy(source.get(), prefix, prefixLength);
-  char* body = source.get() + prefixLength;
-  size_t bytesRead = 0;
-  while (bytesRead < length) {
-    ssize_t n = read(file, body + bytesRead, length - bytesRead);
-    if (n < 0 && errno == EINTR) {
-      continue;
-    }
-    if (n <= 0) {
-      break;
-    }
-    bytesRead += n;
-  }
-  close(file);
-  if (bytesRead != length) {
-    throw NativeScriptException(isolate, "Cannot read module " + filePath);
-  }
-  memcpy(body + length, suffix, suffixLength);
-
-  return v8::String::NewFromUtf8(isolate, source.get(), NewStringType::kNormal, (int)sourceLength)
-      .ToLocalChecked();
-}
-
-// The file readers below run on the main thread and on every worker's thread
-// at once (workers load shared modules and their code caches while starting),
-// so each call reads into storage of its own; no scratch buffer is shared.
+// Runs on the main thread and on every worker's thread at once, so each call
+// reads into storage of its own; no scratch buffer is shared.
 
 std::string tns::ReadText(const std::string& filePath) {
   FILE* file = fopen(filePath.c_str(), "rb");
@@ -135,84 +91,6 @@ std::string tns::ReadText(const std::string& filePath) {
   fclose(file);
 
   return result;
-}
-
-uint8_t* tns::ReadBinary(const std::string& path, long& length) {
-  length = 0;
-  FILE* file = fopen(path.c_str(), "rb");
-  if (!file) {
-    return nullptr;
-  }
-
-  fseek(file, 0, SEEK_END);
-  long fileLength = ftell(file);
-  rewind(file);
-  if (fileLength <= 0) {
-    fclose(file);
-    return nullptr;
-  }
-
-  uint8_t* data = new uint8_t[fileLength];
-  size_t readBytes = fread(data, sizeof(uint8_t), fileLength, file);
-  fclose(file);
-  if (readBytes != static_cast<size_t>(fileLength)) {
-    delete[] data;
-    return nullptr;
-  }
-
-  length = fileLength;
-  return data;
-}
-
-bool tns::WriteBinary(const std::string& path, const void* data, long length,
-                      time_t modificationTime) {
-  // Written to a private temp file in the same directory, then renamed over the
-  // target: rename is atomic on the local file system, so a concurrent reader
-  // of `path` never observes a truncated or half-written file, and two writers
-  // racing on the same path leave whichever complete file landed last.
-  std::string tmpTemplate = path + ".XXXXXX";
-  std::vector<char> tmpPath(tmpTemplate.begin(), tmpTemplate.end());
-  tmpPath.push_back('\0');
-  int fd = mkstemp(tmpPath.data());
-  if (fd < 0) {
-    return false;
-  }
-
-  bool ok = true;
-  const uint8_t* cursor = static_cast<const uint8_t*>(data);
-  long remaining = length;
-  while (remaining > 0) {
-    ssize_t written = write(fd, cursor, remaining);
-    if (written < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      ok = false;
-      break;
-    }
-    cursor += written;
-    remaining -= written;
-  }
-
-  if (ok && modificationTime >= 0) {
-    struct timespec times[2];
-    times[0].tv_sec = time(nullptr);
-    times[0].tv_nsec = 0;
-    times[1].tv_sec = modificationTime;
-    times[1].tv_nsec = 0;
-    ok = futimens(fd, times) == 0;
-  }
-
-  close(fd);
-
-  if (ok && rename(tmpPath.data(), path.c_str()) != 0) {
-    ok = false;
-  }
-  if (!ok) {
-    unlink(tmpPath.data());
-  }
-
-  return ok;
 }
 
 Local<Value> tns::UnwrapProxyOrThrow(Isolate* isolate, Local<Value> value) {

@@ -68,6 +68,50 @@ describe("createRequire", function () {
             expect(req("./target.js").tag).toBe("createrequire-target");
         });
 
+        it("accepts an app: URL string", function () {
+            var req = nsModule.createRequire("app:///tests/esm/createrequire/anything.js");
+            expect(req("./target.js").tag).toBe("createrequire-target");
+        });
+
+        it("accepts an app: URL object, a trailing slash naming the directory", function () {
+            var req = nsModule.createRequire(new URL("app:///tests/esm/createrequire/"));
+            expect(req("./target.js").tag).toBe("createrequire-target");
+        });
+
+        it("reads app:/// as the app root", function () {
+            var req = nsModule.createRequire("app:///");
+            expect(req("./tests/esm/createrequire/target.js").tag).toBe("createrequire-target");
+        });
+
+        it("rejects an app: URL that names no path", function () {
+            expect(messageOf(function () { nsModule.createRequire("app:x.js"); }))
+                .toContain("must be a file URL object, file URL string, or absolute path string");
+        });
+
+        // The runtime spells a path verbatim after file:// (import.meta.url),
+        // so a '#' in a file URL string is part of the path. A URL object's
+        // href is serialized, so there it starts the fragment.
+        it("keeps a '#' in a file URL string's path", function () {
+            var dir = fixtureDir + "/hash#dir";
+            var fileManager = NSFileManager.defaultManager;
+            fileManager.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(
+                dir, true, null, null);
+            var body = NSString.stringWithString("exports.tag = \"hash-dir-target\";\n");
+            fileManager.createFileAtPathContentsAttributes(
+                dir + "/target.js", body.dataUsingEncoding(NSUTF8StringEncoding), null);
+            try {
+                var req = nsModule.createRequire("file://" + dir + "/anything.js");
+                expect(req("./target.js").tag).toBe("hash-dir-target");
+            } finally {
+                fileManager.removeItemAtPathError(dir, null);
+            }
+        });
+
+        it("drops a URL object's fragment", function () {
+            var req = nsModule.createRequire(new URL("file://" + fixtureDir + "/anything.js#frag"));
+            expect(req("./target.js").tag).toBe("createrequire-target");
+        });
+
         it("still resolves ~ specifiers against the app root", function () {
             var req = nsModule.createRequire(fixtureDir + "/anything.js");
             expect(req("~/tests/esm/createrequire/target.js").tag).toBe("createrequire-target");
@@ -301,6 +345,32 @@ describe("createRequire", function () {
                         .toContain("Top-level await timed out for ES module");
                     done();
                 });
+            });
+
+            it("waits for a module whose top-level await is still running", function (done) {
+                import("~/tests/esm/createrequire/tla-running.mjs").catch(function () {});
+                (function whenAwaiting() {
+                    if (globalThis.__tlaRunningState !== "awaiting") {
+                        __ns__setTimeout(whenAwaiting, 5);
+                        return;
+                    }
+                    onFreshTask(function () {
+                        var req = nsModule.createPumpingRequire(fixtureDir + "/anything.js", {
+                            pumpRunLoop: true,
+                            deadlineSeconds: 5,
+                        });
+                        var stateBefore = globalThis.__tlaRunningState;
+                        var result;
+                        try {
+                            result = req("./tla-running.mjs").value;
+                        } catch (e) {
+                            result = "threw: " + ((e && e.message) || e);
+                        }
+                        expect(stateBefore).toBe("awaiting");
+                        expect(result).toBe("settled");
+                        done();
+                    });
+                })();
             });
 
             it("keeps the microtask guard unconditional even with pumpRunLoop", function (done) {

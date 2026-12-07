@@ -1,5 +1,10 @@
 #include "EventLoop.h"
 
+#include "ns/JsError.h"
+
+#include <pthread.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -11,6 +16,9 @@
 #include "NativeScriptException.h"
 
 using namespace v8;
+using nativescript::common::Deadline;
+using nativescript::common::PumpMode;
+using nativescript::common::PumpResult;
 
 namespace {
 
@@ -29,6 +37,10 @@ void RunGuarded(F&& body) {
   } catch (tns::NativeScriptException& ex) {
     Log(@"NativeScript: uncaught NativeScriptException in event loop task: %s",
         ex.getMessage().c_str());
+  } catch (nativescript::common::JsError& ex) {
+    Log(@"NativeScript: uncaught error in event loop task: %s", ex.what());
+  } catch (nativescript::common::Terminated&) {
+    // the isolate is terminating; there is nothing left to report to
   } catch (std::exception& ex) {
     Log(@"NativeScript: c++ exception in event loop task: %s", ex.what());
   }
@@ -97,6 +109,9 @@ void EventLoop::BindToCurrentThread() {
   }
 
   loop_ = CFRunLoopGetCurrent();
+  uint64_t threadId = 0;
+  pthread_threadid_np(nullptr, &threadId);
+  homeThreadId_.store(threadId, std::memory_order_release);
 
   CFRunLoopSourceContext sourceContext = {
       0,       this,    nullptr, nullptr, nullptr,
@@ -355,12 +370,13 @@ void EventLoop::SetTimerSource(OrderedTaskSource* source) {
   timerSource_ = source;
 }
 
-void EventLoop::PostV8Task(std::unique_ptr<Task> task, bool nestable, double delaySeconds) {
+bool EventLoop::PostV8Task(std::unique_ptr<Task> task, bool nestable, double delaySeconds) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (stopped_) {
-    return;
+    return false;
   }
   PostInternalLocked(Entry{std::move(task), nullptr, nestable, false, 0}, delaySeconds * 1000.0);
+  return true;
 }
 
 bool EventLoop::IsStopped() {
@@ -519,6 +535,85 @@ void EventLoop::RunNestableV8Tasks() {
     // exception must not unwind through them
     RunGuarded([&] { RunEntry(*entry); });
   }
+}
+
+PumpResult EventLoop::PumpUntil(const Deadline& deadline, const std::function<bool()>& settled,
+                                PumpMode mode, const std::function<void(int waitMs)>& idle) {
+  // Short, so a completion posted during a wait is picked up promptly. The
+  // kV8Tasks wait must stay within the 10 ms Loop.h allows.
+  constexpr int kNestableOnlyIdleMs = 2;
+  constexpr useconds_t kV8TasksIdleMicros = 1000;
+  constexpr CFTimeInterval kPlatformSliceSeconds = 0.01;
+
+  for (;;) {
+    if (TerminationRequested() || isolate_->IsExecutionTerminating() || IsStopped()) {
+      return PumpResult::kTerminated;
+    }
+    if (settled()) {
+      return PumpResult::kSettled;
+    }
+    if (nativescript::common::DeadlinePassed(deadline)) {
+      return PumpResult::kDeadline;
+    }
+
+    switch (mode) {
+      case PumpMode::kNestableOnly: {
+        {
+          v8::Isolate::SuppressMicrotaskExecutionScope noMicrotasks(isolate_);
+          RunNestableV8Tasks();
+        }
+        if (settled()) {
+          // back to the head, where termination outranks this settlement
+          continue;
+        }
+        if (idle != nullptr) {
+          idle(kNestableOnlyIdleMs);
+        } else {
+          usleep(kNestableOnlyIdleMs * 1000);
+        }
+        break;
+      }
+      case PumpMode::kV8Tasks: {
+        RunNestableV8Tasks();
+        isolate_->PerformMicrotaskCheckpoint();
+        if (settled()) {
+          continue;
+        }
+        usleep(kV8TasksIdleMicros);
+        break;
+      }
+      case PumpMode::kPlatformWork: {
+        RunNestableV8Tasks();
+        isolate_->PerformMicrotaskCheckpoint();
+        if (settled()) {
+          continue;
+        }
+        @autoreleasepool {
+          CFRunLoopRunInMode(kCFRunLoopDefaultMode, kPlatformSliceSeconds, true);
+        }
+        isolate_->PerformMicrotaskCheckpoint();
+        break;
+      }
+    }
+  }
+}
+
+void EventLoop::RequestTermination() {
+  terminationRequested_.store(true, std::memory_order_relaxed);
+}
+
+bool EventLoop::TerminationRequested() const {
+  return terminationRequested_.load(std::memory_order_relaxed);
+}
+
+bool EventLoop::IsOnHomeThread() const {
+  const uint64_t home = homeThreadId_.load(std::memory_order_acquire);
+  if (home == 0) {
+    return false;
+  }
+  uint64_t self = 0;
+  pthread_threadid_np(nullptr, &self);
+  return self == home;
 }
 
 void EventLoop::RunOrderedTask() {

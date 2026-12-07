@@ -271,7 +271,7 @@ describe("HTTP ESM Loader", function() {
 
             function statsCount(origin, target) {
                 return import(origin + "/esm/request-stats.json?target=" +
-                              encodeURIComponent(target))
+                              encodeURIComponent(target), { with: { type: "json" } })
                     .then(function (m) {
                         return m.default.count;
                     });
@@ -1214,16 +1214,36 @@ describe("HTTP ESM Loader", function() {
                     return;
                 }
                 var url = origin + "/esm/data.json";
-                import(url).then(function (first) {
+                var json = { with: { type: "json" } };
+                import(url, json).then(function (first) {
                     expect(first.default.kind).toBe("json-module");
                     expect(first.default.n).toBe(41);
-                    return import(url).then(function (second) {
+                    return import(url, json).then(function (second) {
                         expect(second).toBe(first);
                         expect(second.default).toBe(first.default);
                         done();
                     });
                 }).catch(function (error) {
                     expect("rejected: " + formatError(error)).toBe("resolved");
+                    done();
+                });
+            });
+
+            it("rejects a served JSON module that is not strict JSON with the SyntaxError",
+               function (done) {
+                var origin = getHostOrigin();
+                if (!origin) {
+                    pending("REPORT_BASEURL not set; skipping host HTTP tests");
+                    done();
+                    return;
+                }
+                var url = origin + "/esm/bad.json";
+                import(url, { with: { type: "json" } }).then(function () {
+                    expect("resolved").toBe("rejected");
+                    done();
+                }, function (error) {
+                    expect(error instanceof SyntaxError).toBe(true);
+                    expect(String(error && error.message).indexOf(url + ": ")).toBe(0);
                     done();
                 });
             });
@@ -1242,9 +1262,10 @@ describe("HTTP ESM Loader", function() {
                     return;
                 }
                 var url = origin + "/esm/data.json?reentrant=1";
+                var json = { with: { type: "json" } };
                 var settled = "never settled";
-                import(url).then(function (first) {
-                    import(url).then(function (second) {
+                import(url, json).then(function (first) {
+                    import(url, json).then(function (second) {
                         settled = second === first ? "same namespace" : "different namespace";
                     }, function (error) {
                         settled = "re-import rejected: " + ((error && error.message) || error);
@@ -1343,11 +1364,12 @@ describe("HTTP ESM Loader", function() {
 
         it("returns one module identity for repeated JSON imports", function(done) {
             var spec = "~/tests/esm/identity.json";
-            Promise.all([import(spec), import(spec)]).then(function(results) {
+            var json = { with: { type: "json" } };
+            Promise.all([import(spec, json), import(spec, json)]).then(function(results) {
                 expect(results[0]).toBe(results[1]);
                 expect(results[0].default.name).toBe("esm-identity-fixture");
                 expect(results[0].default.value).toBe(42);
-                return import(spec).then(function(third) {
+                return import(spec, json).then(function(third) {
                     expect(third).toBe(results[0]);
                     expect(third.default).toBe(results[0].default);
                     done();
@@ -1552,7 +1574,8 @@ describe("HTTP ESM Loader", function() {
                             "createRequire", "getLoadedModuleUrls", "invalidateModules",
                             "setHttpCacheEnabled"];
             if (typeof nsModule.canonicalizeHttpUrlKey === "function") {
-                expected.push("canonicalizeHttpUrlKey", "remoteUrlMatchesAllowlist");
+                expected.push("canonicalizeHttpUrlKey", "remoteUrlMatchesAllowlist",
+                              "httpFetchDiagnostics", "streamedCompileStats");
             }
             expect(Object.keys(nsModule).sort()).toEqual(expected.sort());
         });
@@ -1700,7 +1723,7 @@ describe("HTTP ESM Loader", function() {
 
         function requestCount(origin, target) {
             return import(origin + "/esm/request-stats.json?target=" +
-                          encodeURIComponent(target)).then(function (m) {
+                          encodeURIComponent(target), { with: { type: "json" } }).then(function (m) {
                 return m.default.count;
             });
         }
@@ -2250,7 +2273,7 @@ describe("HTTP ESM Loader", function() {
             var scopes = {};
             scopes[base + "/x/../dots/"] = { "ns-scope-norm": base + "/target.mjs?k=dots" };
             scopes[base + "/mödir/"] = { "ns-scope-norm": base + "/target.mjs?k=nonascii" };
-            // No trailing slash: still a plain prefix, here inside a segment.
+            // Without a trailing '/', a key names one URL, not a prefix.
             scopes[base + "/pla"] = { "ns-scope-norm": base + "/target.mjs?k=plain" };
             scopes[origin] = { "ns-scope-norm-origin": base + "/target.mjs?k=origin" };
             nsModule.configureLoader({ importMap: { imports: {}, scopes: scopes } });
@@ -2262,11 +2285,16 @@ describe("HTTP ESM Loader", function() {
             Promise.all([
                 load("dots", "ns-scope-norm"),
                 load("mödir", "ns-scope-norm"),
-                load("plain", "ns-scope-norm"),
+                load("plain", "ns-scope-norm").then(function () {
+                    return { query: "resolved" };
+                }, function (error) {
+                    return { query: formatError(error).indexOf("it is not in the import map") >= 0
+                                        ? "unmapped" : formatError(error) };
+                }),
                 load("dots", "ns-scope-norm-origin"),
             ]).then(function (mods) {
                 expect(mods.map(function (m) { return m.query; }))
-                    .toEqual(["k=dots", "k=nonascii", "k=plain", "k=origin"]);
+                    .toEqual(["k=dots", "k=nonascii", "unmapped", "k=origin"]);
                 done();
             }).catch(function (error) {
                 expect("rejected: " + formatError(error)).toBe("resolved");
@@ -2853,7 +2881,7 @@ describe("HTTP ESM Loader", function() {
                 expect(String((error && error.message) || error)).toContain("Cannot find module");
             }).then(function () {
                 return import(origin + "/esm/request-stats.json?target=" +
-                              encodeURIComponent(target));
+                              encodeURIComponent(target), { with: { type: "json" } });
             }).then(function (stats) {
                 expect(stats.default.count).toBe(0);
                 done();
@@ -3166,7 +3194,7 @@ describe("HTTP module cache", function () {
     function requestStats(origin, target) {
         statsNonce++;
         return import(origin + "/esm/request-stats.json?target=" + encodeURIComponent(target) +
-                      "&n=" + statsNonce).then(function (m) {
+                      "&n=" + statsNonce, { with: { type: "json" } }).then(function (m) {
             return m.default;
         });
     }

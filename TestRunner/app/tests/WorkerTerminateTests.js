@@ -68,10 +68,9 @@ describe("Worker terminate during entry evaluation", function () {
     });
 
     // Round i terminates 25·i milliseconds after construction. Runtime setup
-    // takes a few hundred milliseconds on a simulator and the local entry's
-    // settle pump lasts one second after it, so the rounds land anywhere from
-    // before the thread has started, through runtime setup, to inside the
-    // pump.
+    // takes a few hundred milliseconds on a simulator, so the rounds land
+    // anywhere from before the thread has started, through runtime setup and
+    // the entry's evaluation, to the event loop the parked entry waits in.
     it("ends a worker terminated at any point of its startup", function (done) {
         var ROUNDS = 16;
         (function round(i) {
