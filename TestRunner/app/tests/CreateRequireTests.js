@@ -355,6 +355,7 @@ describe("createRequire", function () {
                             deadlineSeconds: 5,
                         });
                         var stateBefore = globalThis.__tlaRunningState;
+                        __ns__setTimeout(globalThis.__tlaRunningRelease, 0);
                         var result;
                         try {
                             result = req("./tla-running.mjs").value;
