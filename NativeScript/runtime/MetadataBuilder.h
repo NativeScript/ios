@@ -62,6 +62,14 @@ class MetadataBuilder {
   // given its getter; empty for any other value.
   static v8::Local<v8::Value> GuardedNativeCalledMethod(
       v8::Local<v8::Context> context, v8::Local<v8::Value> getter);
+  // The JS value `meta` stands for: its class or protocol constructor, C
+  // function, struct constructor, evaluated JS code or the current value of a
+  // native variable. Every caller gets the same object for the same entry,
+  // whether it reached it through the global object, an ns:native namespace
+  // or resolve(). Empty when the entry's native symbol is missing from the
+  // process. Callers check `meta->isAvailable()` first.
+  static v8::Local<v8::Value> ResolveMetaValue(v8::Local<v8::Context> context,
+                                               const Meta* meta);
 
  private:
   // The binding of an object whose static type adds protocols to `meta`: a
