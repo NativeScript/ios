@@ -25,7 +25,8 @@ class DefinitionWriter : Meta::MetaVisitor {
   // The `ns:native/ios/<Module>` declarations of every module, by file name:
   // `ns!<Module>.d.ts` declares the module (and the members its categories
   // add to other modules' classes), `global!<Module>.d.ts` aliases its
-  // declarations as globals.
+  // declarations as globals. `index.d.ts` references every module file;
+  // `globals.d.ts` references index.d.ts and every alias file.
   static std::map<std::string, std::string> writeModules(
       std::vector<ModuleMetas>& modules, Meta::TypeFactory& typeFactory,
       const std::string& docSetPath);

@@ -536,6 +536,23 @@ bool DefinitionWriter::inheritsIdentically(InterfaceMeta* meta,
   return false;
 }
 
+// A parameterless instancetype class method of a root class (`alloc`, `new`).
+// The module output declares it once, `this`-typed, instead of copying it onto
+// every subclass with the subclass as the return type: TypeScript instantiates
+// the members merged into a class once per subclass that redeclares a static,
+// which made those copies dominate check time and memory.
+static bool returnsReceiverInstance(const BaseClassMeta& owner,
+                                    const ::Meta::Meta& member) {
+  if (!owner.is(MetaType::Interface) ||
+      static_cast<const InterfaceMeta&>(owner).base != nullptr ||
+      !member.is(MetaType::Method)) {
+    return false;
+  }
+  const MethodMeta& method = static_cast<const MethodMeta&>(member);
+  return method.signature.size() == 1 &&
+         method.signature[0]->stripNullability()->is(TypeInstancetype);
+}
+
 // Writes a member into the class body, or, when a category of another module
 // declares it, into that module's augmentation of the class. A copy of a base
 // class or protocol member is dropped when the class would inherit the same
@@ -548,6 +565,32 @@ void DefinitionWriter::writeModuleClassMember(
     const ClassMember& member) {
   const std::string& classModule = _scope->module;
   bool copied = member.owner != meta;
+
+  if (member.kind == ClassMember::StaticMethod &&
+      returnsReceiverInstance(*member.owner, *member.member)) {
+    // A generic class keeps its copy as an overload, so explicit type
+    // arguments (`NSMutableArray.alloc<string>()`) still apply; the
+    // `this`-typed overload comes first so a non-generic subclass resolves
+    // to itself.
+    if (copied && typeParameters.empty()) {
+      return;
+    }
+    std::string line = member.render();
+    if (line.empty()) {
+      return;
+    }
+    if (member.leadingNewline) {
+      _buffer << std::endl;
+    }
+    _buffer << member.comment() << "\tstatic " << member.member->jsName
+            << "<T extends abstract new (...args: any) => any>(this: T): "
+               "InstanceType<T>;"
+            << std::endl;
+    if (copied) {
+      _buffer << "\t" << line << std::endl;
+    }
+    return;
+  }
 
   if (copied && member.kind != ClassMember::Pinned) {
     ModuleScope canonical{classModule, _scope->ownNames, nullptr};
@@ -1869,15 +1912,25 @@ std::map<std::string, std::string> DefinitionWriter::writeModules(
   }
 
   std::map<std::string, std::string> files;
+  std::ostringstream index;
   for (const std::string& name : fileModules) {
-    files["ns!" + name + ".d.ts"] = writeModuleFile(name, moduleSet);
+    std::string file = "ns!" + name + ".d.ts";
+    files[file] = writeModuleFile(name, moduleSet);
+    index << "/// <reference path=\"./" << file << "\" />" << std::endl;
   }
+  // The shims are a separate entry: they double the declarations a program
+  // loads, so only programs still using the global names should pay for them.
+  std::ostringstream globals;
+  globals << "/// <reference path=\"./index.d.ts\" />" << std::endl;
   std::unordered_set<std::string> globalValues;
   std::unordered_set<std::string> globalTypes;
   for (ModuleMetas& module : modules) {
-    files["global!" + module.first->getFullModuleName() + ".d.ts"] =
-        writeGlobalShim(module, globalValues, globalTypes);
+    std::string file = "global!" + module.first->getFullModuleName() + ".d.ts";
+    files[file] = writeGlobalShim(module, globalValues, globalTypes);
+    globals << "/// <reference path=\"./" << file << "\" />" << std::endl;
   }
+  files["index.d.ts"] = index.str();
+  files["globals.d.ts"] = globals.str();
   return files;
 }
 }  // namespace TypeScript
