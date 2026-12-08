@@ -35,6 +35,14 @@ static std::unordered_set<std::string> reservedWords = {
 
 static const char* nativeModulePrefix = "ns:native/ios/";
 
+static std::string moduleFileName(const std::string& module) {
+  return "ns!" + module + ".d.ts";
+}
+
+static std::string globalFileName(const std::string& module) {
+  return "global!" + module + ".d.ts";
+}
+
 static std::string topLevelModuleName(const std::string& fullModuleName) {
   return fullModuleName.substr(0, fullModuleName.find('.'));
 }
@@ -62,6 +70,12 @@ class ImportSet {
       local = candidate;
     }
     return local;
+  }
+
+  void collectModules(std::set<std::string>& modules) const {
+    for (auto& module : _byModule) {
+      modules.insert(module.first);
+    }
   }
 
   void write(std::ostream& output) const {
@@ -1725,6 +1739,35 @@ std::string DefinitionWriter::writeModuleFile(const std::string& moduleName,
   std::ostringstream output;
   bool declares = moduleSet.bodies.count(moduleName) > 0;
 
+  // Every module the file imports from, re-exports or augments, so that a
+  // program can include one module's file and get the declarations it needs.
+  // An augmentation of a module no file in the program declares would
+  // declare that module instead.
+  std::set<std::string> dependencies;
+  if (declares) {
+    moduleSet.bodyImports[moduleName].collectModules(dependencies);
+    const std::vector<std::string>& reexported =
+        moduleSet.reexportLines[moduleName];
+    dependencies.insert(reexported.begin(), reexported.end());
+    for (auto& name : moduleSet.explicitReexports[moduleName]) {
+      dependencies.insert(name.second);
+    }
+  }
+  auto categories = moduleSet.augmentations.find(moduleName);
+  if (categories != moduleSet.augmentations.end()) {
+    for (auto& target : categories->second) {
+      dependencies.insert(target.first);
+      target.second.imports.collectModules(dependencies);
+    }
+  }
+  dependencies.erase(moduleName);
+  for (const std::string& dependency : dependencies) {
+    if (moduleSet.bodies.count(dependency)) {
+      output << "/// <reference path=\"./" << moduleFileName(dependency)
+             << "\" />" << std::endl;
+    }
+  }
+
   if (declares) {
     writeModuleBlockOpening(output, moduleName,
                             moduleSet.bodyImports[moduleName]);
@@ -1914,20 +1957,33 @@ std::map<std::string, std::string> DefinitionWriter::writeModules(
   std::map<std::string, std::string> files;
   std::ostringstream index;
   for (const std::string& name : fileModules) {
-    std::string file = "ns!" + name + ".d.ts";
+    std::string file = moduleFileName(name);
     files[file] = writeModuleFile(name, moduleSet);
     index << "/// <reference path=\"./" << file << "\" />" << std::endl;
   }
   // The shims are a separate entry: they double the declarations a program
   // loads, so only programs still using the global names should pay for them.
+  // Each one also stands alone, aliasing what its module exports: it
+  // references the module's file and the shims of the modules it re-exports.
   std::ostringstream globals;
   globals << "/// <reference path=\"./index.d.ts\" />" << std::endl;
   std::unordered_set<std::string> globalValues;
   std::unordered_set<std::string> globalTypes;
   for (ModuleMetas& module : modules) {
-    std::string file = "global!" + module.first->getFullModuleName() + ".d.ts";
-    files[file] = writeGlobalShim(module, globalValues, globalTypes);
-    globals << "/// <reference path=\"./" << file << "\" />" << std::endl;
+    std::string name = module.first->getFullModuleName();
+    std::ostringstream shim;
+    if (moduleSet.bodies.count(name)) {
+      shim << "/// <reference path=\"./" << moduleFileName(name) << "\" />"
+           << std::endl;
+    }
+    for (const std::string& reexported : moduleSet.reexportLines[name]) {
+      shim << "/// <reference path=\"./" << globalFileName(reexported)
+           << "\" />" << std::endl;
+    }
+    shim << writeGlobalShim(module, globalValues, globalTypes);
+    files[globalFileName(name)] = shim.str();
+    globals << "/// <reference path=\"./" << globalFileName(name) << "\" />"
+            << std::endl;
   }
   files["index.d.ts"] = index.str();
   files["globals.d.ts"] = globals.str();
