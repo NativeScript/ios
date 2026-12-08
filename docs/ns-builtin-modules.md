@@ -939,6 +939,99 @@ New code should import from the modules.
 also what first builds the three modules in a realm that has not required
 them.
 
+### `ns:native`
+
+Native APIs as modules (RFC rfcs#58). **Experimental, iOS-only** until the
+Android runtime implements it.
+
+`ns:native` is the base module, with three exports:
+
+| export | description |
+|---|---|
+| `namespace(specifier)` | The namespace object for `ns:native/<platform>/<namespace>`. |
+| `resolve(specifier)` | The value of `ns:native/<platform>/<namespace>/<Name>`; throws an `Error` when it is absent. |
+| `tryResolve(specifier)` | The same value, or `undefined` when it is absent. |
+
+```js
+const { namespace, resolve, tryResolve } = require("ns:native");
+
+const UIKit = namespace("ns:native/ios/UIKit");
+const view = UIKit.UIView.new();
+
+const Effect = tryResolve("ns:native/ios/UIKit/UIGlassEffect"); // undefined on older systems
+```
+
+#### Specifiers
+
+```
+ns:native/<platform>/<namespace>          a namespace
+ns:native/<platform>/<namespace>/<Name>   a single symbol (resolve() and tryResolve() only)
+ns:native/shared/<library>                a cross-platform library, against this platform's metadata
+```
+
+- On iOS a namespace is a clang module (`Foundation`, `UIKit`, the app's own
+  modules). `ios`, `visionos` and `macos` all name the running target's
+  metadata, so `ns:native/visionos/UIKit` is the same namespace object as
+  `ns:native/ios/UIKit`.
+- Any other platform segment (`android`, `windows`, ...) is well formed: its
+  namespace exists, and every name in it is absent.
+- `ns:native/<platform>` alone, an empty segment, or a symbol specifier passed
+  to `namespace()` or imported is an error: a `TypeError` from the functions,
+  an `Error` from `require()` and `import`.
+
+#### Namespace objects
+
+A namespace object is a lazy, read-only view over the runtime's binding cache:
+
+- One object per namespace and realm. `namespace()`, `require()` of the
+  namespace specifier, and the namespace module's `default` export are all the
+  same object.
+- A member is the very value the global of that name holds:
+  `namespace("ns:native/ios/UIKit").UIView === UIView`, and
+  `resolve("ns:native/ios/UIKit/UIView") === UIView`. Classes, protocols, C
+  functions, structs and enums are bound on first read and kept as
+  non-enumerable, read-only, non-configurable own properties; a native
+  variable (`extern` constant) is read again on every access, as the global
+  is.
+- A name resolves to the entry the namespace's module declares, and otherwise
+  to the entry the global object would use. Only the platform segment
+  restricts lookup, so `namespace("ns:native/ios/UIKit").NSObject` is the
+  global `NSObject` even though the `ObjectiveC` module declares it.
+- A name absent from the running app's metadata, or whose native symbol the
+  process lacks, reads as a **stub**: a callable object (`typeof` is
+  `"function"`) on which calling, `new`, property access, `instanceof` and
+  every other operation throws an `Error` naming the symbol and the namespace.
+  Reading the same name returns the same stub. So an import nobody uses never
+  fails, and code can ship references to symbols only newer systems have,
+  guarded by `tryResolve()`.
+- `then`, `toJSON` and `__esModule` read as `undefined` when absent, so
+  promise resolution, `JSON.stringify` and module interop helpers can probe a
+  namespace object safely.
+- `in` and `hasOwnProperty` report `true` exactly for names that do not read
+  as a stub. The object enumerates nothing: `Object.keys()` lists no members,
+  touched or not.
+- Assigning, defining or deleting a member fails (a `TypeError` in strict
+  code). `Object.freeze()` and `Object.preventExtensions()` throw a
+  `TypeError`: the object stays extensible so members can bind on first read.
+
+#### As modules
+
+`import UIKit from "ns:native/ios/UIKit"` and `await import(...)` load a
+module whose only export is `default`, the namespace object. Named imports
+from a namespace (`import { UIView } from "ns:native/ios/UIKit"`) are the
+bundler's to lower to `namespace()` reads; the runtime module has no named
+exports, so unlowered code fails to link.
+
+`types/ns-native.d.ts` declares `ns:native` with an empty `NativeModules`
+interface; generated declarations add one entry per namespace, which types
+`namespace()`, `resolve()` and `tryResolve()` for literal specifiers.
+
+*Platform note (iOS):* `namespace()` and `resolve()` share the lazy binding
+cache with the global object, so whichever path reaches an entry first
+creates its value. The namespace modules are not registry rows: the module
+resolver serves any `ns:native/` specifier from that one family, so they are
+not listed among the rows below.
+
 ### `ns:inspector`
 
 Inspector protocol domains implemented in JavaScript, served to every
@@ -1590,8 +1683,8 @@ resolvers read the same table differently:
 - The **`ns:`/`node:` resolver** — the app-facing one, behind `require()`,
   `import` and `import()` — serves only rows *not* marked internal-only. An
   internal-only specifier fails exactly as a name absent from the table does.
-  Twelve rows are public today: `ns:inspector`, `ns:interop`, `ns:interop/ios`, `ns:module`,
-  `ns:runtime`, `ns:url`, `ns:util`, `ns:worker_threads`, `node:module`,
+  Thirteen rows are public today: `ns:inspector`, `ns:interop`, `ns:interop/ios`, `ns:module`,
+  `ns:native`, `ns:runtime`, `ns:url`, `ns:util`, `ns:worker_threads`, `node:module`,
   `node:url`, `node:util`, `node:worker_threads`. `ns:interop/visionos` and
   `ns:interop/macos` are aliases, canonicalized to `ns:interop/ios` before any
   lookup, so they have no row of their own.

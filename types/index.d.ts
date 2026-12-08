@@ -30,6 +30,7 @@
 /// <reference path="./ns-interop.d.ts" />
 /// <reference path="./ns-interop-ios.d.ts" />
 /// <reference path="./ns-module.d.ts" />
+/// <reference path="./ns-native.d.ts" />
 /// <reference path="./ns-runtime.d.ts" />
 /// <reference path="./ns-url.d.ts" />
 /// <reference path="./ns-util.d.ts" />

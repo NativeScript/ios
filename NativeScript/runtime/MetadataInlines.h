@@ -93,6 +93,31 @@ const Meta* GlobalTable<TYPE>::findMeta(const char* identifierString, size_t len
     return nullptr;
 }
 
+template <GlobalTableType TYPE>
+const Meta* GlobalTable<TYPE>::findMetaInModule(const char* identifierString,
+                                                const char* moduleName) const {
+  size_t length = strlen(identifierString);
+  unsigned hash = WTF::StringHasher::computeHashAndMaskTop8Bits<LChar>(
+      reinterpret_cast<const LChar*>(identifierString));
+  int bucketIndex = hash % buckets.count;
+  if (this->buckets[bucketIndex].isNull()) {
+    return nullptr;
+  }
+  const ArrayOfPtrTo<Meta>& bucketContent = buckets[bucketIndex].value();
+  for (ArrayOfPtrTo<Meta>::iterator it = bucketContent.begin();
+       it != bucketContent.end(); it++) {
+    const Meta* meta = (*it).valuePtr();
+    if (!this->compareName(*meta, identifierString, length)) {
+      continue;
+    }
+    const ModuleMeta* module = meta->topLevelModule();
+    if (module != nullptr && strcmp(module->getName(), moduleName) == 0) {
+      return meta;
+    }
+  }
+  return nullptr;
+}
+
 template <>
 inline bool GlobalTable<ByJsName>::compareName(const Meta& meta, const char* identifierString, size_t length) {
     return compareIdentifiers(meta.jsName(), identifierString, length) == 0;

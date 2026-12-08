@@ -9,6 +9,7 @@
 #include "Interop.h"
 #include "LeakProbe.h"
 #include "Messaging.h"
+#include "NativeNamespaces.h"
 #include "ObjectManager.h"
 #include "Runtime.h"
 #include "RuntimeConfig.h"
@@ -58,6 +59,7 @@ constexpr Registration kRegistry[] = {
     {"ns:inspector", BuiltinId::kNsInspector, v8_inspector::NsInspectorBinding},
     {"ns:interop/ios", BuiltinId::kNsInteropIos, Interop::NsInteropIosBinding},
     {"ns:module", BuiltinId::kNsModule, NsModuleBinding},
+    {"ns:native", BuiltinId::kNsNative, NativeNamespaces::Binding},
     {"ns:runtime", BuiltinId::kNsRuntime, NsRuntimeBinding},
     {"ns:url", BuiltinId::kNsUrl, NsUrlBinding},
     {"ns:util", BuiltinId::kNsUtil, NsUtilBinding},
@@ -541,6 +543,10 @@ MaybeLocal<Object> NsBuiltinModules::GetExports(Local<Context> context,
 
 MaybeLocal<Module> NsBuiltinModules::GetModule(Local<Context> context,
                                                const std::string& requested) {
+  // A family of specifiers, not a registry entry: one module per namespace.
+  if (NativeNamespaces::IsNamespaceSpecifier(requested)) {
+    return NativeNamespaces::GetModule(context, requested);
+  }
   const std::string specifier = Canonicalize(requested);
   // The module system is the app-facing entry point; the internal tier only
   // exists behind the require builtins receive.

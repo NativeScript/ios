@@ -309,6 +309,12 @@ struct GlobalTable {
 
     const Meta* findMeta(const char* identifierString, size_t length, unsigned hash, bool onlyIfAvailable = true) const;
 
+    // The entry named `identifierString` whose top-level module is
+    // `moduleName`, or null. The same name can be declared by more than one
+    // module.
+    const Meta* findMetaInModule(const char* identifierString,
+                                 const char* moduleName) const;
+
     int sizeInBytes() const {
         return buckets.sizeInBytes();
     }
