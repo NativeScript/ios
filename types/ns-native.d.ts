@@ -41,13 +41,17 @@ declare module "ns:native" {
   /**
    * One symbol: `ns:native/<platform>/<namespace>/<Name>`. Throws when the
    * namespace doesn't export it.
+   *
+   * The return types are `NoInfer` because inferring `S` from an annotated
+   * call's contextual type (`const v: typeof UIView = resolve(...)`) costs
+   * about a second of check time per call.
    */
   export function resolve<S extends string>(
     specifier: S,
-  ): [ResolvedSymbol<S>] extends [never] ? unknown : ResolvedSymbol<S>;
+  ): NoInfer<[ResolvedSymbol<S>] extends [never] ? unknown : ResolvedSymbol<S>>;
 
   /** One symbol, or `undefined` when the namespace doesn't export it. */
   export function tryResolve<S extends string>(
     specifier: S,
-  ): [ResolvedSymbol<S>] extends [never] ? unknown : ResolvedSymbol<S> | undefined;
+  ): NoInfer<[ResolvedSymbol<S>] extends [never] ? unknown : ResolvedSymbol<S> | undefined>;
 }
