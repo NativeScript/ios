@@ -3,13 +3,6 @@
 
 var FIXTURES = "ns:native/ios/TestFixtures";
 
-// Namespace objects never go through matchers: Jasmine probes the values it
-// formats for hooks (jasmineToString, asymmetricMatch, ...), and a namespace
-// object answers every probed name with a throwing stub.
-function same(a, b) {
-    return a === b;
-}
-
 function outcome(fn) {
     try {
         fn();
@@ -30,12 +23,12 @@ describe("ns:native", function () {
 
     it("returns one object per namespace, whatever the Apple spelling", function () {
         var ns = nsNative.namespace(FIXTURES);
-        expect(same(nsNative.namespace(FIXTURES), ns)).toBe(true);
-        expect(same(nsNative.namespace("ns:native/visionos/TestFixtures"), ns)).toBe(true);
-        expect(same(nsNative.namespace("ns:native/macos/TestFixtures"), ns)).toBe(true);
-        expect(same(nsNative.namespace("ns:native/ios/Foundation"), ns)).toBe(false);
-        expect(same(require(FIXTURES), ns)).toBe(true);
-        expect(same(require("ns:native/macos/TestFixtures"), ns)).toBe(true);
+        expect(nsNative.namespace(FIXTURES)).toBe(ns);
+        expect(nsNative.namespace("ns:native/visionos/TestFixtures")).toBe(ns);
+        expect(nsNative.namespace("ns:native/macos/TestFixtures")).toBe(ns);
+        expect(nsNative.namespace("ns:native/ios/Foundation")).not.toBe(ns);
+        expect(require(FIXTURES)).toBe(ns);
+        expect(require("ns:native/macos/TestFixtures")).toBe(ns);
     });
 
     it("hands out the global object for every kind of entry", function () {
@@ -49,13 +42,29 @@ describe("ns:native", function () {
         expect(ns.functionWithInt(5)).toBe(5);
     });
 
-    it("resolves a name another module declares", function () {
+    it("exports what its module declares and re-exports", function () {
+        expect(nsNative.namespace("ns:native/ios/UIKit").NSString).toBe(NSString);
         expect(nsNative.namespace("ns:native/ios/UIKit").NSObject).toBe(NSObject);
         expect(nsNative.namespace("ns:native/ios/Foundation").NSString).toBe(NSString);
+        expect(nsNative.namespace("ns:native/ios/CoreLocation").CLLocation).toBe(CLLocation);
+        expect(nsNative.namespace(FIXTURES).UIView).toBe(UIView);
     });
 
-    it("resolves shared namespaces against this platform", function () {
-        expect(nsNative.namespace("ns:native/shared/TestFixtures").TNSApi).toBe(TNSApi);
+    it("reads undefined for a name its module neither declares nor re-exports", function () {
+        var foundation = nsNative.namespace("ns:native/ios/Foundation");
+        expect(foundation.UIView).toBeUndefined();
+        expect("UIView" in foundation).toBe(false);
+        expect(nsNative.namespace("ns:native/ios/ObjectiveC").NSString).toBeUndefined();
+        expect(nsNative.namespace(FIXTURES).TNSNoSuchSymbol).toBeUndefined();
+        expect(nsNative.namespace(FIXTURES).TNSFunctionMissingAtRuntime).toBeUndefined();
+        expect("TNSFunctionMissingAtRuntime" in nsNative.namespace(FIXTURES)).toBe(false);
+    });
+
+    it("resolves nothing in a namespace the metadata lacks", function () {
+        var ns = nsNative.namespace("ns:native/ios/NoSuchFramework");
+        expect(nsNative.namespace("ns:native/visionos/NoSuchFramework")).toBe(ns);
+        expect(ns.NSString).toBeUndefined();
+        expect("NSString" in ns).toBe(false);
     });
 
     it("memoizes classes as read-only, hidden own properties", function () {
@@ -126,7 +135,7 @@ describe("ns:native", function () {
         expect(String(ns)).toBe("[object Object]");
         expect(JSON.stringify(ns)).toBe("{}");
         (async function () { return ns; })().then(function (value) {
-            expect(same(value, ns)).toBe(true);
+            expect(value).toBe(ns);
             done();
         }, function (error) {
             fail("awaiting a namespace object should not reject: " + error);
@@ -137,7 +146,7 @@ describe("ns:native", function () {
     it("loads through every require entry point", function () {
         var nsModule = require("ns:module");
         var scopedRequire = nsModule.createRequire(__filename);
-        expect(same(scopedRequire(FIXTURES), nsNative.namespace(FIXTURES))).toBe(true);
+        expect(scopedRequire(FIXTURES)).toBe(nsNative.namespace(FIXTURES));
         expect(require.resolve(FIXTURES)).toBe(FIXTURES);
         expect(scopedRequire.resolve("ns:native/visionos/TestFixtures")).toBe("ns:native/visionos/TestFixtures");
     });
@@ -147,42 +156,20 @@ describe("ns:native", function () {
         expect(derived.NSArray).toBe(NSArray);
     });
 
-    describe("absent symbols", function () {
-        it("read as a stub that throws only when used", function () {
-            var ns = nsNative.namespace(FIXTURES);
-            var stub = ns.TNSNoSuchSymbol;
-            expect(typeof stub).toBe("function");
-            expect(ns.TNSNoSuchSymbol).toBe(stub);
-            var message = /"?TNSNoSuchSymbol"?.*ns:native\/ios\/TestFixtures.*not in this app's metadata/;
-            expect(function () { stub(); }).toThrowError(message);
-            expect(function () { new stub(); }).toThrowError(message);
-            expect(function () { return stub.alloc; }).toThrowError(message);
-            expect(function () { return {} instanceof stub; }).toThrowError(message);
-            expect(Object.getOwnPropertyDescriptor(ns, "TNSNoSuchSymbol")).toBeUndefined();
-        });
+    it("reads every name of another platform as undefined", function () {
+        var ns = nsNative.namespace("ns:native/android/android.widget");
+        expect(nsNative.namespace("ns:native/android/android.widget")).toBe(ns);
+        expect(ns.TextView).toBeUndefined();
+        expect("TextView" in ns).toBe(false);
+        expect(nsNative.namespace("ns:native/android/TestFixtures").TNSApi).toBeUndefined();
+    });
 
-        it("cover a C function the process lacks", function () {
-            var stub = nsNative.namespace(FIXTURES).TNSFunctionMissingAtRuntime;
-            expect(typeof stub).toBe("function");
-            expect(function () { stub(); }).toThrowError(/TNSFunctionMissingAtRuntime/);
-        });
-
-        it("leave probe names undefined", function () {
-            var ns = nsNative.namespace(FIXTURES);
-            expect(ns.then).toBeUndefined();
-            expect(ns.toJSON).toBeUndefined();
-            expect(ns.__esModule).toBeUndefined();
-            expect(ns[Symbol.toPrimitive]).toBeUndefined();
-        });
-
-        it("make every name of another platform a stub", function () {
-            var ns = nsNative.namespace("ns:native/android/android.widget");
-            expect(same(nsNative.namespace("ns:native/android/android.widget"), ns)).toBe(true);
-            expect("TextView" in ns).toBe(false);
-            expect(typeof ns.TextView).toBe("function");
-            expect(function () { new ns.TextView(); }).toThrowError(/'?TextView'?.*not available on ios/);
-            expect(nsNative.namespace("ns:native/android/TestFixtures").TNSApi).not.toBe(TNSApi);
-        });
+    it("leaves names generic code probes undefined", function () {
+        var ns = nsNative.namespace(FIXTURES);
+        expect(ns.then).toBeUndefined();
+        expect(ns.toJSON).toBeUndefined();
+        expect(ns.__esModule).toBeUndefined();
+        expect(ns[Symbol.toPrimitive]).toBeUndefined();
     });
 
     describe("resolve and tryResolve", function () {
@@ -198,6 +185,14 @@ describe("ns:native", function () {
             expect(function () {
                 nsNative.resolve(FIXTURES + "/TNSNoSuchSymbol");
             }).toThrowError(/TNSNoSuchSymbol.*not in this app's metadata/);
+            expect(function () {
+                nsNative.resolve("ns:native/ios/Foundation/UIView");
+            }).toThrowError(/'UIView' is not exported by 'ns:native\/ios\/Foundation'/);
+            expect(function () {
+                nsNative.resolve("ns:native/ios/NoSuchFramework/NSString");
+            }).toThrowError(/'ns:native\/ios\/NoSuchFramework' is not a namespace in this app's metadata/);
+            expect(nsNative.tryResolve("ns:native/ios/Foundation/UIView")).toBeUndefined();
+            expect(nsNative.tryResolve("ns:native/ios/NoSuchFramework/NSString")).toBeUndefined();
             expect(nsNative.tryResolve(FIXTURES + "/TNSNoSuchSymbol")).toBeUndefined();
             expect(nsNative.tryResolve(FIXTURES + "/TNSFunctionMissingAtRuntime")).toBeUndefined();
             expect(nsNative.tryResolve("ns:native/android/android.widget/TextView")).toBeUndefined();
@@ -237,9 +232,9 @@ describe("ns:native", function () {
                 import("ns:native/macos/TestFixtures"),
                 import("ns:native"),
             ]).then(function (modules) {
-                expect(same(modules[0].default, nsNative.namespace(FIXTURES))).toBe(true);
+                expect(modules[0].default).toBe(nsNative.namespace(FIXTURES));
                 expect(Object.keys(modules[0])).toEqual(["default"]);
-                expect(same(modules[1], modules[0])).toBe(true);
+                expect(modules[1]).toBe(modules[0]);
                 expect(modules[2].default).toBe(nsNative);
                 expect(modules[2].namespace).toBe(nsNative.namespace);
                 done();
@@ -251,9 +246,9 @@ describe("ns:native", function () {
 
         it("resolve through a static import", function (done) {
             import("~/tests/esm/ns-native-import.mjs").then(function (module) {
-                expect(same(module.fixtures, nsNative.namespace(FIXTURES))).toBe(true);
-                expect(same(module.fixturesNamespace.default, module.fixtures)).toBe(true);
-                expect(same(module.visionosFixtures, module.fixtures)).toBe(true);
+                expect(module.fixtures).toBe(nsNative.namespace(FIXTURES));
+                expect(module.fixturesNamespace.default).toBe(module.fixtures);
+                expect(module.visionosFixtures).toBe(module.fixtures);
                 expect(module.api).toBe(TNSApi);
                 expect(module.resolved).toBe(TNSSimpleStruct);
                 done();
@@ -284,7 +279,7 @@ describe("ns:native", function () {
     it("resolves the same way in a worker", function (done) {
         var worker = new Worker("./nsNativeIdentityWorker.js");
         worker.onmessage = function (event) {
-            expect(event.data).toEqual({ mismatches: [], stubThrows: true });
+            expect(event.data).toEqual({ mismatches: [], missIsUndefined: true });
             worker.terminate();
             done();
         };

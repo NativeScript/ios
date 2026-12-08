@@ -23,11 +23,6 @@ check("TNSOptions", enumeration, TNSOptions);
 check("TNSEnums", resolved, TNSEnums);
 check("require", require("ns:native/ios/TestFixtures"), ns);
 
-var stubThrows = false;
-try {
-    ns.TNSNoSuchSymbol();
-} catch (error) {
-    stubThrows = /TNSNoSuchSymbol/.test(error.message);
-}
+check("UIKit re-export", nsNative.namespace("ns:native/ios/UIKit").NSString, NSString);
 
-self.postMessage({ mismatches: mismatches, stubThrows: stubThrows });
+self.postMessage({ mismatches: mismatches, missIsUndefined: ns.TNSNoSuchSymbol === undefined });

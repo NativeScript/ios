@@ -309,11 +309,11 @@ struct GlobalTable {
 
     const Meta* findMeta(const char* identifierString, size_t length, unsigned hash, bool onlyIfAvailable = true) const;
 
-    // The entry named `identifierString` whose top-level module is
-    // `moduleName`, or null. The same name can be declared by more than one
-    // module.
-    const Meta* findMetaInModule(const char* identifierString,
-                                 const char* moduleName) const;
+    // The first entry named `identifierString` that `accept` takes, or null.
+    // The same name can be declared by more than one module.
+    template <typename Predicate>
+    const Meta* findMetaWhere(const char* identifierString,
+                              Predicate accept) const;
 
     int sizeInBytes() const {
         return buckets.sizeInBytes();
@@ -518,6 +518,18 @@ public:
     uint8_t flags;
     String name;
     PtrTo<ArrayOfPtrTo<LibraryMeta>> libraries;
+
+   private:
+    // Present only with hasReexports(): metadata from earlier generators ends
+    // the struct at `libraries`.
+    PtrTo<Array<String>> reexportsPtr;
+
+   public:
+    bool hasReexports() const { return (flags & 4) > 0; }
+
+    // The top-level modules this one re-exports, directly or transitively, by
+    // name. Only valid when hasReexports().
+    const Array<String>& reexports() const { return reexportsPtr.value(); }
 
     const char* getName() const {
         return name.valuePtr();

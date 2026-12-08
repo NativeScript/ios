@@ -5,7 +5,7 @@ declare module "ns:native" {
    *
    *   declare module "ns:native" {
    *     interface NativeModules {
-   *       "ns:native/ios/UIKit": typeof import("ns:native/ios/UIKit").default;
+   *       "ns:native/ios/UIKit": typeof import("ns:native/ios/UIKit");
    *     }
    *   }
    */
@@ -15,24 +15,39 @@ declare module "ns:native" {
    * A lazy, read-only view of one namespace: `ns:native/<platform>/<namespace>`.
    * The same object on every call, and the default export of the namespace's
    * module. Members bind on first read and are the very objects the globals
-   * hold; a name the running app's metadata lacks reads as a stub that throws
-   * when used. Throws a TypeError only for a malformed specifier.
+   * hold; a name the namespace doesn't export reads as `undefined`. Throws a
+   * TypeError only for a malformed specifier.
    */
   export function namespace<M extends keyof NativeModules>(specifier: M): NativeModules[M];
   export function namespace(specifier: string): Readonly<Record<string, unknown>>;
 
   /**
-   * One symbol: `ns:native/<platform>/<namespace>/<Name>`. Throws when the
-   * running app's metadata lacks it.
+   * The type of the symbol a `ns:native/<platform>/<namespace>/<Name>`
+   * specifier names, or `never` when no registered namespace exports it.
+   * Split segment by segment because a template literal type infers each
+   * placeholder but the last lazily: `${M}/${K}` would bind M to `ns:native`.
+   * Looked up by key, not mapped over NativeModules, so a call doesn't
+   * resolve the type of every registered namespace.
    */
-  export function resolve<M extends keyof NativeModules, K extends keyof NativeModules[M] & string>(
-    specifier: `${M}/${K}`,
-  ): NativeModules[M][K];
-  export function resolve(specifier: string): unknown;
+  type ResolvedSymbol<S extends string> =
+    S extends `ns:native/${infer P}/${infer N}/${infer K}`
+      ? `ns:native/${P}/${N}` extends infer M extends keyof NativeModules
+        ? K extends keyof NativeModules[M]
+          ? NativeModules[M][K]
+          : never
+        : never
+      : never;
 
-  /** One symbol, or `undefined` when the running app's metadata lacks it. */
-  export function tryResolve<M extends keyof NativeModules, K extends keyof NativeModules[M] & string>(
-    specifier: `${M}/${K}`,
-  ): NativeModules[M][K] | undefined;
-  export function tryResolve(specifier: string): unknown;
+  /**
+   * One symbol: `ns:native/<platform>/<namespace>/<Name>`. Throws when the
+   * namespace doesn't export it.
+   */
+  export function resolve<S extends string>(
+    specifier: S,
+  ): [ResolvedSymbol<S>] extends [never] ? unknown : ResolvedSymbol<S>;
+
+  /** One symbol, or `undefined` when the namespace doesn't export it. */
+  export function tryResolve<S extends string>(
+    specifier: S,
+  ): [ResolvedSymbol<S>] extends [never] ? unknown : ResolvedSymbol<S> | undefined;
 }

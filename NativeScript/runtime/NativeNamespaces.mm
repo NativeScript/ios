@@ -3,6 +3,7 @@
 #include <memory>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "ArgConverter.h"
@@ -39,6 +40,15 @@ struct Namespace {
   std::string specifier;
   std::string module;
   NamespaceKind kind;
+
+  // Filled by ResolveMembership. A namespace whose module the metadata lacks
+  // has no `own` module, and nothing resolves in it.
+  const ModuleMeta* own = nullptr;
+  // The modules whose declarations the namespace exports: its own and every
+  // module it re-exports.
+  std::unordered_set<const ModuleMeta*> members;
+  // Metadata from a generator that records no re-exports: any module counts.
+  bool anyModule = false;
 };
 
 struct ParsedSpecifier {
@@ -112,32 +122,65 @@ bool ParseSpecifier(const std::string& specifier, bool withSymbol, ParsedSpecifi
   return true;
 }
 
+void ResolveMembership(Namespace& ns) {
+  if (ns.kind == NamespaceKind::kOtherPlatform) {
+    return;
+  }
+  std::unordered_map<std::string_view, const ModuleMeta*> modulesByName;
+  for (const PtrTo<ModuleMeta>& module : MetaFile::instance()->topLevelModulesTable()->modules) {
+    modulesByName.emplace(module.value().getName(), module.valuePtr());
+  }
+  auto own = modulesByName.find(ns.module);
+  if (own == modulesByName.end()) {
+    return;
+  }
+  ns.own = own->second;
+  ns.members.insert(ns.own);
+  if (!ns.own->hasReexports()) {
+    ns.anyModule = true;
+    return;
+  }
+  for (const String& name : ns.own->reexports()) {
+    auto member = modulesByName.find(name.valuePtr());
+    if (member != modulesByName.end()) {
+      ns.members.insert(member->second);
+    }
+  }
+}
+
+// The metadata entry `name` stands for in `ns`, or null when the namespace
+// doesn't export it. One name can be declared by several modules; the
+// namespace's own declaration wins over a re-exported one.
+const Meta* FindMeta(const Namespace& ns, const std::string& name) {
+  if (ns.own == nullptr) {
+    return nullptr;
+  }
+  const GlobalTable<GlobalTableType::ByJsName>* table = MetaFile::instance()->globalTableJs();
+  const Meta* meta = table->findMetaWhere(name.c_str(), [&ns](const Meta* candidate) {
+    return candidate->isAvailable() && candidate->topLevelModule() == ns.own;
+  });
+  if (meta != nullptr) {
+    return meta;
+  }
+  return table->findMetaWhere(name.c_str(), [&ns](const Meta* candidate) {
+    return candidate->isAvailable() &&
+           (ns.anyModule || ns.members.count(candidate->topLevelModule()) > 0);
+  });
+}
+
 std::string AbsentMessage(const Namespace& ns, const std::string& name) {
   if (ns.kind == NamespaceKind::kOtherPlatform) {
     return "'" + name + "' from '" + ns.specifier + "' is not available on " +
            std::string(kPlatform);
   }
+  if (ns.own == nullptr) {
+    return "'" + ns.specifier + "' is not a namespace in this app's metadata";
+  }
+  if (ArgConverter::GetMeta(name) != nullptr) {
+    return "'" + name + "' is not exported by '" + ns.specifier + "'";
+  }
   return "'" + name + "' from '" + ns.specifier +
          "' is not in this app's metadata (excluded, or unavailable on this target)";
-}
-
-// The metadata entry `name` stands for in `ns`, or null when there is none
-// usable here. A platform namespace prefers the entry its own module declares
-// (one name can be declared by several modules), and otherwise takes the entry
-// of any module, the same one the global object would.
-const Meta* FindMeta(const Namespace& ns, const std::string& name) {
-  if (ns.kind == NamespaceKind::kOtherPlatform) {
-    return nullptr;
-  }
-  if (ns.kind == NamespaceKind::kPlatform) {
-    const Meta* own =
-        MetaFile::instance()->globalTableJs()->findMetaInModule(name.c_str(), ns.module.c_str());
-    if (own != nullptr && own->isAvailable()) {
-      return own;
-    }
-  }
-  const Meta* meta = ArgConverter::GetMeta(name);
-  return meta != nullptr && meta->isAvailable() ? meta : nullptr;
 }
 
 // The value `name` resolves to in `ns`; empty when absent. `memoizable` is
@@ -159,85 +202,28 @@ Local<Value> Materialize(Local<Context> context, const Namespace& ns, const std:
 
 struct NativeNamespaceState {
   Global<ObjectTemplate> namespaceTemplate;
-  Global<ObjectTemplate> stubHandlerTemplate;
-  // Namespace objects point at their description through internal field 0,
-  // so descriptions live as long as the state.
+  // Keyed by canonical specifier. Namespace objects point at their
+  // description through internal field 0, so descriptions live as long as
+  // the state.
   std::unordered_map<std::string, std::unique_ptr<Namespace>> namespaces;
   std::unordered_map<std::string, Global<Object>> objects;
   std::unordered_map<std::string, Global<Module>> modules;
-  // Keyed by "<namespace specifier>/<name>", so a miss is one object.
-  std::unordered_map<std::string, Global<Object>> stubs;
   // The (namespace, name) being memoized as an own property of its namespace
   // object: defining it re-enters the interceptors before the property exists.
   const Namespace* memoizing = nullptr;
   std::string memoizingName;
 };
 
-void StubTrap(const FunctionCallbackInfo<Value>& info) {
-  Isolate* isolate = info.GetIsolate();
-  Local<Object> handler = info.This();
-  Local<Value> message;
-  if (handler->InternalFieldCount() > 0) {
-    message = handler->GetInternalField(0).As<Value>();
+const Namespace* GetNamespace(NativeNamespaceState* state, const Namespace& parsed) {
+  auto it = state->namespaces.find(parsed.specifier);
+  if (it != state->namespaces.end()) {
+    return it->second.get();
   }
-  if (message.IsEmpty() || !message->IsString()) {
-    message = tns::ToV8String(isolate, "This ns:native symbol is not in this app's metadata");
-  }
-  isolate->ThrowException(Exception::Error(message.As<v8::String>()));
-}
-
-void StubTarget(const FunctionCallbackInfo<Value>& info) {}
-
-// A callable stand-in for an absent symbol: `typeof` and truthiness work, and
-// every other operation (call, new, property access, instanceof, ...) throws
-// the absent-symbol error.
-MaybeLocal<Object> GetOrCreateStub(Local<Context> context, NativeNamespaceState* state,
-                                   const Namespace& ns, const std::string& name) {
-  Isolate* isolate = v8::Isolate::GetCurrent();
-  std::string key = ns.specifier + "/" + name;
-  auto it = state->stubs.find(key);
-  if (it != state->stubs.end()) {
-    return it->second.Get(isolate);
-  }
-
-  if (state->stubHandlerTemplate.IsEmpty()) {
-    Local<ObjectTemplate> handlerTemplate = ObjectTemplate::New(isolate);
-    handlerTemplate->SetInternalFieldCount(1);
-    constexpr const char* kTraps[] = {
-        "apply",
-        "construct",
-        "defineProperty",
-        "deleteProperty",
-        "get",
-        "getOwnPropertyDescriptor",
-        "getPrototypeOf",
-        "has",
-        "isExtensible",
-        "ownKeys",
-        "preventExtensions",
-        "set",
-        "setPrototypeOf",
-    };
-    Local<FunctionTemplate> trap = FunctionTemplate::New(isolate, StubTrap);
-    for (const char* name : kTraps) {
-      handlerTemplate->Set(isolate, name, trap);
-    }
-    state->stubHandlerTemplate.Reset(isolate, handlerTemplate);
-  }
-
-  Local<Object> handler;
-  Local<v8::Function> target;
-  if (!state->stubHandlerTemplate.Get(isolate)->NewInstance(context).ToLocal(&handler) ||
-      !v8::Function::New(context, StubTarget).ToLocal(&target)) {
-    return MaybeLocal<Object>();
-  }
-  handler->SetInternalField(0, tns::ToV8String(isolate, AbsentMessage(ns, name)));
-  Local<Proxy> stub;
-  if (!Proxy::New(context, target, handler).ToLocal(&stub)) {
-    return MaybeLocal<Object>();
-  }
-  state->stubs.emplace(key, Global<Object>(isolate, stub));
-  return stub;
+  auto description = std::make_unique<Namespace>(parsed);
+  ResolveMembership(*description);
+  const Namespace* result = description.get();
+  state->namespaces.emplace(parsed.specifier, std::move(description));
+  return result;
 }
 
 const Namespace* NamespaceOf(Local<Object> holder) {
@@ -250,13 +236,6 @@ bool IsMemoizing(NativeNamespaceState* state, const Namespace* ns, Local<v8::Nam
     return false;
   }
   return tns::ToString(v8::Isolate::GetCurrent(), property) == state->memoizingName;
-}
-
-// Names generic code probes on arbitrary objects (thenables, JSON, ES module
-// interop helpers). A miss reads undefined for these instead of a stub that
-// would throw inside that code.
-bool IsProbeName(const std::string& name) {
-  return name == "then" || name == "toJSON" || name == "__esModule";
 }
 
 Intercepted NamespaceGetter(Local<v8::Name> property, const PropertyCallbackInfo<Value>& info) {
@@ -284,15 +263,7 @@ Intercepted NamespaceGetter(Local<v8::Name> property, const PropertyCallbackInfo
     }
   }
   if (value.IsEmpty()) {
-    if (IsProbeName(name)) {
-      return Intercepted::kNo;
-    }
-    Local<Object> stub;
-    if (!GetOrCreateStub(context, state, *ns, name).ToLocal(&stub)) {
-      return Intercepted::kYes;
-    }
-    info.GetReturnValue().Set(stub);
-    return Intercepted::kYes;
+    return Intercepted::kNo;
   }
 
   if (memoizable) {
@@ -339,7 +310,7 @@ Intercepted NamespaceDefiner(Local<v8::Name> property, const PropertyDescriptor&
   return RejectWrite(property, info);
 }
 
-// `in` and hasOwnProperty: present exactly when a read would not be a stub.
+// `in` and hasOwnProperty: present exactly when a read finds a value.
 Intercepted NamespaceQuery(Local<v8::Name> property, const PropertyCallbackInfo<Integer>& info) {
   if (!property->IsString()) {
     return Intercepted::kNo;
@@ -383,9 +354,9 @@ MaybeLocal<Object> GetOrCreateNamespace(Local<Context> context, const Namespace&
   if (!state->namespaceTemplate.Get(isolate)->NewInstance(context).ToLocal(&object)) {
     return MaybeLocal<Object>();
   }
-  auto description = std::make_unique<Namespace>(parsed);
-  object->SetAlignedPointerInInternalField(0, description.get(), v8::kEmbedderDataTypeTagDefault);
-  state->namespaces[parsed.specifier] = std::move(description);
+  const Namespace* description = GetNamespace(state, parsed);
+  object->SetAlignedPointerInInternalField(0, const_cast<Namespace*>(description),
+                                           v8::kEmbedderDataTypeTagDefault);
   state->objects.emplace(parsed.specifier, Global<Object>(isolate, object));
   return object;
 }
@@ -432,11 +403,16 @@ void Resolve(const FunctionCallbackInfo<Value>& info, bool throwIfAbsent) {
     isolate->ThrowException(Exception::TypeError(tns::ToV8String(isolate, error)));
     return;
   }
+  NativeNamespaceState* state = Caches::StateFor<NativeNamespaceState>(isolate);
+  if (state == nullptr) {
+    return;
+  }
+  const Namespace& ns = *GetNamespace(state, parsed.ns);
   bool memoizable = false;
   Local<Value> value;
   {
     TryCatch tc(isolate);
-    value = Materialize(isolate->GetCurrentContext(), parsed.ns, parsed.symbol, memoizable);
+    value = Materialize(isolate->GetCurrentContext(), ns, parsed.symbol, memoizable);
     if (tc.HasCaught()) {
       tc.ReThrow();
       return;
@@ -448,7 +424,7 @@ void Resolve(const FunctionCallbackInfo<Value>& info, bool throwIfAbsent) {
   }
   if (throwIfAbsent) {
     isolate->ThrowException(
-        Exception::Error(tns::ToV8String(isolate, AbsentMessage(parsed.ns, parsed.symbol))));
+        Exception::Error(tns::ToV8String(isolate, AbsentMessage(ns, parsed.symbol))));
   }
 }
 

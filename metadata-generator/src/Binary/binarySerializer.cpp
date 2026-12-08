@@ -312,19 +312,19 @@ void binary::BinarySerializer::serializeModule(clang::Module* module, binary::Mo
         // Sometimes the framework binary is missing in the SDK but exists on the device.
         // System frameworks are always shared, so there's no need to check them anyways.
         if (module->IsSystem) {
-            flags |= 1;
+          flags |= binary::ModuleFlags::IsFramework;
         } else {
             llvm::ErrorOr<bool> isStatic = isStaticFramework(module);
             assert(isStatic.getError().value() == 0);
 
             bool isDynamic = isStatic.getError().value() == 0 && !isStatic.get();
             if (isDynamic) {
-                flags |= 1;
+              flags |= binary::ModuleFlags::IsFramework;
             }
         }
     }
     if (module->IsSystem) {
-        flags |= 2;
+      flags |= binary::ModuleFlags::IsSystem;
     }
     binaryModule._flags |= flags;
     binaryModule._name = this->heapWriter.push_string(module->getFullModuleName());
@@ -337,6 +337,15 @@ void binary::BinarySerializer::serializeModule(clang::Module* module, binary::Mo
         librariesOffsets.push_back(libMeta.save(this->heapWriter));
     }
     binaryModule._libraries = this->heapWriter.push_binaryArray(librariesOffsets);
+
+    std::vector<MetaFileOffset> reexportOffsets;
+    for (const std::string& name :
+         ::Meta::Utils::getReexportedTopLevelModules(module)) {
+      reexportOffsets.push_back(this->heapWriter.push_string(name));
+    }
+    binaryModule._reexports =
+        this->heapWriter.push_binaryArray(reexportOffsets);
+    binaryModule._flags |= binary::ModuleFlags::HasReexports;
 }
 
 void binary::BinarySerializer::serializeLibrary(clang::Module::LinkLibrary* library, binary::LibraryMeta& binaryLib)

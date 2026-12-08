@@ -949,7 +949,7 @@ Android runtime implements it.
 | export | description |
 |---|---|
 | `namespace(specifier)` | The namespace object for `ns:native/<platform>/<namespace>`. |
-| `resolve(specifier)` | The value of `ns:native/<platform>/<namespace>/<Name>`; throws an `Error` when it is absent. |
+| `resolve(specifier)` | The value of `ns:native/<platform>/<namespace>/<Name>`; throws an `Error` naming why when the namespace doesn't export it. |
 | `tryResolve(specifier)` | The same value, or `undefined` when it is absent. |
 
 ```js
@@ -993,22 +993,19 @@ A namespace object is a lazy, read-only view over the runtime's binding cache:
   non-enumerable, read-only, non-configurable own properties; a native
   variable (`extern` constant) is read again on every access, as the global
   is.
-- A name resolves to the entry the namespace's module declares, and otherwise
-  to the entry the global object would use. Only the platform segment
-  restricts lookup, so `namespace("ns:native/ios/UIKit").NSObject` is the
-  global `NSObject` even though the `ObjectiveC` module declares it.
-- A name absent from the running app's metadata, or whose native symbol the
-  process lacks, reads as a **stub**: a callable object (`typeof` is
-  `"function"`) on which calling, `new`, property access, `instanceof` and
-  every other operation throws an `Error` naming the symbol and the namespace.
-  Reading the same name returns the same stub. So an import nobody uses never
-  fails, and code can ship references to symbols only newer systems have,
-  guarded by `tryResolve()`.
-- `then`, `toJSON` and `__esModule` read as `undefined` when absent, so
-  promise resolution, `JSON.stringify` and module interop helpers can probe a
-  namespace object safely.
-- `in` and `hasOwnProperty` report `true` exactly for names that do not read
-  as a stub. The object enumerates nothing: `Object.keys()` lists no members,
+- A namespace exports what its module declares plus everything the modules
+  it re-exports declare, transitively, as clang and Swift see it:
+  `ns:native/ios/UIKit` exports `NSString` (UIKit re-exports Foundation) and
+  `ns:native/ios/CoreLocation` exports `CLLocation` (declared in the private
+  `_LocationEssentials`, which CoreLocation re-exports), while
+  `ns:native/ios/Foundation` does not export `UIView`. When several of those
+  modules declare the same name, the namespace's own module wins.
+- A name the namespace doesn't export, one absent from the running app's
+  metadata, and one whose native symbol the process lacks all read as
+  `undefined`, as an absent global does. So does every name of a namespace
+  the metadata has no module for, and of another platform's namespace.
+- `in` and `hasOwnProperty` report `true` exactly for names that read as a
+  value. The object enumerates nothing: `Object.keys()` lists no members,
   touched or not.
 - Assigning, defining or deleting a member fails (a `TypeError` in strict
   code). `Object.freeze()` and `Object.preventExtensions()` throw a
@@ -1025,6 +1022,11 @@ exports, so unlowered code fails to link.
 `types/ns-native.d.ts` declares `ns:native` with an empty `NativeModules`
 interface; generated declarations add one entry per namespace, which types
 `namespace()`, `resolve()` and `tryResolve()` for literal specifiers.
+
+*Platform note (iOS):* the generator records each module's re-exports in the
+metadata. With metadata from an earlier generator, which has no such record,
+a namespace whose module the metadata knows exports every name, as the global
+object does.
 
 *Platform note (iOS):* `namespace()` and `resolve()` share the lazy binding
 cache with the global object, so whichever path reaches an entry first
