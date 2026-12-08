@@ -64,6 +64,8 @@ void MergeCategoriesFilter::filter(std::list<Meta*>& container)
 
             for (auto& protocol : category.protocols) {
                 interface.protocols.push_back(protocol);
+                interface.categoryProtocolModules.emplace(protocol,
+                                                          category.module);
             }
 
             mergedCategories++;

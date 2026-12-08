@@ -27,6 +27,11 @@ llvm::cl::opt<string> cla_outputYamlFolder("output-yaml", llvm::cl::desc("Specif
 llvm::cl::opt<string> cla_outputModuleMapsFolder("output-modulemaps", llvm::cl::desc("Specify the fodler where modulemap files of all parsed modules will be dumped"), llvm::cl::value_desc("<dir_path>"));
 llvm::cl::opt<string> cla_outputBinFile("output-bin", llvm::cl::desc("Specify the output binary metadata file"), llvm::cl::value_desc("<file_path>"));
 llvm::cl::opt<string> cla_outputDtsFolder("output-typescript", llvm::cl::desc("Specify the output .d.ts folder"), llvm::cl::value_desc("<dir_path>"));
+llvm::cl::opt<string> cla_outputDtsModulesFolder(
+    "output-typescript-modules",
+    llvm::cl::desc("Specify the output folder for the .d.ts files of the "
+                   "ns:native/ios/<Module> modules and their global aliases"),
+    llvm::cl::value_desc("<dir_path>"));
 llvm::cl::opt<string> cla_docSetFile("docset-path", llvm::cl::desc("Specify the path to the iOS SDK docset package"), llvm::cl::value_desc("<file_path>"));
 llvm::cl::opt<string> cla_blackListModuleRegexesFile("blacklist-modules-file", llvm::cl::desc("Specify the metadata entries blacklist file containing regexes of module names on each line"), llvm::cl::value_desc("file_path"));
 llvm::cl::opt<string> cla_whiteListModuleRegexesFile("whitelist-modules-file", llvm::cl::desc("Specify the metadata entries whitelist file containing regexes of module names on each line"), llvm::cl::value_desc("file_path"));
@@ -121,6 +126,31 @@ public:
                 file << definitionWriter.write();
                 file.close();
             }
+        }
+
+        if (!cla_outputDtsModulesFolder.empty()) {
+          llvm::sys::fs::create_directories(cla_outputDtsModulesFolder);
+          std::string docSetPath =
+              cla_docSetFile.empty() ? "" : cla_docSetFile.getValue();
+          std::map<std::string, std::string> files =
+              TypeScript::DefinitionWriter::writeModules(
+                  metasByModules, _visitor.getMetaFactory().getTypeFactory(),
+                  docSetPath);
+          for (auto& entry : files) {
+            llvm::SmallString<128> path;
+            llvm::sys::path::append(path, cla_outputDtsModulesFolder,
+                                    entry.first);
+            std::error_code error;
+            llvm::raw_fd_ostream file(path.str(), error,
+                                      llvm::sys::fs::OF_Text);
+            if (error) {
+              std::cout << error.message();
+              return;
+            }
+
+            file << entry.second;
+            file.close();
+          }
         }
     }
 
