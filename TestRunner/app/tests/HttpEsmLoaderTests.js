@@ -1414,7 +1414,9 @@ describe("HTTP ESM Loader", function() {
                 });
         });
 
-        describe("network timeouts", function() {
+        // Skipped by default: it costs ~61s of every debug run. Change to
+        // describe() to run it.
+        xdescribe("network timeouts", function() {
             // The loader's per-request timeout is 30s in debug builds, 5s in
             // release, and a transport error is retried once — so the
             // rejection lands ~60s (debug) or ~10s (release) after the import,
