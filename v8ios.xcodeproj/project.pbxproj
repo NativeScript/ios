@@ -3836,7 +3836,7 @@
 					"$(SRCROOT)/NativeScript/runtime-common/include",
 					"$(SRCROOT)/NativeScript/runtime-common/src",
 				);
-				IPHONEOS_DEPLOYMENT_TARGET = 13.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				OTHER_CFLAGS = (
 					"-fno-rtti",
 					"-Wall",
@@ -3874,7 +3874,7 @@
 					"$(SRCROOT)/NativeScript/runtime-common/include",
 					"$(SRCROOT)/NativeScript/runtime-common/src",
 				);
-				IPHONEOS_DEPLOYMENT_TARGET = 13.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				OTHER_CFLAGS = (
 					"-fno-rtti",
 					"-Wall",
