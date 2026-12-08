@@ -346,12 +346,6 @@ describe(module.id, function () {
         gc();
     });
 
-   //  it("RecordStrings", function () {
-   //      var record = new TNSNestedStruct();
-   //      expect(JSON.stringify(record)).toBe('{"a":{"x":0,"y":0},"b":{"x":0,"y":0}}');
-   //      expect(record.toString()).toMatch(/^<struct TNSNestedStruct: 0x\w+>$/)
-   //  });
-
     it("SimpleStructWraper", function () {
         var record = new TNSSimpleStruct();
         record.x = 7;
@@ -410,22 +404,14 @@ describe(module.id, function () {
         expect(result.z).toBe(object.z);
     });
 
-    // it("InvalidStruct", function () {
-    //     expect(function() {
-    //         TNSTestNativeCallbacks.recordsSimpleStruct(3);
-    //     }).toThrowError(/marshall.*TNSSimpleStruct/);
-    // });
-
     it("StructWithArray", function() {
         var object = {
             x: 1,
             arr: [2, 3, 4, 5],
         };
 
-        var result = TNSTestNativeCallbacks.recordsStructWithArray(object);
+        TNSTestNativeCallbacks.recordsStructWithArray(object);
         expect(TNSGetOutput()).toBe('1 2 3 4 5');
-
-        // expect(result).toEqual(object);
     });
 
     it("NestedAnonymousStruct", function () {
@@ -483,13 +469,6 @@ describe(module.id, function () {
        expect(struct.x4).toBe(123456);
     });
 
-    // it("getStructWithFloat2", function(){
-    //     var struct = getStructWithFloat2();
-    //     expect(struct.f[0].toFixed(4)).toBe(1.2345.toFixed(4));
-    //     expect(struct.f[1].toFixed(4)).toBe(2.3456.toFixed(4));
-    //     expect(struct.i).toBe(5);
-    // });
-
      it("getStructWith2Floats", function(){
         var struct = getStructWith2Floats();
         expect(struct.f1.toFixed(4)).toBe(1.2345.toFixed(4));
@@ -538,15 +517,6 @@ describe(module.id, function () {
         expect(struct.dbl.toFixed(3)).toBe(1.414.toFixed(3));
     });
 
-    // it("structWithVectorAndDouble", function(){
-    //     var struct = getStructWithVectorAndDouble();
-    //     expect(struct.fl[0].toFixed(4)).toBe(1.2345.toFixed(4));
-    //     expect(struct.fl[1].toFixed(4)).toBe(2.3456.toFixed(4));
-    //     expect(struct.fl[2].toFixed(4)).toBe(3.4567.toFixed(4));
-    //     expect(struct.fl[3].toFixed(4)).toBe(4.5678.toFixed(4));
-    //     expect(struct.dbl).toBe(1.67);
-    // });
-
     it("ComplexStruct", function() {
         var object = {
             x1: 1,
@@ -563,9 +533,8 @@ describe(module.id, function () {
             }],
         };
 
-        var result = TNSTestNativeCallbacks.recordsComplexStruct(object);
+        TNSTestNativeCallbacks.recordsComplexStruct(object);
         expect(TNSGetOutput()).toBe('1 2 3 4 5 6 7');
-        // expect(result).toEqual(object);
     });
 
     it("Marshaling struct as anonymous object from javascript callback", () => {

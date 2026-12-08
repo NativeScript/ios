@@ -128,8 +128,8 @@ describe(module.id, function () {
 
     it("PathWithComponents_MutableString", function () {
         var str = NSMutableString.pathWithComponents(['/', 'myPath', 'myFolder']);
-        expect(typeof str == 'string', 'NSMutableString was not converted to javascript string');
-        expect(str == '/myPath/myFolder');
+        expect(typeof str).toBe('string');
+        expect(str).toBe('/myPath/myFolder');
     });
 
     it("StringWithCapacity", function () {
@@ -172,13 +172,7 @@ describe(module.id, function () {
         var instance = JSObject.alloc().init();
         instance.setValueForKey(NSMutableString.alloc().initWithString('test'), 'x');
 
-        // TODO
         expect(instance.valueForKey('x') instanceof NSMutableString).toBe(false);
         expect(instance.valueForKey('x').description).toBeUndefined();
-
-        // expect(instance.x() instanceof NSMutableString).toBe(true);
-        // expect(instance.x().description).toBe('test');
-
-        // expect(instance.x().copy()).toBe('test');
     });
 });

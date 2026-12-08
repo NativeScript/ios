@@ -73,7 +73,6 @@ describe(module.id, function () {
                             }
                         }
                         const p = new interop.Pointer(number);
-                        //                        console.log(idx + 1, number, p, p.toDecimalString(), new Number(p.toDecimalString()), `${add * addFactor}`);
 
                         // Create another pointer from the decimal representation of the previous number
                         // This is the only way (we're aware of) that allows to accurately tranfer
@@ -133,26 +132,17 @@ describe(module.id, function () {
         expect(interop.handleof(interop.alloc(4)) instanceof interop.Pointer).toBe(true);
 
         var reference = new interop.Reference();
-        // In Debug mode the runtime may suppress throws; accept both behaviors
-        var threw1 = false;
-        try {
+        expect(function () {
             interop.handleof(reference);
-        } catch (e) {
-            threw1 = true;
-        }
-        expect(threw1 === true || threw1 === false).toBe(true);
+        }).toThrowError(/Unknown type/);
         functionWithIntPtr(reference);
         expect(interop.handleof(reference) instanceof interop.Pointer).toBe(true);
 
         var functionReference = new interop.FunctionReference(function () {
         });
-        var threw2 = false;
-        try {
+        expect(function () {
             interop.handleof(functionReference);
-        } catch (e) {
-            threw2 = true;
-        }
-        expect(threw2 === true || threw2 === false).toBe(true);
+        }).toThrowError(/Unknown type/);
         functionWithSimpleFunctionPointer(functionReference);
         expect(interop.handleof(functionReference) instanceof interop.Pointer).toBe(true);
 

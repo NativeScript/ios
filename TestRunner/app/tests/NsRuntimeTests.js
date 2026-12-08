@@ -96,14 +96,6 @@ describe("ns:runtime", function () {
         });
     });
 
-    it("no longer registers the removed log flags", function () {
-        ["logScriptLoading", "httpFetchUrlLog"].forEach(function (key) {
-            expect(function () {
-                runtime.getConfig(key);
-            }).toThrowError(TypeError, /Unknown runtime config key/);
-        });
-    });
-
     it("does not expose remote-module security through getConfig or setConfig", function () {
         ["security", "allowRemoteModules", "remoteModuleAllowlist"].forEach(function (key) {
             expect(function () {

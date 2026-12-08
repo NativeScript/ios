@@ -171,12 +171,6 @@ describe("Large file modules", function () {
         }, 0);
     }
 
-    function delay(ms) {
-        return new Promise(function (resolve) {
-            setTimeout(resolve, ms);
-        });
-    }
-
     // The header of the code cache file at `file`: little-endian "NSCC",
     // version, kind, key length, u64 source size, token length, payload
     // length, from version 2 the module format, then the key and the
@@ -514,9 +508,9 @@ describe("Large file modules", function () {
         var spec = module.spec;
         import(spec + "?v=1").then(function (mod) {
             expectWholeBody(mod, "file-edited-1", CONSUME_LINES);
-            // Past the code cache's quiet period, so a cache of the first
-            // source exists outside the development flavor.
-            return delay(1500);
+            // Outside the development flavor, a cache of the first source
+            // exists before the file is edited.
+            return isDebugBuild ? undefined : freshCodeCache(module.path);
         }).then(function () {
             var edited = bigModule("file-edited-2", CONSUME_LINES + 7).body;
             expect(edited.length).toBeGreaterThan(CACHE_CONSUME_THRESHOLD);
@@ -559,7 +553,9 @@ describe("Large file modules", function () {
         var module = writeBig("cache-probe", "file-cache-probe", LINES);
         import(module.spec).then(function (mod) {
             expectWholeBody(mod, "file-cache-probe", LINES);
-            var deadline = Date.now() + 5000;
+            // A cache is written once loading has been quiet for 500 ms, so
+            // the development flavor's window still catches a stray write.
+            var deadline = Date.now() + (isDebugBuild ? 2000 : 5000);
             function poll() {
                 var entries = codeCacheEntries(module.path);
                 if (entries.length > 0 || Date.now() > deadline) {
@@ -570,7 +566,7 @@ describe("Large file modules", function () {
                     done();
                     return;
                 }
-                setTimeout(poll, isDebugBuild ? 1000 : 100);
+                setTimeout(poll, 100);
             }
             poll();
         }).catch(failWith(done));

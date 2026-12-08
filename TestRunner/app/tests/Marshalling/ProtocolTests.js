@@ -35,8 +35,8 @@ describe(module.id, function () {
     it("Calling protocol methods", function () {
         var instance = TNSDerivedInterface.alloc().init();
 
-        expect(TNSBaseProtocol2.baseProtocolMethod1.call(TNSDerivedInterface));
-        expect(TNSBaseProtocol2.prototype.baseProtocolMethod1.call(instance));
+        TNSBaseProtocol2.baseProtocolMethod1.call(TNSDerivedInterface);
+        TNSBaseProtocol2.prototype.baseProtocolMethod1.call(instance);
 
         var descriptor = Object.getOwnPropertyDescriptor(TNSBaseProtocol1.prototype, 'baseProtocolProperty1');
         descriptor.set.call(instance, 1);

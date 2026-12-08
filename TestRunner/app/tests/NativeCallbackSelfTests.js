@@ -26,8 +26,27 @@ describe("Native callback self wrappers", function () {
         }, 10);
     }
 
+    // settle() that stops after the first round in which `reached` holds.
+    // Only for waits on objects being freed, once nothing is meant to stay
+    // alive: a check that an object survives needs every round.
+    function settleUntil(rounds, reached, callback) {
+        settle(1, function () {
+            if (rounds > 1 && !reached()) {
+                settleUntil(rounds - 1, reached, callback);
+            } else {
+                callback();
+            }
+        });
+    }
+
     function deallocs() {
         return (TNSGetOutput().match(/TNSAllocLog dealloc/g) || []).length;
+    }
+
+    function freedAtLeast(count) {
+        return function () {
+            return deallocs() >= count;
+        };
     }
 
     var initCalls = 0;
@@ -72,7 +91,7 @@ describe("Native callback self wrappers", function () {
             obj = null;
             expect(deallocs()).toBe(0);
             owner.removeAllObjects();
-            settle(3, function () {
+            settleUntil(3, freedAtLeast(1), function () {
                 expect(deallocs()).toBe(1);
                 done();
             });
@@ -86,7 +105,7 @@ describe("Native callback self wrappers", function () {
             expect(obj.state.i).toBe(2);
             expect(deallocs()).toBe(0);
             obj = null;
-            settle(3, function () {
+            settleUntil(3, freedAtLeast(1), function () {
                 expect(deallocs()).toBe(1);
                 done();
             });
@@ -153,7 +172,7 @@ describe("Native callback self wrappers", function () {
             settle(3, function () {
                 expect(deallocs()).toBe(1);
                 owner.removeAllObjects();
-                settle(3, function () {
+                settleUntil(3, freedAtLeast(2), function () {
                     expect(deallocs()).toBe(2);
                     done();
                 });
@@ -221,7 +240,7 @@ describe("Native callback self wrappers", function () {
             timer = null;
             expect(deallocs()).toBe(0);
             owner.removeAllObjects();
-            settle(3, function () {
+            settleUntil(3, freedAtLeast(1), function () {
                 expect(deallocs()).toBe(1);
                 done();
             });
@@ -362,7 +381,7 @@ describe("Native callback self wrappers", function () {
             expect(obj.hash > 0).toBe(true);
             obj = null;
             owner.removeAllObjects();
-            settle(3, function () {
+            settleUntil(3, freedAtLeast(1), function () {
                 expect(deallocs()).toBe(1);
                 done();
             });
@@ -517,7 +536,7 @@ describe("Native callback self wrappers", function () {
             expect(obj.state.i).toBe(3);
             expect(deallocs()).toBe(0);
             obj = null;
-            settle(3, function () {
+            settleUntil(3, freedAtLeast(1), function () {
                 expect(deallocs()).toBe(1);
                 done();
             });
@@ -539,7 +558,7 @@ describe("Native callback self wrappers", function () {
             obj = null;
             expect(deallocs()).toBe(0);
             owner.removeAllObjects();
-            settle(3, function () {
+            settleUntil(3, freedAtLeast(1), function () {
                 expect(deallocs()).toBe(1);
                 done();
             });
@@ -579,7 +598,7 @@ describe("Native callback self wrappers", function () {
             }
             plain = null;
             jsInit = null;
-            settle(3, function () {
+            settleUntil(3, freedAtLeast(2), function () {
                 expect(deallocs()).toBe(2);
                 done();
             });
@@ -601,7 +620,7 @@ describe("Native callback self wrappers", function () {
             }
             state.receiver = null;
             state.result = null;
-            settle(3, function () {
+            settleUntil(3, freedAtLeast(freedAfterwards), function () {
                 expect(deallocs()).toBe(freedAfterwards);
                 done();
             });
@@ -694,7 +713,7 @@ describe("Native callback self wrappers", function () {
             }
             state.receiver = null;
             state.result = null;
-            settle(3, function () {
+            settleUntil(3, freedAtLeast(answersReceiver ? 1 : 2), function () {
                 expect(deallocs()).toBe(answersReceiver ? 1 : 2);
                 done();
             });
@@ -815,7 +834,7 @@ describe("Native callback self wrappers", function () {
             expect(deallocs()).toBe(0);
             expect(obj.hash > 0).toBe(true);
             obj = null;
-            settle(3, function () {
+            settleUntil(3, freedAtLeast(1), function () {
                 expect(deallocs()).toBe(1);
                 done();
             });
@@ -857,7 +876,7 @@ describe("Native callback self wrappers", function () {
             root.addObject(TNSCodingAllocLog.new());
             return NSKeyedArchiver.archivedDataWithRootObjectRequiringSecureCodingError(root, false);
         })();
-        settle(3, function () {
+        settleUntil(3, freedAtLeast(2), function () {
             expect(deallocs()).toBe(2);
             TNSClearOutput();
             var state = {};
@@ -878,7 +897,7 @@ describe("Native callback self wrappers", function () {
                 expect(deallocs()).toBe(freedAfterDecode);
                 checkRoot(state.root);
                 state.root = null;
-                settle(3, function () {
+                settleUntil(3, freedAtLeast(freedAtEnd), function () {
                     expect(deallocs()).toBe(freedAtEnd);
                     done();
                 });
@@ -952,7 +971,7 @@ describe("Native callback self wrappers", function () {
                 expect(object.hash > 0).toBe(true);
             }
             object = null;
-            settle(3, function () {
+            settleUntil(3, freedAtLeast(21), function () {
                 expect(deallocs()).toBe(21);
                 done();
             });
@@ -1070,7 +1089,7 @@ describe("Native callback self wrappers", function () {
                 expect(blocks[i]()).toBe(i);
             }
             blocks = null;
-            settle(3, function () {
+            settleUntil(3, freedAtLeast(5), function () {
                 expect(deallocs()).toBe(5);
                 done();
             });
@@ -1109,7 +1128,7 @@ describe("Native callback self wrappers", function () {
             expect(TNSOwnedBlocks.callBlock(state.fn)).toBe(7);
             expect(answer(holder, state.fn)).toBe(state.fn);
             state.fn = null;
-            settle(3, function () {
+            settleUntil(3, freedAtLeast(1), function () {
                 expect(deallocs()).toBe(1);
                 done();
             });
@@ -1147,7 +1166,7 @@ describe("Native callback self wrappers", function () {
             expect(state.fn()).toBe(7);
             expect(TNSOwnedBlocks.callBlock(state.fn)).toBe(7);
             state.fn = null;
-            settle(3, function () {
+            settleUntil(3, freedAtLeast(1), function () {
                 expect(deallocs()).toBe(1);
                 done();
             });
@@ -1170,7 +1189,7 @@ describe("Native callback self wrappers", function () {
             state.block();
             expect(state.calls).toBe(3);
             state.block = null;
-            settle(3, function () {
+            settleUntil(3, freedAtLeast(1), function () {
                 expect(deallocs()).toBe(1);
                 done();
             });

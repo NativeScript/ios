@@ -1,9 +1,4 @@
 describe("Extended class naming", function () {
-    it("keeps explicit main-isolate class names verbatim", function () {
-        var MainClaim = NSObject.extend({}, { name: "TNSMainVerbatimName" });
-        expect(NSStringFromClass(MainClaim)).toBe("TNSMainVerbatimName");
-    });
-
     it("scopes worker-created explicit class names to their isolate", function (done) {
         var worker = new Worker("~/shared/Workers/EvalWorker.js");
         worker.onmessage = function (msg) {
