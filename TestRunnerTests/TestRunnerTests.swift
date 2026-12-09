@@ -16,6 +16,9 @@ class TestRunnerTests: XCTestCase {
     // fetched exactly once — no retry, no synchronous-fallback round trip.
     // Only ever touched on the server's serial connection queue.
     private var requestCounts = [String: Int]()
+    // The cache-related request headers of the latest request per target,
+    // reported alongside its count.
+    private var lastRequestHeaders = [String: [String: String]]()
 
     override func setUpWithError() throws {
         continueAfterFailure = false
@@ -41,6 +44,7 @@ class TestRunnerTests: XCTestCase {
                     .replacingOccurrences(of: "\"", with: "\\\"")
                     .replacingOccurrences(of: "\n", with: "\\n")
                     .replacingOccurrences(of: "\r", with: "\\r")
+                    .replacingOccurrences(of: "\u{0}", with: "\\u0000")
             }
 
             // Progress beacon from the in-app Jasmine reporter (fire-and-forget):
@@ -61,11 +65,23 @@ class TestRunnerTests: XCTestCase {
                 return
             }
 
+            // Download target for the NSURLSession download-task spec, which
+            // needs a 200 response without depending on an external host.
+            if method == "GET" && path == "/download/photo.jpg" {
+                startResponse("200 OK", [("Content-Type", "image/jpeg")])
+                sendBody(Data(repeating: 0xFF, count: 16 * 1024))
+                return
+            }
+
             // Serve tiny ESM modules for runtime HTTP loader tests.
             if method == "GET" {
+                let requestHeaders = (environ["HTTP_HEADERS"] as? [String: String]) ?? [:]
                 if path.hasPrefix("/esm/") && path != "/esm/request-stats.json" {
                     let target = query.isEmpty ? path : "\(path)?\(query)"
                     self.requestCounts[target] = (self.requestCounts[target] ?? 0) + 1
+                    self.lastRequestHeaders[target] = requestHeaders.filter {
+                        ["cache-control", "pragma", "if-none-match"].contains($0.key)
+                    }
                 }
 
                 if path == "/esm/request-stats.json" {
@@ -78,7 +94,13 @@ class TestRunnerTests: XCTestCase {
                         .removingPercentEncoding {
                         wanted = decoded
                     }
-                    let body = "{\"target\":\"\(wanted)\",\"count\":\(self.requestCounts[wanted] ?? 0)}"
+                    let seen = self.lastRequestHeaders[wanted] ?? [:]
+                    let headersJson = seen.keys.sorted().map {
+                        "\"\($0)\":\"\(jsStringLiteral(seen[$0] ?? ""))\""
+                    }.joined(separator: ",")
+                    let body = "{\"target\":\"\(jsStringLiteral(wanted))\"," +
+                               "\"count\":\(self.requestCounts[wanted] ?? 0)," +
+                               "\"headers\":{\(headersJson)}}"
                     startResponse("200 OK", [("Content-Type", "application/json; charset=utf-8")])
                     sendBody(body.data(using: .utf8) ?? Data())
                     return
@@ -157,6 +179,36 @@ class TestRunnerTests: XCTestCase {
                     return
                 }
 
+                // Reports the import.meta of a module whose URL may carry a
+                // query, as dev servers' module endpoints do.
+                if path.hasPrefix("/esm/meta/") {
+                    let body = "export const hasDirname = \"dirname\" in import.meta;\n" +
+                               "export const dirname = import.meta.dirname;\n" +
+                               "export const url = import.meta.url;\n"
+                    startResponse("200 OK", [("Content-Type", "application/javascript; charset=utf-8")])
+                    sendBody(body.data(using: .utf8) ?? Data())
+                    return
+                }
+
+                // ── Workers created by an HTTP module ──
+                // `…/spawner.mjs` constructs the Worker itself, so the module
+                // is the innermost frame at construction; any other path is a
+                // worker entry that posts back the path it was served from.
+                if path.hasPrefix("/esm/worker/") {
+                    let body: String
+                    if path.hasSuffix("/spawner.mjs") {
+                        body = "export function spawn(spec) { return new Worker(spec); }\n" +
+                               "export function spawnUrl(spec) {\n" +
+                               "  return new Worker(new URL(spec, import.meta.url));\n" +
+                               "}\n"
+                    } else {
+                        body = "postMessage({ source: \"http\", path: \"\(jsStringLiteral(path))\" });\n"
+                    }
+                    startResponse("200 OK", [("Content-Type", "application/javascript; charset=utf-8")])
+                    sendBody(body.data(using: .utf8) ?? Data())
+                    return
+                }
+
                 // A served ES module whose `load(spec)` calls the global require.
                 if path == "/esm/global-require.mjs" {
                     let body = "export function load(spec) { return require(spec); }\n"
@@ -178,6 +230,14 @@ class TestRunnerTests: XCTestCase {
 
                 if path == "/esm/data.json" {
                     let body = "{\"kind\":\"json-module\",\"n\":41}"
+                    startResponse("200 OK", [("Content-Type", "application/json; charset=utf-8")])
+                    sendBody(body.data(using: .utf8) ?? Data())
+                    return
+                }
+
+                if path == "/esm/bad.json" {
+                    // Valid JavaScript, invalid JSON.
+                    let body = "{\"kind\":\"json-module\",}"
                     startResponse("200 OK", [("Content-Type", "application/json; charset=utf-8")])
                     sendBody(body.data(using: .utf8) ?? Data())
                     return
@@ -212,6 +272,133 @@ class TestRunnerTests: XCTestCase {
                     export const name = "\(key)";
                     """
                     startResponse("200 OK", [("Content-Type", "application/javascript; charset=utf-8")])
+                    sendBody(body.data(using: .utf8) ?? Data())
+                    return
+                }
+
+                if path == "/esm/revision.mjs" {
+                    // Each request of a target gets a new body: its ordinal.
+                    let target = query.isEmpty ? path : "\(path)?\(query)"
+                    let body = "export const revision = \(self.requestCounts[target] ?? 0);\n"
+                    startResponse("200 OK", [
+                        ("Content-Type", "application/javascript; charset=utf-8"),
+                        ("Cache-Control", "no-cache"),
+                    ])
+                    sendBody(body.data(using: .utf8) ?? Data())
+                    return
+                }
+
+                // ── HTTP-cache routes ──
+                // `/esm/cache/<name>.mjs` counts its evaluations per request
+                // target in globalThis.__nsCacheEvaluations. `cache` sets the
+                // Cache-Control: `immutable` (a year, immutable) or `no-cache`
+                // (the default).
+                if path.hasPrefix("/esm/cache/") {
+                    let target = query.isEmpty ? path : "\(path)?\(query)"
+                    let immutable = query.split(separator: "&").contains("cache=immutable")
+                    let body = """
+                    const evaluations = globalThis.__nsCacheEvaluations || (globalThis.__nsCacheEvaluations = {});
+                    evaluations["\(jsStringLiteral(target))"] = (evaluations["\(jsStringLiteral(target))"] || 0) + 1;
+                    export const target = "\(jsStringLiteral(target))";
+
+                    """
+                    startResponse("200 OK", [
+                        ("Content-Type", "application/javascript; charset=utf-8"),
+                        ("Cache-Control", immutable ? "max-age=31536000, immutable" : "no-cache"),
+                    ])
+                    sendBody(body.data(using: .utf8) ?? Data())
+                    return
+                }
+
+                // ── Clear-Site-Data routes ──
+                // `/esm/csd/carrier.mjs` is cacheable for an hour and sends
+                // `Clear-Site-Data: <directives>` on the first request of its
+                // target only, so a later request tells a network response
+                // (no header) from a cache replay of the first one.
+                // `/esm/csd/revalidate.mjs` answers a request carrying its
+                // ETag with a 304 that sends `Clear-Site-Data: "cache"`.
+                if path.hasPrefix("/esm/csd/") {
+                    let target = query.isEmpty ? path : "\(path)?\(query)"
+                    var directives = ""
+                    for pair in query.split(separator: "&") where pair.hasPrefix("directives=") {
+                        let raw = String(pair.dropFirst("directives=".count))
+                        directives = raw.removingPercentEncoding ?? raw
+                    }
+                    let javascript = ("Content-Type", "application/javascript; charset=utf-8")
+                    if path == "/esm/csd/revalidate.mjs" {
+                        if requestHeaders["if-none-match"] == "\"v1\"" {
+                            startResponse("304 Not Modified", [
+                                ("ETag", "\"v1\""),
+                                ("Cache-Control", "no-cache"),
+                                ("Clear-Site-Data", "\"cache\""),
+                            ])
+                            sendBody(Data())
+                            return
+                        }
+                        startResponse("200 OK", [
+                            javascript, ("ETag", "\"v1\""), ("Cache-Control", "no-cache"),
+                        ])
+                        sendBody(Data("export const revalidated = true;\n".utf8))
+                        return
+                    }
+                    var headers = [javascript, ("Cache-Control", "max-age=3600")]
+                    if self.requestCounts[target] == 1 && !directives.isEmpty {
+                        headers.append(("Clear-Site-Data", directives))
+                    }
+                    startResponse("200 OK", headers)
+                    sendBody(Data("export const carrier = true;\n".utf8))
+                    return
+                }
+
+                // ── Synchronous-fallback routes ──
+                // `…/entry.mjs` statically imports `dep-a.mjs` and `dep-b.mjs`,
+                // and `dep-a.mjs` imports `dep-a2.mjs`. `dep-a.mjs` and
+                // `dep-b.mjs` answer their first request with 503 and later ones
+                // with the module, so the graph walk's fetch fails and the
+                // resolver's synchronous fallback fetches them. The walk never
+                // sees `dep-a2.mjs`, so the fallback fetches it too, first time
+                // round. `cache` sets the 200's Cache-Control; `csd=1` adds
+                // `Clear-Site-Data: "cache"` to `dep-b.mjs`'s 200.
+                if path.hasPrefix("/esm/fallback/") {
+                    var cacheControl = "no-cache"
+                    for pair in query.split(separator: "&") where pair.hasPrefix("cache=") {
+                        if pair.dropFirst("cache=".count) == "immutable" {
+                            cacheControl = "max-age=31536000, immutable"
+                        }
+                    }
+                    let name = path.dropFirst("/esm/fallback/".count)
+                    let target = query.isEmpty ? path : "\(path)?\(query)"
+                    if (name == "dep-a.mjs" || name == "dep-b.mjs") &&
+                        self.requestCounts[target] == 1 {
+                        startResponse("503 Service Unavailable", [
+                            ("Content-Type", "text/plain; charset=utf-8"),
+                            ("Cache-Control", "no-store"),
+                        ])
+                        sendBody(Data("try again".utf8))
+                        return
+                    }
+                    let q = query.isEmpty ? "" : "?\(query)"
+                    let body: String
+                    switch name {
+                    case "entry.mjs":
+                        body = "export { a } from \"./dep-a.mjs\(q)\";\n" +
+                               "export { b } from \"./dep-b.mjs\(q)\";\n"
+                    case "dep-a.mjs":
+                        body = "export { a2 } from \"./dep-a2.mjs\(q)\";\n" +
+                               "export const a = \"a\";\n"
+                    default:
+                        let id = name.replacingOccurrences(of: "dep-", with: "")
+                            .replacingOccurrences(of: ".mjs", with: "")
+                        body = "export const \(id) = \"\(id)\";\n"
+                    }
+                    var headers = [
+                        ("Content-Type", "application/javascript; charset=utf-8"),
+                        ("Cache-Control", cacheControl),
+                    ]
+                    if name == "dep-b.mjs" && query.split(separator: "&").contains("csd=1") {
+                        headers.append(("Clear-Site-Data", "\"cache\""))
+                    }
+                    startResponse("200 OK", headers)
                     sendBody(body.data(using: .utf8) ?? Data())
                     return
                 }

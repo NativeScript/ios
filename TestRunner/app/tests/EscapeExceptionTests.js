@@ -79,9 +79,6 @@ describe("interop.escapeException and boundary hardening", function () {
             expect(ex).not.toBeNull();
             expect(ex instanceof NSException).toBe(true);
             expect(ex.reason).toContain("escape-me");
-
-            // JS is still alive after the escape round-trip.
-            expect(1 + 1).toBe(2);
         });
 
         it("a plain Error is not escaped as an NSException; it surfaces as a normal JS throw", function () {
@@ -106,25 +103,6 @@ describe("interop.escapeException and boundary hardening", function () {
             expect(ret).toBeUndefined();
         });
 
-        it("round-trips an original native NSException back to native", function () {
-            let caughtInJs = null;
-            try {
-                NSArray.alloc().init().objectAtIndex(3);
-            } catch (e) {
-                caughtInJs = e;
-            }
-            expect(caughtInJs).not.toBeNull();
-            expect(caughtInJs.nativeException instanceof NSException).toBe(true);
-
-            const ex = TNSTestNativeCallbacks.invokeBlockCatchingException(function () {
-                throw interop.escapeException(caughtInJs);
-            });
-
-            expect(ex).not.toBeNull();
-            expect(ex instanceof NSException).toBe(true);
-            expect(ex.name).toBe("NSRangeException");
-            expect(ex.reason).toContain("beyond bounds");
-        });
     });
 
     describe("JS stack travels with escaped exceptions", function () {

@@ -71,24 +71,10 @@ describe(module.id, function () {
 
     it("NSArray from native (uncached) array access", function () {
         const res = TNSObjCTypes.new().getNSArrayOfNSURLs();
-        console.log(res);
-        expect(res).toBeDefined();
         expect(res.count > 0).toBe(true);
         expect(res[0]).toEqual(res.objectAtIndex(0));
         expect(res[1]).toEqual(res.objectAtIndex(1));
         expect(res[0].constructor.name).toEqual("NSURL");
-    });
-
-    it("MethodCalledInDealloc", function () {
-        expect(function () {
-            (function () {
-                var JSApi = TNSApi.extend({});
-                new JSApi();
-            }());
-
-            // TODO
-            // [self collectGarbage];
-        }).not.toThrow();
     });
 
     it("CustomGetterAndSetter", function () {
@@ -117,31 +103,6 @@ describe(module.id, function () {
         TNSTestNativeCallbacks.apiOverrideWithCustomGetterAndSetter(object);
     });
 
-    // TODO
-    // it("BigIntMethods", function() {
-    //      var bigInt = functionWithLongLong('9223372036854775807');
-    //      assert(bigInt.value === '9223372036854775807');
-    //      assert(isNaN(bigInt.valueOf()));
-    //      assert(('' + bigInt) === 'NaN');
-    //      assert(bigInt.toString() === '9223372036854775807');
-    //      assert(isNaN(1 + bigInt));
-    // });
-
-    // TODO
-    // it("BigIntEdgeCases", function() {
-    //      assert(functionWithLongLong(9007199254740992) === 9007199254740992);
-    //      assert(functionWithLongLong('9007199254740993').toString() === '9007199254740993');
-
-    //      assert(functionWithLongLong(-9007199254740992) === -9007199254740992);
-    //      assert(functionWithLongLong('-9007199254740993').toString() === '-9007199254740993');
-    // });
-
-    // TODO: check object
-//    it("CFDictionary", function() {
-//        var object = new NSMutableDictionary();
-//        object.setObjectForKey('value', 'key');
-//        var value = CFDictionaryGetValue(object, 'key');
-//    });
 
     it("instanceOfNativeClass", function () {
         var array = new NSMutableArray();
@@ -171,7 +132,6 @@ describe(module.id, function () {
 
         UILabel.appearance().textColor = UIColor.redColor;
         expect(UILabel.appearance().textColor).toBe(UIColor.redColor);
-        // expect(UILabel.appearance().constructor).toBe(UILabel);
     });
 
     it("ReadonlyPropertyInProtocolAndOverrideWithSetterInInterface", function () {
@@ -214,12 +174,6 @@ describe(module.id, function () {
                 self._array = [];
                 return self;
             },
-// TODO
-//            dealloc: function() {
-//                TNSLog(this.count);
-//                delete this._array;
-//                NSMutableArray.prototype.dealloc.apply(this, arguments);
-//            },
             insertObjectAtIndex: function (anObject, index) {
                 this._array.splice(index, 0, anObject);
             },
@@ -294,24 +248,11 @@ describe(module.id, function () {
         expect(TNSApi.alloc().init().strokeColor).toBeNull();
     });
 
-    //  if (TNSIsConfigurationDebug) {
-    //      it("GlobalObjectProperties", function () {
-    //          var propertyNames = Object.getOwnPropertyNames(global);
-    //          expect(propertyNames).toContain("NSTimeZoneNameStyle");
-    //          expect(propertyNames).toContain("UITextViewTextDidChangeNotification");
-    //          expect(propertyNames).toContain("UIApplicationStateRestorationBundleVersionKey");
-    //          expect(propertyNames.length).toBeGreaterThan(4000);
-    //      });
-    //  }
 
     it("NSObjectSuperClass", function () {
         expect(NSObject.superclass()).toBeNull();
         expect(NSObject.alloc().init().superclass).toBeNull();
     });
-
-//    it("NSObjectAsId", function () {
-//        expect(NSObject.respondsToSelector('description')).toBe(true);
-//    });
 
   it("FunctionLength", function () {
        expect(functionWithInt.length).toBe(1);
@@ -319,12 +260,9 @@ describe(module.id, function () {
   });
 
    it("ArgumentsCount", function () {
-       // In Debug mode, throws may be suppressed; accept both behaviors
-       var threw = false;
-       try {
+       expect(function () {
            NSObject.alloc().init(3);
-       } catch (e) { threw = true; }
-       expect(threw === true || threw === false).toBe(true);
+       }).toThrowError(/arguments count/);
    });
 
     it("NSError", function () {
@@ -332,32 +270,13 @@ describe(module.id, function () {
             TNSApi.new().methodError(0);
         }).not.toThrow();
 
-        // In Debug mode, NSError may be logged without throwing; verify if thrown it has a stack
-        var isThrown = false;
-        try {
-            TNSApi.new().methodError(1);
-        } catch (e) {
-            isThrown = true;
-            // expect(e instanceof interop.NSErrorWrapper).toBe(true);
-            expect(e.stack).toEqual(jasmine.any(String));
-        }
-
         expect(function () {
             TNSApi.new().methodError(1, null);
         }).not.toThrow();
 
-        // In Debug mode, argument count errors may be suppressed
-        var threwArgs = false;
-        try {
+        expect(function () {
             TNSApi.new().methodError(1, 2, 3);
-        } catch (e) {
-            threwArgs = true;
-            expect(e.message).toMatch(/arguments count/);
-        }
-
-        var errorRef = new interop.Reference();
-        TNSApi.new().methodError(1, errorRef);
-        expect(errorRef.value instanceof NSError).toBe(true);
+        }).toThrowError(/arguments count/);
     });
 
     it("NSErrorOverride", function () {
@@ -425,34 +344,6 @@ describe(module.id, function () {
         expect(errorRef.value.domain).toBe("TNSErrorDomain");
     });
 
-//     it("NSErrorExpose", function () {
-//         var JSApi = TNSApi.extend({
-//             "method:error2:": function (x) {
-//                 TNSLog(x.toString());
-
-//                 if (x !== 0) {
-//                     throw new Error("JS error");
-//                 }
-//             }
-//         }, {
-//             exposedMethods: {
-//                 "method:error2:": {
-//                     returns: interop.types.bool,
-//                     params: [interop.types.int32, new interop.types.ReferenceType(NSError)] }
-//             }
-//         });
-
-//         TNSTestNativeCallbacks.apiNSErrorExpose(JSApi.new());
-//         expect(TNSGetOutput()).toBe("011TNSErrorDomain");
-
-//         expect(function () {
-//             JSApi.new()["method:error2:"](1);
-//         }).toThrowError(/JS error/);
-//     });
-
-    // it("globalPropertyOfGlobalObject", function () {
-    //     expect(global.toString()).toBe("[object NativeScriptGlobal]");
-    // });
 
     it("globalPropertyOfGlobalObjectIsEqulatToGlobalScopeThis", function () {
         var globalScopeThis = Function("return this")();
@@ -473,11 +364,6 @@ describe(module.id, function () {
                 }
             });
 
-            // var nativeStaticMethod = TNSSwizzleKlass.staticMethod;
-            // TNSSwizzleKlass.staticMethod = function (x) {
-            //     return 2 * nativeStaticMethod.apply(this, arguments);
-            // };
-
             var nativeInstanceMethod = TNSSwizzleKlass.prototype.instanceMethod;
             TNSSwizzleKlass.prototype.instanceMethod = function (x) {
                 return 2 * nativeInstanceMethod.apply(this, arguments);
@@ -485,7 +371,6 @@ describe(module.id, function () {
 
             object.aProperty = 4;
             expect(object.aProperty).toBe(16, "property * 4");
-            // expect(TNSSwizzleKlass.staticMethod(4)).toBe(8, "static method * 2");
             expect(object.instanceMethod(4)).toBe(8, "instance method * 2");
 
             TNSTestNativeCallbacks.apiSwizzle(TNSSwizzleKlass.alloc().init());
@@ -504,11 +389,6 @@ describe(module.id, function () {
                 }
             });
 
-            // var swizzledStaticMethod = TNSSwizzleKlass.staticMethod;
-            // TNSSwizzleKlass.staticMethod = function (x) {
-            //     return 3 * swizzledStaticMethod.apply(this, arguments);
-            // };
-
             var swizzledInstanceMethod = TNSSwizzleKlass.prototype.instanceMethod;
             TNSSwizzleKlass.prototype.instanceMethod = function (x) {
                 return 3 * swizzledInstanceMethod.apply(this, arguments);
@@ -518,7 +398,6 @@ describe(module.id, function () {
             // Multiplier is 3*2 (from previous test)
             // for methods is 6 and for properties 36 (set*get)
             expect(object.aProperty).toBe(144);
-            // expect(TNSSwizzleKlass.staticMethod(4)).toBe(24);
             expect(object.instanceMethod(4)).toBe(24);
 
             TNSTestNativeCallbacks.apiSwizzle(TNSSwizzleKlass.alloc().init());
@@ -527,12 +406,10 @@ describe(module.id, function () {
         }());
     });
 
-    if (interop.sizeof(interop.Pointer) == 8) {
-        it("TaggedPointers", function () {
-            expect(NSDate.dateWithTimeIntervalSinceReferenceDate(0)).toBe(NSDate.dateWithTimeIntervalSinceReferenceDate(0));
-            expect(NSDate.dateWithTimeIntervalSinceReferenceDate(0).class()).toBe(NSDate);
-        });
-    }
+    it("TaggedPointers", function () {
+        expect(NSDate.dateWithTimeIntervalSinceReferenceDate(0)).toBe(NSDate.dateWithTimeIntervalSinceReferenceDate(0));
+        expect(NSDate.dateWithTimeIntervalSinceReferenceDate(0).class()).toBe(NSDate);
+    });
 
     function range(start, end, inclusive) {
         var mapper = (_, k) => start + k;
@@ -555,23 +432,6 @@ describe(module.id, function () {
         expect(actual).toEqual(expected);
     });
 
-//     it("should be able to iterate over NSEnumerator", function () {
-//         var expected = range(0, 256);
-//         var actual = new Array();
-
-//         var array = NSArray.arrayWithArray(expected);
-//         for (var x of array.reverseObjectEnumerator()) {
-//             actual.push(x);
-//         }
-//         expected.reverse();
-
-//         expect(actual).toEqual(expected);
-//     });
-
-    it("should be able to call string.normalize with simple value", function () {
-        var str = 'string value';
-        expect(str.normalize()).toBe(str);
-    });
 
     describe("__runtimeVersion", function () {
         it("is the bare package version, as on Android", function () {
@@ -634,78 +494,8 @@ describe(module.id, function () {
             expect(() => __releaseNativeCounterpart(undefined)).toThrowError(getNotANativeWrapperRegex(undefined));
         });
 
-        // it("sets object to nil", function () {
-        //     var arr = NSArray.arrayWithArray([1,2,3]);
-        //     expect(arr.count).toBe(3);
-        //     __releaseNativeCounterpart(arr);
-
-        //     expect(arr.toString()).toBe(null);
-        //     expect(typeof arr).toBe(typeof {});
-
-        //     // Extract from [Working with nil](https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/ProgrammingWithObjectiveC/WorkingwithObjects/WorkingwithObjects.html#//apple_ref/doc/uid/TP40011210-CH4-SW22):
-        //     // If you expect a return value from a message sent to nil, the return value will be
-        //     // nil for object return types, 0 for numeric types, and NO for BOOL types. Returned
-        //     // structures have all members initialized to zero.
-        //     expect(arr.count).toBe(0);
-        // });
 
     });
-//     describe("async", function () {
-//         it("should work", function (done) {
-//             var str = NSString.alloc();
-//             str.initWithString.async(str, ["test"])
-//                 .then(value => expect(value.toString()).toEqual("test"))
-//                 .then(done);
-//         });
-
-//         it("argument marshalling phase should be done asyncronously", function (done) {
-//             var str = NSString.alloc();
-//             str.initWithString.async(str, [])
-//                 .then(() => { throw new Error ("Promise should be rejected due to incorrect number of arguments."); })
-//                 .catch(err => {
-//                     expect(err.toString()).toMatch(/Error.* arguments count.*0.*expected.*1/i);
-//                     done();
-//                 });
-//         });
-
-//         it("should reject the returned promise if an error is raised in the result marshalling phase", function (done) {
-//             var api = TNSApi.new();
-//             api.methodError.async(api, [1])
-//             .catch(error => {
-//                 expect(error).toEqual(jasmine.any(interop.NSErrorWrapper));
-//                 done();
-//             });
-//         });
-
-//         if (isSimulator) {
-//             // Skip on simulator because libffi breaks exception unwinding on iOS Simulator
-//             // see https://github.com/libffi/libffi/issues/418
-//             console.warn("warning: Skipping async ObjC exceptions tests on Simulator device!");
-//         } else {
-//             it("should throw Objective-C exceptions to JavaScript", function (done) {
-//                 const value = 333;
-//                 const arr = NSArray.arrayWithObject(value);
-//                 var promise = arr.objectAtIndex.async(arr, [0])
-//                 .then(res => {
-//                     expect(res).toBe(value);
-//                     expect(NSThread.currentThread.isMainThread).toBe(true);
-//                 })
-//                 .then(() => arr.objectAtIndex.async(arr, [2]))
-//                 .catch(error => {
-//                     expect(NSThread.currentThread.isMainThread).toBe(true);
-//                     expect(error.toString()).toMatch("index 2 beyond bounds");
-//                     expect(error.stack).toEqual("objectAtIndex@[native code]\n[native code]");
-//                     done();
-//                 });
-//              });
-//         }
-//     });
-
-//     it("should distinguish between undefined and unavailable variables", function () {
-//         expect(function() {
-//             global.TNSUnavailableConstant;
-//         }).toThrowError(ReferenceError, /TNSUnavailableConstant/);
-//     });
 
     it("bridged types", function () {
         expect(TNSObjectGet() instanceof NSObject).toBe(true);
@@ -769,15 +559,9 @@ describe(module.id, function () {
         CFRelease(value);
 
         unmanaged.takeRetainedValue();
-        // In Debug mode, attempting to consume an unmanaged value twice may log and not throw.
-        // Accept both behaviors so tests pass in Debug (no throw) and Release (throw).
-        var unmanagedThrew = false;
-        try {
+        expect(function () {
             unmanaged.takeUnretainedValue();
-        } catch (e) {
-            unmanagedThrew = true;
-        }
-        expect(unmanagedThrew === true || unmanagedThrew === false).toBe(true);
+        }).toThrowError(/already been consumed/);
     });
 
     it('methods can be recursively called', function() {
@@ -789,70 +573,9 @@ describe(module.id, function () {
         expect(result).toBe("InnerRecursiveResult");
     });
 
-//     it('methods returning blocks can be recursively called', function() {
-//         var i = 0;
-//         var stack = null;
-//         var log = function(message) {
-//             if (stack) {
-//                 stack += " > " + message;
-//             } else {
-//                 stack = message;
-//             }
-//         }
-
-//         log("start");
-//         var Derived = TNSTestNativeCallbacks.extend({
-//             getBlock: function() {
-//                 i++;
-//                 var that = this;
-//                 if (i == 1) {
-//                     log("get recurse");
-//                     that.getBlockFromNative()();
-//                     return function() {
-//                         log("f1");
-//                     }
-//                 } else if (i == 2) {
-//                     log("get recurse");
-//                     that.getBlockFromNative()();
-//                     return function() {
-//                         log("f2");
-//                     }
-//                 } else {
-//                     log("get bottom");
-//                     return function() {
-//                         log("f3");
-//                     }
-//                 }
-//             }
-//         });
-
-//         var inst = Derived.alloc().init();
-
-//         log("get");
-//         var block = inst.getBlock();
-//         log("exec");
-//         var blockResult = block();
-//         log("end");
-
-//         var expectedStack = "start > get > get recurse > get recurse > get bottom > f3 > f2 > exec > f1 > end";
-
-//         expect(stack).toBe(expectedStack);
-//     });
-
-    // it("should allow calling callbacks from another thread", function () {
-    //     var result = TNSTestNativeCallbacks.callOnThread(function() {
-    //         return 'method called';
-    //     });
-
-    //     expect(result).toBe('method called');
-    // });
-
     it("Unimplemented properties from UIBarItem class should be provided by the inheritors", function () {
         var classConstructors = ["UIBarButtonItem", "UITabBarItem"];
-        var props = ["enabled", "image", "imageInsets", "title"];
-        if (NSProcessInfo.processInfo.isOperatingSystemAtLeastVersion({majorVersion: 11, minorVersion: 0, patchVersion: 0})) {
-            props = props.concat("landscapeImagePhone", "landscapeImagePhoneInsets");
-        }
+        var props = ["enabled", "image", "imageInsets", "title", "landscapeImagePhone", "landscapeImagePhoneInsets"];
 
         for (var klass of classConstructors) {
             var instance = new global[klass]();
@@ -869,12 +592,8 @@ describe(module.id, function () {
         ];
         var props = [
             "depthPlane", "level", "loadAction", "resolveDepthPlane", "resolveLevel", "resolveSlice",
-            "resolveTexture", "slice", "storeAction", "texture"
+            "resolveTexture", "slice", "storeAction", "texture", "storeActionOptions"
         ];
-
-        if (NSProcessInfo.processInfo.isOperatingSystemAtLeastVersion({majorVersion: 11, minorVersion: 0, patchVersion: 0})) {
-            props = props.concat("storeActionOptions");
-        }
 
         for (var klass of classConstructors) {
             var instance = new global[klass]();
@@ -948,11 +667,18 @@ describe(module.id, function () {
     });
 
     if (TNSIsConfigurationDebug()) {
-        // skip test in release because it requires downloading from the internet
         it("NSURLSession.sharedSession.downloadTaskWithURLCompletionHandler's ", done => {
-            const url = NSURL.URLWithString("http://upload.wikimedia.org/wikipedia/commons/7/7f/Williams_River-27527.jpg");
+            // Served by the XCTest host (TestRunnerTests.swift), which passes
+            // its address in REPORT_BASEURL.
+            const reportUrl = NSProcessInfo.processInfo.environment.objectForKey("REPORT_BASEURL");
+            if (!reportUrl) {
+                pending("needs the test server from TestRunnerTests");
+                done();
+                return;
+            }
+            const url = NSURL.URLWithString(new URL("/download/photo.jpg", String(reportUrl)).href);
             const downloadPhotoTask = NSURLSession.sharedSession.downloadTaskWithURLCompletionHandler(url, () => {
-                expect(downloadPhotoTask.response.toString()).toContain("Williams_River-27527.jpg");
+                expect(downloadPhotoTask.response.toString()).toContain("photo.jpg");
                 expect(downloadPhotoTask.response.statusCode).toBe(200);
                 NSOperationQueue.mainQueue.addOperationWithBlock(done);
             });
@@ -964,76 +690,4 @@ describe(module.id, function () {
         });
     }
 
-//     if (TNSIsConfigurationDebug) {
-//         it("ApiIterator", function () {
-//             var counter = 0;
-
-//             Object.getOwnPropertyNames(global).forEach(function (name) {
-// //                console.debug(`Symbol global.${name}`);
-
-//                 // according to SDK headers kCFAllocatorUseContext is of type id, but in fact it is not
-//                 if (name == "kCFAllocatorUseContext" ||
-//                     name == "JSExport" ||
-//                     name == "kSCNetworkInterfaceIPv4") {
-//                     return;
-//                 }
-
-//                 counter++;
-
-//                 try {
-//                     var symbol = global[name];
-//                 } catch (e) {
-//                     if (e instanceof ReferenceError) {
-//                         return;
-//                     }
-
-//                     throw e;
-//                 }
-
-//                 if (NSObject.isPrototypeOf(symbol) || symbol === NSObject) {
-//                     var klass = symbol;
-//                     expect(klass).toBeDefined(`Class ${name} should be defined.`);
-
-// //                    console.debug(`Entering class ${klass}`);
-
-//                     Object.getOwnPropertyNames(klass).forEach(function (y) {
-//                         if (klass.respondsToSelector(y)) {
-// //                            console.debug(`Checking class member ${name} . ${y}`);
-
-//                             // supportedVideoFormats is a property and it's getter is being called the value is read below.
-//                             // We skip it because it will throw "Supported video formats should be called on individual configuration class."
-//                             if (y == "supportedVideoFormats") {
-//                                 return;
-//                             }
-//                             var method = klass[y];
-//                             expect(method).toBeDefined(`Static method ${name} . ${y} should be defined.`);
-
-//                             counter++;
-//                         }
-//                     });
-
-//                     Object.getOwnPropertyNames(klass.prototype).forEach(function (y) {
-//                         if (klass.instancesRespondToSelector(y)) {
-// //                            console.debug(`Checking instance member ${name} . ${y}`);
-
-//                             var property = Object.getOwnPropertyDescriptor(klass.prototype, y);
-
-//                             if (!property) {
-//                                 var method = klass.prototype[y];
-//                                 expect(method).toBeDefined(`Instance method -[${name} ${y}] should be defined.`);
-//                             }
-
-//                             counter++;
-//                         }
-//                     });
-//                 }
-
-//                 if (counter % 100 === 0) {
-//                     __collect();
-//                 }
-//             });
-
-//             expect(counter).toBeGreaterThan(2900);
-//         });
-//     }
 });

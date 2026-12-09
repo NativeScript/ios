@@ -1,30 +1,6 @@
 describe("Node-API addon", function () {
     var napi = require("napitestmodule");
 
-    it("exports the addon's functions", function () {
-        expect(typeof napi).toBe("object");
-        expect(typeof napi.echoString).toBe("function");
-        expect(typeof napi.doubleNumber).toBe("function");
-        expect(typeof napi.negateBool).toBe("function");
-        expect(typeof napi.transformObject).toBe("function");
-        expect(typeof napi.transformArray).toBe("function");
-        expect(typeof napi.throwError).toBe("function");
-        expect(typeof napi.wrapValue).toBe("function");
-        expect(typeof napi.unwrapValue).toBe("function");
-        expect(typeof napi.finalizerRan).toBe("function");
-        expect(typeof napi.resetFinalizerFlag).toBe("function");
-        expect(typeof napi.holdRef).toBe("function");
-        expect(typeof napi.getRef).toBe("function");
-        expect(typeof napi.releaseRef).toBe("function");
-        expect(typeof napi.startAsyncWork).toBe("function");
-        expect(typeof napi.startCancelledWork).toBe("function");
-        expect(typeof napi.startTsfn).toBe("function");
-        expect(typeof napi.pushTsfn).toBe("function");
-        expect(typeof napi.probeTsfnAbort).toBe("function");
-        expect(typeof napi.invokeViaMakeCallback).toBe("function");
-        expect(typeof napi.exerciseCleanupHooks).toBe("function");
-    });
-
     it("is instantiated once per env", function () {
         expect(require("napitestmodule")).toBe(napi);
     });

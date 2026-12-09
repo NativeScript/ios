@@ -2,48 +2,32 @@
 
 #include <string>
 
+#include "ns/LoaderConfig.h"
+#include "ns/loader/ModuleIdentity.h"
+
+// ns/Platform.h declares a function named Log, which Helpers.h, often included
+// first, defines as a macro.
+#pragma push_macro("Log")
+#undef Log
+#include "ns/Platform.h"
+#pragma pop_macro("Log")
+
 namespace tns {
 
-// Whether `key` is spelled the way the loader keys an HTTP module: a lowercase
-// `http://` or `https://` prefix, file modules being keyed by absolute paths.
-// Deliberately not a URL parse: it gates the rule that an HTTP importer never
-// reaches the filesystem implicitly, so a key the URL parser would reject (an
-// IPv6 zone id, say) must still count as HTTP.
-bool IsHttpRegistryKey(const std::string& key);
-
-struct ModuleUrl {
-  bool parsed = false;
-  bool http = false;  // the scheme is http or https
-  std::string href;
-};
-
-// `input` parsed with the WHATWG URL parser (the one behind JS `new URL()`):
-// as an absolute URL when `base` is empty, otherwise as a path- or
-// scheme-relative reference against `base`.
-//
-// An http(s) result keeps its authority as written by whichever string
-// supplied it: tooling compares module URLs against the origin string it was
-// configured with, so that spelling is part of a module's identity. The
-// parser's own href is used whenever the written authority would not name the
-// same URL.
-ModuleUrl ParseModuleUrl(const std::string& input, const std::string& base);
-
-// The spelling the loader gives `input` as an absolute http(s) module URL:
-// ParseModuleUrl's href; `input` itself when the parser rejects it but it is
-// spelled as an HTTP key (fail closed: it stays HTTP); empty when `input` is
-// not an http(s) URL.
-std::string NormalizeHttpModuleUrl(const std::string& input);
-
-// Whether `s` starts with a URL scheme and ':' (`node:fs`, `blob:…`,
-// `http://…`) rather than being a filesystem path.
-bool HasUrlScheme(const std::string& s);
-
-// The URL a module or script is reported under (script origin,
-// import.meta.url, inspector target), from its registry key or path: an
-// http(s) URL as NormalizeHttpModuleUrl spells it; any other string that
-// carries a URL scheme unchanged; a filesystem path as `file://` plus the path
-// with RuntimeConfig.BaseDir removed, `file:///app/` for an empty one. The only
-// place a `file://` URL is built from a path.
-std::string ReportedModuleUrl(const std::string& keyOrPath);
+using nativescript::common::loader::CanonicalFilePath;
+using nativescript::common::loader::FileUrlToPath;
+using nativescript::common::loader::HasUrlScheme;
+using nativescript::common::loader::ImportMetaFor;
+using nativescript::common::loader::ImportMetaStrings;
+using nativescript::common::loader::IsHttpRegistryKey;
+using nativescript::common::loader::KeyPath;
+using nativescript::common::loader::ModuleQuery;
+using nativescript::common::loader::OriginToPath;
+using nativescript::common::loader::ReportedModuleUrl;
+using nativescript::common::platform::BlobStoreUrl;
+using nativescript::common::platform::HttpUrlOrigin;
+using nativescript::common::platform::ModuleUrl;
+using nativescript::common::platform::NormalizeHttpModuleUrl;
+using nativescript::common::platform::ParseModuleUrl;
 
 }  // namespace tns

@@ -216,9 +216,12 @@ void PhantomCallback(const WeakCallbackInfo<ObjectWeakCallbackState>& info) {
     return;
   }
   Isolate* isolate = info.GetIsolate();
+  if (Caches::IsTearingDown(isolate)) {
+    // The registration stays linked for the teardown walk.
+    return;
+  }
   RootedState* rooted = Caches::StateFor<RootedState>(isolate);
   if (rooted == nullptr) {
-    // Teardown has begun; the registration stays linked for its walk.
     return;
   }
   ObjectManager::Unlink(state);
@@ -247,6 +250,9 @@ void MakeWeak(ObjectWeakCallbackState* state) {
 // native code let go of thus survives one more incremental cycle.
 void PrologueCallback(Isolate* isolate, GCType type, GCCallbackFlags) {
   const bool demote = type == kGCTypeMarkSweepCompact;
+  if (Caches::IsTearingDown(isolate)) {
+    return;
+  }
   RootedState* rooted = Caches::StateFor<RootedState>(isolate);
   if (rooted == nullptr) {
     return;
@@ -357,7 +363,8 @@ bool WrapperLifetime::Excluded(id obj) { return IsTaggedPointer(obj) || IsBlock(
 void WrapperLifetime::Adopt(Isolate* isolate, ObjCDataWrapper* wrapper,
                             const std::shared_ptr<Persistent<Value>>& handle, id target,
                             CanaryKind kind) {
-  if (GetWrapperLifetimeMode() == WrapperLifetimeMode::kResurrecting || target == nil) {
+  if (GetWrapperLifetimeMode() == WrapperLifetimeMode::kResurrecting || target == nil ||
+      Caches::IsTearingDown(isolate)) {
     return;
   }
   RootedState* rooted = Caches::StateFor<RootedState>(isolate);

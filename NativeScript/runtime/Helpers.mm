@@ -4,13 +4,19 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <execinfo.h>
+#include <mach-o/loader.h>
+#include <mach/machine.h>
 #include <objc/runtime.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <uuid/uuid.h>
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -63,44 +69,8 @@ bool tns::Exists(const char* fullPath) {
   return false;
 }
 
-Local<v8::String> tns::ReadModule(Isolate* isolate, const std::string& filePath) {
-  struct stat finfo;
-
-  int file = open(filePath.c_str(), O_RDONLY);
-  if (file < 0) {
-    throw NativeScriptException(isolate, "Cannot read module " + filePath);
-  }
-
-  fstat(file, &finfo);
-  long length = finfo.st_size;
-
-  char* newBuffer = new char[length + 128];
-  strcpy(newBuffer,
-         "(function(module, exports, require, __filename, __dirname) { ");  // 61 Characters
-  read(file, &newBuffer[61], length);
-  close(file);
-  length += 61;
-
-  // Add the closing "\n})"
-  newBuffer[length] = 10;
-  ++length;
-  newBuffer[length] = '}';
-  ++length;
-  newBuffer[length] = ')';
-  ++length;
-  newBuffer[length] = 0;
-
-  Local<v8::String> str =
-      v8::String::NewFromUtf8(isolate, newBuffer, NewStringType::kNormal, (int)length)
-          .ToLocalChecked();
-  delete[] newBuffer;
-
-  return str;
-}
-
-// The file readers below run on the main thread and on every worker's thread
-// at once (workers load shared modules and their code caches while starting),
-// so each call reads into storage of its own; no scratch buffer is shared.
+// Runs on the main thread and on every worker's thread at once, so each call
+// reads into storage of its own; no scratch buffer is shared.
 
 std::string tns::ReadText(const std::string& filePath) {
   FILE* file = fopen(filePath.c_str(), "rb");
@@ -121,84 +91,6 @@ std::string tns::ReadText(const std::string& filePath) {
   fclose(file);
 
   return result;
-}
-
-uint8_t* tns::ReadBinary(const std::string& path, long& length) {
-  length = 0;
-  FILE* file = fopen(path.c_str(), "rb");
-  if (!file) {
-    return nullptr;
-  }
-
-  fseek(file, 0, SEEK_END);
-  long fileLength = ftell(file);
-  rewind(file);
-  if (fileLength <= 0) {
-    fclose(file);
-    return nullptr;
-  }
-
-  uint8_t* data = new uint8_t[fileLength];
-  size_t readBytes = fread(data, sizeof(uint8_t), fileLength, file);
-  fclose(file);
-  if (readBytes != static_cast<size_t>(fileLength)) {
-    delete[] data;
-    return nullptr;
-  }
-
-  length = fileLength;
-  return data;
-}
-
-bool tns::WriteBinary(const std::string& path, const void* data, long length,
-                      time_t modificationTime) {
-  // Written to a private temp file in the same directory, then renamed over the
-  // target: rename is atomic on the local file system, so a concurrent reader
-  // of `path` never observes a truncated or half-written file, and two writers
-  // racing on the same path leave whichever complete file landed last.
-  std::string tmpTemplate = path + ".XXXXXX";
-  std::vector<char> tmpPath(tmpTemplate.begin(), tmpTemplate.end());
-  tmpPath.push_back('\0');
-  int fd = mkstemp(tmpPath.data());
-  if (fd < 0) {
-    return false;
-  }
-
-  bool ok = true;
-  const uint8_t* cursor = static_cast<const uint8_t*>(data);
-  long remaining = length;
-  while (remaining > 0) {
-    ssize_t written = write(fd, cursor, remaining);
-    if (written < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      ok = false;
-      break;
-    }
-    cursor += written;
-    remaining -= written;
-  }
-
-  if (ok && modificationTime >= 0) {
-    struct timespec times[2];
-    times[0].tv_sec = time(nullptr);
-    times[0].tv_nsec = 0;
-    times[1].tv_sec = modificationTime;
-    times[1].tv_nsec = 0;
-    ok = futimens(fd, times) == 0;
-  }
-
-  close(fd);
-
-  if (ok && rename(tmpPath.data(), path.c_str()) != 0) {
-    ok = false;
-  }
-  if (!ok) {
-    unlink(tmpPath.data());
-  }
-
-  return ok;
 }
 
 Local<Value> tns::UnwrapProxyOrThrow(Isolate* isolate, Local<Value> value) {
@@ -515,6 +407,35 @@ void tns::InitializeLogCategoriesFromEnvironment() {
   }
 }
 
+bool tns::IsDevNull(int fd) {
+  struct stat target;
+  struct stat devNull;
+  return fstat(fd, &target) == 0 && stat("/dev/null", &devNull) == 0 && S_ISCHR(target.st_mode) &&
+         target.st_rdev == devNull.st_rdev;
+}
+
+// A console attached to the app would show the headers, so they also need stdout
+// to go nowhere, as it does when the CLI launches the app.
+int tns::LogFormat() {
+  if (RuntimeConfig.ApplicationPath.empty()) {
+    return 0;
+  }
+
+  static const int format = [] {
+    id value = Runtime::GetAppConfigValue("logFormat");
+    if (![value isKindOfClass:[NSNumber class]] || !IsDevNull(STDOUT_FILENO)) {
+      return 0;
+    }
+    return std::clamp([value intValue], 0, kNewestLogFormat);
+  }();
+  return format;
+}
+
+uint32_t tns::NextLogMessageId() {
+  static std::atomic<uint32_t> lastMessageId{0};
+  return lastMessageId.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
 void tns::EmitDebugLog(LogCategory category, const char* format, ...) {
   va_list ap;
   va_start(ap, format);
@@ -646,7 +567,6 @@ void tns::InitReleasedMarkers(Isolate* isolate) {
 
 void tns::MarkReleased(Isolate* isolate, const Local<Object>& obj, ReleasedReason reason) {
   Local<Value> target = tns::UnwrapProxy(obj);
-  // Read without the validity check: teardown marks after InvalidateIsolate.
   ReleasedMarkers* markers = Caches::ExistingStateFor<ReleasedMarkers>(isolate);
   int index = static_cast<int>(reason) - 1;
   if (markers != nullptr && index >= 0 && index < kReleasedReasonCount &&
@@ -947,36 +867,103 @@ std::string tns::ReplaceAll(const std::string source, std::string find, std::str
   return result;
 }
 
+namespace {
+
+const char* ImageArch(const struct mach_header* header) {
+  switch (header->cputype) {
+    case CPU_TYPE_ARM64:
+      return (header->cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E ? "arm64e" : "arm64";
+    case CPU_TYPE_X86_64:
+      return "x86_64";
+    default:
+      return "?";
+  }
+}
+
+// Same spelling as `dwarfdump --uuid`, so a log line can be matched to its dSYM by eye.
+std::string ImageUUID(const struct mach_header* header) {
+  if (header->magic != MH_MAGIC_64) {
+    return "?";
+  }
+  const uint8_t* cursor = reinterpret_cast<const uint8_t*>(header) + sizeof(struct mach_header_64);
+  for (uint32_t i = 0; i < header->ncmds; i++) {
+    const struct load_command* command = reinterpret_cast<const struct load_command*>(cursor);
+    if (command->cmd == LC_UUID) {
+      uuid_string_t uuid;
+      uuid_unparse_upper(reinterpret_cast<const struct uuid_command*>(command)->uuid, uuid);
+      return uuid;
+    }
+    cursor += command->cmdsize;
+  }
+  return "?";
+}
+
+const char* ImageName(const char* path) {
+  const char* slash = strrchr(path, '/');
+  return slash != nullptr ? slash + 1 : path;
+}
+
+}  // namespace
+
+// Frames use the crash-report layout (`image address load_address + offset`) and end with
+// the images' load addresses and UUIDs, so `atos` can resolve them against the dSYM. The
+// symbol name is only dladdr's nearest exported symbol: the release framework has no local
+// symbols, so for internal functions it names the wrong function.
 void tns::LogBacktrace(int skip) {
   void* callstack[128];
   const int nMaxFrames = sizeof(callstack) / sizeof(callstack[0]);
+  const int addressWidth = int(2 + sizeof(void*) * 2);
   char buf[1024];
   int nFrames = backtrace(callstack, nMaxFrames);
   char** symbols = backtrace_symbols(callstack, nFrames);
+  std::vector<Dl_info> images;
 
   for (int i = skip; i < nFrames; i++) {
     Dl_info info;
-    if (dladdr(callstack[i], &info) && info.dli_sname) {
-      char* demangled = NULL;
+    if (!dladdr(callstack[i], &info) || info.dli_fbase == nullptr || info.dli_fname == nullptr) {
+      snprintf(buf, sizeof(buf), "%-3d %*p %s\n", i, addressWidth, callstack[i],
+               symbols != nullptr ? symbols[i] : "");
+      Log(@"%s", buf);
+      continue;
+    }
+
+    bool seen = false;
+    for (const Dl_info& image : images) {
+      seen = seen || image.dli_fbase == info.dli_fbase;
+    }
+    if (!seen) {
+      images.push_back(info);
+    }
+
+    int written = snprintf(buf, sizeof(buf), "%-3d %-30s %*p %p + %zu", i,
+                           ImageName(info.dli_fname), addressWidth, callstack[i], info.dli_fbase,
+                           size_t((char*)callstack[i] - (char*)info.dli_fbase));
+    if (info.dli_sname != nullptr && written > 0 && size_t(written) < sizeof(buf)) {
+      char* demangled = nullptr;
       int status = -1;
       if (info.dli_sname[0] == '_') {
-        demangled = abi::__cxa_demangle(info.dli_sname, NULL, 0, &status);
+        demangled = abi::__cxa_demangle(info.dli_sname, nullptr, nullptr, &status);
       }
-      snprintf(buf, sizeof(buf), "%-3d %*p %s + %zd\n", i, int(2 + sizeof(void*) * 2), callstack[i],
-               status == 0           ? demangled
-               : info.dli_sname == 0 ? symbols[i]
-                                     : info.dli_sname,
+      snprintf(buf + written, sizeof(buf) - written, " %s + %zd",
+               status == 0 ? demangled : info.dli_sname,
                (char*)callstack[i] - (char*)info.dli_saddr);
       free(demangled);
-    } else {
-      snprintf(buf, sizeof(buf), "%-3d %*p %s\n", i, int(2 + sizeof(void*) * 2), callstack[i],
-               symbols[i]);
     }
-    Log(@"%s", buf);
+    Log(@"%s\n", buf);
   }
   free(symbols);
   if (nFrames == nMaxFrames) {
     Log(@"[truncated]");
+  }
+
+  if (!images.empty()) {
+    Log(@"Binary images:");
+    for (const Dl_info& image : images) {
+      const struct mach_header* header = static_cast<const struct mach_header*>(image.dli_fbase);
+      snprintf(buf, sizeof(buf), "%p %s %s <%s> %s\n", image.dli_fbase, ImageName(image.dli_fname),
+               ImageArch(header), ImageUUID(header).c_str(), image.dli_fname);
+      Log(@"%s", buf);
+    }
   }
 }
 

@@ -2,3 +2,6 @@
 	path = TestRunner/app/shared
 	url = https://github.com/NativeScript/common-runtime-tests-app.git
 	branch = master
+[submodule "NativeScript/runtime-common"]
+	path = NativeScript/runtime-common
+	url = https://github.com/NativeScript/runtime-common.git

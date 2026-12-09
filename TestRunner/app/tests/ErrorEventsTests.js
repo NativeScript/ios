@@ -46,13 +46,6 @@ describe("WHATWG error events", function () {
         })();
     }
 
-    // Wait a couple of quiet runloop turns before asserting a NON-event.
-    function afterQuietTurns(cb) {
-        setTimeout(function () {
-            setTimeout(cb, 25);
-        }, 25);
-    }
-
     it("reportError fires an 'error' listener with an ErrorEvent carrying error and message", raisesGlobalErrors(function (done) {
         const err = new Error("x");
         let received = null;
@@ -68,14 +61,12 @@ describe("WHATWG error events", function () {
         expect(received.type).toBe("error");
         expect(received.error).toBe(err);
         expect(received.message).toBe("x");
-        // preventDefault() in the listener must suppress the __onUncaughtError shim.
+        // preventDefault() in the listener must suppress the __onUncaughtError
+        // shim, which an unprevented report calls before reportError returns.
         // The hook is process-wide, so assert on this error rather than on the
-        // spy being empty: async failures from earlier suites can still drain
-        // into it while this test waits.
-        afterQuietTurns(function () {
-            expect(uncaught.indexOf(err)).toBe(-1);
-            done();
-        });
+        // spy being empty.
+        expect(uncaught.indexOf(err)).toBe(-1);
+        done();
     }));
 
     it("reportError without preventDefault still invokes __onUncaughtError (back-compat)", raisesGlobalErrors(function (done) {
@@ -158,10 +149,10 @@ describe("WHATWG error events", function () {
             // so a listener sees it (not only `reason.stack`).
             expect(typeof received.reason.stackTrace).toBe("string");
             expect(received.reason.stackTrace.length).toBeGreaterThan(0);
-            afterQuietTurns(function () {
-                expect(uncaught.indexOf(reason)).toBe(-1);
-                done();
-            });
+            // The drain that dispatched the event calls the shim right after
+            // it when unprevented, so that decision has already been made.
+            expect(uncaught.indexOf(reason)).toBe(-1);
+            done();
         });
     }));
 
@@ -327,9 +318,7 @@ describe("WHATWG error events", function () {
 
         expect(received).not.toBeNull();
         expect(received.error).toBe(err);
-        afterQuietTurns(function () {
-            expect(uncaught.indexOf(err)).toBe(-1);
-            done();
-        });
+        expect(uncaught.indexOf(err)).toBe(-1);
+        done();
     }));
 });

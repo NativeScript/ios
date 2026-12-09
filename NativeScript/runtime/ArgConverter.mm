@@ -123,8 +123,6 @@ void ArgConverter::Init(Local<Context> context) {
 
 Persistent<v8::Function>* ArgConverter::EmptyInstanceFunction(Isolate* isolate, CanaryKind kind) {
   if (kind != CanaryKind::kNone) {
-    // Teardown-safe: a -dealloc receiver can be built after InvalidateIsolate,
-    // while deferred releases drain.
     CanaryWrapperConstructors* canary =
         Caches::ExistingStateFor<CanaryWrapperConstructors>(isolate);
     size_t index = static_cast<size_t>(kind);
@@ -242,8 +240,9 @@ Local<Value> ArgConverter::ConvertArgument(Local<Context> context, BaseDataWrapp
 Local<Private> ArgConverter::GetEscapeExceptionBrand(Isolate* isolate) {
   auto cache = Caches::Get(isolate);
   // Caches::Get never returns null — after isolate removal it returns a dummy
-  // cache — so validity is the real liveness check before touching V8 state.
-  if (cache == nullptr || !cache->IsValid()) {
+  // cache, which reads as tearing down — so the flag is the real liveness check
+  // before touching V8 state.
+  if (cache == nullptr || cache->IsTearingDown()) {
     return Local<Private>();
   }
   if (cache->EscapeExceptionBrand == nullptr) {

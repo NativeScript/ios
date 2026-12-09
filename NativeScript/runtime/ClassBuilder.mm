@@ -106,7 +106,7 @@ void ClassBuilder::ExtendCallback(const FunctionCallbackInfo<Value>& info) {
       }
     }
     auto cache = Caches::Get(isolate);
-    auto isolateId = cache->getIsolateId();
+    auto isolateId = cache->getGateId();
 
     Local<v8::Function> baseCtorFunc =
         cache->CtorFuncs.find(item->meta_->name())->second->Get(isolate);
@@ -275,7 +275,7 @@ void ClassBuilder::RegisterNativeTypeScriptExtendsFunction(Local<Context> contex
         Local<v8::Function> extendedClassCtorFunc = info[0].As<v8::Function>();
         std::string extendedClassName = tns::ToString(isolate, extendedClassCtorFunc->GetName());
 
-        auto isolateId = cache->getIsolateId();
+        auto isolateId = cache->getGateId();
         ScopeClassNameToIsolate(extendedClassName, isolateId);
         __block Class extendedClass =
             ClassBuilder::GetExtendedClass(baseClassName, extendedClassName, isolateId);

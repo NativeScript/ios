@@ -108,21 +108,18 @@ require("./Marshalling/RecordTests");
 require("./Marshalling/VectorTests");
 require("./Marshalling/MatrixTests");
 require("./Marshalling/NSStringTests");
-//import "./Marshalling/TypesTests";
 require("./Marshalling/PointerTests");
 require("./Marshalling/ReferenceTests");
 require("./Marshalling/FunctionPointerTests");
 require("./Marshalling/EnumTests");
 require("./Marshalling/ProtocolTests");
 //
-// import "./Inheritance/ConstructorResolutionTests";
 require("./Inheritance/InheritanceTests");
 require("./Inheritance/ProtocolImplementationTests");
 require("./Inheritance/TypeScriptTests");
 //
 require("./MethodCallsTests");
 require("./StaleWrapperCacheTests");
-//import "./FunctionsTests";
 require("./VersionDiffTests");
 require("./ObjCConstructors");
 //
@@ -135,6 +132,7 @@ require("./ProxyReceiverTests");
 require("./InvalidReceiverTests");
 require("./NsRuntimeTests");
 require("./NsWorkerThreadsTests");
+require("./NsInspectorTests");
 require("./NsUrlTests");
 require("./NsInteropTests");
 require("./GCFinalizerTests");
@@ -170,6 +168,15 @@ require("./URLPattern");
 // HTTP ESM Loader tests
 require("./HttpEsmLoaderTests");
 
+// What import() settles with, per importer kind and specifier shape
+require("./DynamicImportTests");
+
+// Module keys, script origins and import.meta strings
+require("./ModuleIdentityTests");
+
+// File modules of 32 KiB or more load and compile off the JS thread
+require("./FileModuleLoadTests");
+
 // Remote Module Security tests
 require("./RemoteModuleSecurityTests");
 
@@ -181,6 +188,10 @@ require("./EsmInteropTests");
 
 // ns:module / node:module createRequire and the pumping require
 require("./CreateRequireTests");
+
+// require() through the runtime-common CommonJS core: module objects,
+// require.resolve / require.main, formats and worker entry names
+require("./RequireCoreTests");
 
 // Loader defects found by the Android parity port (NativeScript/ios#443)
 require("./LoaderHardeningTests");

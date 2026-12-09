@@ -23,6 +23,19 @@ describe("JS accessor receivers", function () {
         }, 10);
     }
 
+    // settle() that stops after the first round in which `count` logging
+    // objects were freed. Only once nothing logging is meant to stay alive: a
+    // check that an object survives needs every round.
+    function settleUntilFreed(rounds, count, callback) {
+        settle(1, function () {
+            if (rounds > 1 && deallocs() < count) {
+                settleUntilFreed(rounds - 1, count, callback);
+            } else {
+                callback();
+            }
+        });
+    }
+
     function deallocs() {
         return (TNSGetOutput().match(/TNSAllocLog dealloc/g) || []).length;
     }
@@ -169,7 +182,7 @@ describe("JS accessor receivers", function () {
                     expect(host._stored).toBe("kept-value");
                 })();
                 driver.dropHost();
-                settle(3, function () {
+                settleUntilFreed(3, 1, function () {
                     expect(deallocs()).toBe(1);
                     expectNoSharedState(def);
                     done();
@@ -181,7 +194,7 @@ describe("JS accessor receivers", function () {
             var def = variant.define("Transient");
             expect(TNSAccessorDriver.valueOfNewHostOfName(def.Klass.class(), "transient")).toBe("name:transient");
             def.record.lastThis = null;
-            settle(3, function () {
+            settleUntilFreed(3, 1, function () {
                 expect(deallocs()).toBe(1);
                 done();
             });
@@ -228,7 +241,7 @@ describe("JS accessor receivers", function () {
             def.record.lastThis = null;
             expectNoSharedState(def);
             driver.dropHost();
-            settle(3, function () {
+            settleUntilFreed(3, 1, function () {
                 expect(deallocs()).toBe(1);
                 done();
             });
@@ -316,7 +329,7 @@ describe("JS accessor receivers", function () {
                 pollUntil(function () { return uncaughtCount("accessor-receiver-boom") >= 2; }, function () {
                     expect(uncaughtCount("accessor-receiver-boom")).toBe(2);
                     driver.dropHost();
-                    settle(3, function () {
+                    settleUntilFreed(3, 1, function () {
                         expect(deallocs()).toBe(1);
                         done();
                     });

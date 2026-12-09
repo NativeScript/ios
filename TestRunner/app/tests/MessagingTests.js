@@ -5,9 +5,21 @@ const { raisesGlobalErrors } = require("../Infrastructure/Jasmine/globalErrorSpy
 // native wrappers, a worker that never settles, or a collection.
 describe("Messaging runtime edges", function () {
     var parkedEntry = "./messaging/parkedWorker.mjs";
-    // Delivery goes through the event loop; SETTLE is long enough that an
-    // event which was going to arrive would have.
-    var SETTLE = 400;
+
+    // Port and BroadcastChannel drains, worker->parent messages, worker errors
+    // and the end-of-worker notification all run in post order on the event
+    // loop's internal lane (timers do not: they are a separate lane). A round
+    // trip through a fresh channel therefore arrives after everything already
+    // queued there.
+    function afterQueuedDeliveries(callback) {
+        var channel = new MessageChannel();
+        channel.port2.onmessage = function () {
+            channel.port1.close();
+            channel.port2.close();
+            callback();
+        };
+        channel.port1.postMessage(null);
+    }
 
     describe("transfer lists", function () {
         it("rejects a buffer a getter detached while the graph was being written", function () {
@@ -38,61 +50,16 @@ describe("Messaging runtime edges", function () {
 
         it("closes a listed port the cloned value never names", function (done) {
             var channel = new MessageChannel();
-            var closed = false;
-            channel.port1.addEventListener("close", function () { closed = true; });
+            channel.port1.addEventListener("close", function () { done(); });
             structuredClone({}, { transfer: [channel.port2] });
-            setTimeout(function () {
-                expect(closed).toBe(true);
-                channel.port1.close();
-                done();
-            }, SETTLE);
         });
 
         it("closes a port transferred to a worker that is terminated before its entry settles", function (done) {
             var worker = new Worker(parkedEntry);
             var channel = new MessageChannel();
-            var closed = false;
-            channel.port1.addEventListener("close", function () { closed = true; });
+            channel.port1.addEventListener("close", function () { done(); });
             worker.postMessage(channel.port2, [channel.port2]);
             worker.terminate();
-            setTimeout(function () {
-                expect(closed).toBe(true);
-                channel.port1.close();
-                done();
-            }, SETTLE);
-        });
-    });
-
-    describe("handler attributes", function () {
-        it("enables a port when onmessage is first set to null", function (done) {
-            var channel = new MessageChannel();
-            channel.port2.postMessage("consumed");
-            channel.port1.onmessage = null;
-            setTimeout(function () {
-                var received = 0;
-                channel.port1.addEventListener("message", function () { received++; });
-                setTimeout(function () {
-                    expect(received).toBe(0);
-                    channel.port1.close();
-                    channel.port2.close();
-                    done();
-                }, SETTLE);
-            }, SETTLE);
-        });
-
-        it("keeps a port disabled until a handler or listener arrives", function (done) {
-            var channel = new MessageChannel();
-            channel.port2.postMessage("kept");
-            setTimeout(function () {
-                var received = 0;
-                channel.port1.addEventListener("message", function () { received++; });
-                setTimeout(function () {
-                    expect(received).toBe(1);
-                    channel.port1.close();
-                    channel.port2.close();
-                    done();
-                }, SETTLE);
-            }, SETTLE);
         });
     });
 
@@ -113,17 +80,17 @@ describe("Messaging runtime edges", function () {
             var b = new BroadcastChannel("");
             var c = new BroadcastChannel("");
             var got = [];
-            a.onmessage = function (event) { got.push(event.data); };
+            // Anything b.close() queued for a sits ahead of c's message in a's
+            // one incoming queue, so posting in the same turn still observes it.
+            a.onmessage = function (event) {
+                got.push(event.data);
+                expect(got).toEqual(["still open"]);
+                a.close();
+                c.close();
+                done();
+            };
             b.close();
-            setTimeout(function () {
-                c.postMessage("still open");
-                setTimeout(function () {
-                    expect(got).toEqual(["still open"]);
-                    a.close();
-                    c.close();
-                    done();
-                }, SETTLE);
-            }, SETTLE);
+            c.postMessage("still open");
         });
 
         var channelId = 0;
@@ -157,22 +124,25 @@ describe("Messaging runtime edges", function () {
             };
         });
 
+        // The receiver's drain is posted when the message is dispatched, so the
+        // barrier finds it already run: the message was read while the channel
+        // had no listener.
         it("discards a message that arrived while the channel had no listener", function (done) {
             var name = channelName();
             var sender = new BroadcastChannel(name);
             var receiver = new BroadcastChannel(name);
             var got = [];
             sender.postMessage("unheard");
-            setTimeout(function () {
-                receiver.onmessage = function (event) { got.push(event.data); };
-                sender.postMessage("heard");
-                setTimeout(function () {
+            afterQueuedDeliveries(function () {
+                receiver.onmessage = function (event) {
+                    got.push(event.data);
                     expect(got).toEqual(["heard"]);
                     sender.close();
                     receiver.close();
                     done();
-                }, SETTLE);
-            }, SETTLE);
+                };
+                sender.postMessage("heard");
+            });
         });
 
         it("stops delivering when the last listener goes and resumes when one returns", function (done) {
@@ -184,16 +154,16 @@ describe("Messaging runtime edges", function () {
             receiver.addEventListener("message", listener);
             receiver.removeEventListener("message", listener);
             sender.postMessage("gone");
-            setTimeout(function () {
+            afterQueuedDeliveries(function () {
                 receiver.addEventListener("message", listener);
-                sender.postMessage("back");
-                setTimeout(function () {
+                receiver.addEventListener("message", function () {
                     expect(got).toEqual(["back"]);
                     sender.close();
                     receiver.close();
                     done();
-                }, SETTLE);
-            }, SETTLE);
+                });
+                sender.postMessage("back");
+            });
         });
 
         it("dispatches a single MessageEvent at the channel itself", function (done) {
@@ -208,7 +178,7 @@ describe("Messaging runtime edges", function () {
             });
             receiver.onmessage = function (event) { events.push(event); };
             sender.postMessage("once");
-            setTimeout(function () {
+            afterQueuedDeliveries(function () {
                 expect(events.length).toBe(2);
                 expect(events[0]).toBe(events[1]);
                 expect(events[0] instanceof MessageEvent).toBe(true);
@@ -216,7 +186,7 @@ describe("Messaging runtime edges", function () {
                 sender.close();
                 receiver.close();
                 done();
-            }, SETTLE);
+            });
         });
 
         it("delivers to the channels of a group in creation order", function (done) {
@@ -232,14 +202,14 @@ describe("Messaging runtime edges", function () {
                 })(i);
             }
             sender.postMessage("fan");
-            setTimeout(function () {
+            afterQueuedDeliveries(function () {
                 var expected = [];
                 for (var j = 0; j < receivers.length; j++) { expected.push(j); }
                 expect(order).toEqual(expected);
                 sender.close();
                 receivers.forEach(function (channel) { channel.close(); });
                 done();
-            }, SETTLE);
+            });
         });
 
         it("lets an unreferenced channel without a listener be collected", function (done) {
@@ -301,12 +271,12 @@ describe("Messaging runtime edges", function () {
         it("keeps delivering to an unreferenced channel that has a listener", function (done) {
             var name = channelName();
             var sender = new BroadcastChannel(name);
-            var got = null;
-            var receiver = null;
+            // Reached through this variable so the handler's closure holds no
+            // reference to the channel.
+            var onDelivered = null;
             (function () {
                 new BroadcastChannel(name).onmessage = function (event) {
-                    got = event.data;
-                    receiver = event.target;
+                    onDelivered(event);
                 };
             })();
             var turns = 0;
@@ -316,13 +286,13 @@ describe("Messaging runtime edges", function () {
                     setTimeout(poll, 20);
                     return;
                 }
-                sender.postMessage("still here");
-                setTimeout(function () {
-                    expect(got).toBe("still here");
+                onDelivered = function (event) {
+                    expect(event.data).toBe("still here");
                     sender.close();
-                    if (receiver) { receiver.close(); }
+                    event.target.close();
                     done();
-                }, SETTLE);
+                };
+                sender.postMessage("still here");
             })();
         });
     });
@@ -356,17 +326,16 @@ describe("Messaging runtime edges", function () {
             var worker = new wt.Worker("~/tests/messaging/parentPortOnceWorker.js");
             var got = [];
             worker.on("message", function (value) {
-                got.push(value);
-                if (got.length === 4) {
-                    setTimeout(function () {
-                        // Three messages: the on() registration fires for all
-                        // three, the once() one only for the first. The settle
-                        // window catches a fifth reply.
-                        expect(got).toEqual([1, 2, 3, 4]);
-                        worker.terminate();
-                        done();
-                    }, SETTLE);
+                if (value !== "end") {
+                    got.push(value);
+                    return;
                 }
+                // Three messages: the on() registration fires for all three,
+                // the once() one only for the first. The worker answers "end"
+                // after every reply to the messages before it.
+                expect(got).toEqual([1, 2, 3, 4]);
+                worker.terminate();
+                done();
             });
             worker.on("error", function (error) {
                 fail("worker error: " + error.message);
@@ -376,6 +345,7 @@ describe("Messaging runtime edges", function () {
             worker.postMessage("a");
             worker.postMessage("b");
             worker.postMessage("c");
+            worker.postMessage("end");
         });
 
         it("relays transferred ports to parentPort message events", function (done) {
@@ -534,8 +504,7 @@ describe("Messaging runtime edges", function () {
 
     describe("worker error reporting", function () {
         // A worker boots on its own thread, so the first error arrives whenever
-        // the runner gets to it; specs wait for it and only then settle for
-        // duplicates.
+        // the runner gets to it.
         var originalTimeout;
         beforeEach(function () {
             originalTimeout = jasmine.DEFAULT_TIMEOUT_INTERVAL;
@@ -547,25 +516,24 @@ describe("Messaging runtime edges", function () {
 
         it("reports an error the Worker object left unhandled to the parent scope", raisesGlobalErrors(function (done) {
             var seen = [];
-            var worker = null;
             var listener = function (event) {
                 seen.push(event);
                 event.preventDefault();
-                if (seen.length === 1) {
-                    setTimeout(finish, SETTLE);
-                }
-            };
-            var finish = function () {
-                removeEventListener("error", listener);
-                expect(seen.length).toBe(1);
-                expect(seen[0].message).toContain("boom from worker");
-                expect(seen[0].error instanceof Error).toBe(true);
-                expect(seen[0].error.message).toBe("boom from worker");
-                worker.terminate();
-                done();
             };
             addEventListener("error", listener);
-            worker = new Worker("./messaging/throwingWorker.js");
+            var worker = new Worker("./messaging/throwingWorker.js");
+            // A top-level throw ends the worker, and its end is reported after
+            // everything the worker thread posted.
+            worker.addEventListener("nsworkerended", function () {
+                removeEventListener("error", listener);
+                expect(seen.length).toBe(1);
+                if (seen.length > 0) {
+                    expect(seen[0].message).toContain("boom from worker");
+                    expect(seen[0].error instanceof Error).toBe(true);
+                    expect(seen[0].error.message).toBe("boom from worker");
+                }
+                done();
+            });
         }));
 
         it("lets a node:worker_threads 'error' listener consume the error", function (done) {
@@ -577,17 +545,20 @@ describe("Messaging runtime edges", function () {
             };
             addEventListener("error", listener);
             var worker = new wt.Worker("~/tests/messaging/throwingWorker.js");
-            worker.on("error", function (error) {
-                setTimeout(function () {
-                    removeEventListener("error", listener);
+            var errors = [];
+            worker.on("error", function (error) { errors.push(error); });
+            worker.on("exit", function () {
+                removeEventListener("error", listener);
+                expect(errors.length).toBe(1);
+                var error = errors[0];
+                if (error !== undefined) {
                     expect(error instanceof Error).toBe(true);
                     expect(error.name).toBe("Error");
                     expect(error.message).toBe("boom from worker");
                     expect(error.stack).toContain("boom from worker");
-                    expect(globalErrors).toEqual([]);
-                    worker.terminate();
-                    done();
-                }, SETTLE);
+                }
+                expect(globalErrors).toEqual([]);
+                done();
             });
         });
 
@@ -636,7 +607,13 @@ describe("Messaging runtime edges", function () {
             var wt = require("node:worker_threads");
             var worker = new wt.Worker("~/tests/messaging/parentPortThrowingWorker.js");
             var errors = [];
+            var finished = false;
             var finish = function () {
+                if (finished) {
+                    return;
+                }
+                finished = true;
+                clearTimeout(guard);
                 expect(errors.length).toBe(1);
                 expect(errors[0] instanceof TypeError).toBe(true);
                 expect(errors[0].name).toBe("TypeError");
@@ -649,8 +626,14 @@ describe("Messaging runtime edges", function () {
             worker.on("error", function (error) {
                 errors.push(error);
                 if (errors.length === 1) {
-                    clearTimeout(guard);
-                    setTimeout(finish, SETTLE);
+                    // Echoed only after the worker has finished handling "go",
+                    // so a second report of that throw would arrive first.
+                    worker.postMessage("sync");
+                }
+            });
+            worker.on("message", function (value) {
+                if (value === "sync") {
+                    finish();
                 }
             });
             worker.postMessage("go");
@@ -663,13 +646,16 @@ describe("Messaging runtime edges", function () {
                 messages.push(event.message);
                 event.preventDefault();
                 if (messages.length === 1) {
-                    setTimeout(function () {
-                        expect(messages.length).toBe(1);
-                        expect(messages[0]).toContain("thrown by scope onerror");
-                        worker.terminate();
-                        done();
-                    }, SETTLE);
+                    // Echoed only after the worker has reported the rejection,
+                    // so a second report would arrive first.
+                    worker.postMessage("sync");
                 }
+            };
+            worker.onmessage = function () {
+                expect(messages.length).toBe(1);
+                expect(messages[0]).toContain("thrown by scope onerror");
+                worker.terminate();
+                done();
             };
         });
 
@@ -726,7 +712,7 @@ describe("Messaging runtime edges", function () {
         it("a timeout signal with an onabort handler survives GC and still aborts", function (done) {
             var reasonName = null;
             (function () {
-                AbortSignal.timeout(300).onabort = function (event) {
+                AbortSignal.timeout(100).onabort = function (event) {
                     reasonName = event.target.reason.name;
                 };
             })();

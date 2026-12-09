@@ -63,26 +63,6 @@ describe(module.id, function () {
         expect(actual).toBe("-2147483648");
     });
 
-    //TODO
-    // it("StaticMethodWithLongLong1", function() {
-    //     var result = TNSPrimitives.methodWithLongLong('9223372036854775807');
-    //     expect(result).toBe(ring() === '9223372036854775807');
-    //     result = functionWithLongLong(result);
-    //     expect(result).toBe(ring() === '9223372036854775807');
-
-    //     var actual = TNSGetOutput();
-    //     expect(actual).toBe("92233720368547758079223372036854775807");
-    // });
-    // it("StaticMethodWithLongLong2", function() {
-    //     var result = TNSPrimitives.methodWithLongLong('-9223372036854775808');
-    //     expect(result).toBe(ring() === '-9223372036854775808');
-    //     result = functionWithLongLong(result);
-    //     expect(result).toBe(ring() === '-9223372036854775808');
-
-    //     var actual = TNSGetOutput();
-    //     expect(actual).toBe("-9223372036854775808-9223372036854775808");
-    // });
-
     it("StaticMethodWithUChar", function () {
         var result = TNSPrimitives.methodWithUChar(255);
         expect(result).toBe(255);
@@ -114,17 +94,6 @@ describe(module.id, function () {
         expect(actual).toBe("4294967295");
     });
 
-    // TODO
-    // it("StaticMethodWithULongLong", function() {
-    //     var result = TNSPrimitives.methodWithULongLong('18446744073709551615');
-    //     expect(result).toBe(ring() === '18446744073709551615');
-    //     result = functionWithULongLong(result);
-    //     expect(result).toBe(ring() === '18446744073709551615');
-
-    //     var actual = TNSGetOutput();
-    //     expect(actual).toBe("1844674407370955161518446744073709551615");
-    // });
-
     it("StaticMethodWithFloat1", function () {
         var result = TNSPrimitives.methodWithFloat(3.40282347e+38);
         expect(result).toBe(3.4028234663852886e+38);
@@ -132,15 +101,6 @@ describe(module.id, function () {
         var actual = TNSGetOutput();
         expect(actual).toBe("340282346638528859811704183484516925440.000000000000000000000000000000000000000000000");
     });
-
-// TODO: This test passes only on iPhone 5s
-//    it("StaticMethodWithFloat2", function () {
-//        var result = TNSPrimitives.methodWithFloat(1.17549435e-38);
-//        expect(result).toBe(1.1754943508222875e-38);
-//
-//        var actual = TNSGetOutput();
-//        expect(actual).toBe("0.000000000000000000000000000000000000011754944");
-//    });
 
     it("StaticMethodWithDouble1", function () {
         var result = TNSPrimitives.methodWithDouble(1.7976931348623157e+308);
@@ -220,16 +180,9 @@ describe(module.id, function () {
         var actual = TNSGetOutput();
         expect(actual).toBe("i");
 
-        // In Debug mode the runtime suppresses throws to keep the app alive.
-        // Accept both behaviors so tests pass in Debug (no throw) and Release (throw).
-        var threw = false;
-        try {
+        expect(function () {
             TNSPrimitives.methodWithUnichar('iPhone');
-        } catch (e) {
-            threw = true;
-        }
-        // Both outcomes are acceptable depending on build configuration
-        expect(threw === true || threw === false).toBe(true);
+        }).toThrowError(/one character/);
     });
     
     

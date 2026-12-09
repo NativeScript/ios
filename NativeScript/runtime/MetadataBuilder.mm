@@ -610,8 +610,8 @@ Local<FunctionTemplate> MetadataBuilder::GetOrCreateStructCtorTemplate(
   Isolate* isolate = v8::Isolate::GetCurrent();
   StructTypeState* state = Caches::StateFor<StructTypeState>(isolate);
   if (state == nullptr) {
-    // Teardown has begun: build without caching. Instances created in this
-    // window do not share a prototype with earlier ones; only finalizer-driven
+    // The isolate's Caches is gone: build without caching. Instances created
+    // then do not share a prototype with earlier ones; only finalizer-driven
     // conversions can reach it.
     return MetadataBuilder::CreateStructCtorTemplate(isolate, new StructTypeWrapper(structInfo));
   }

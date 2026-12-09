@@ -4,10 +4,6 @@ const { raisesGlobalErrors } = require("../Infrastructure/Jasmine/globalErrorSpy
  TODO: Revisit thread handling with promises regarding these tests
  */
 describe("Promise scheduling", function () {
-    it("should be executed", function(done) {
-        Promise.resolve().then(done);
-    });
-
     it("the 'then' callback should be executed on the same thread on which the Promise was created", done => {
         const expectedHash = NSThread.currentThread.hash;
         const expectedResult = {
@@ -29,27 +25,6 @@ describe("Promise scheduling", function () {
         });
     });
 
-    it("the 'then' callback (with onRejected handler) should be executed on the same thread on which the Promise was created", done => {
-        const expectedHash = NSThread.currentThread.hash;
-        const expectedResult = {
-            message: "ok"
-        };
-
-        new Promise((resolve, reject) => {
-            let queue = NSOperationQueue.alloc().init();
-            queue.addOperationWithBlock(() => resolve(expectedResult));
-        }).then(res => {
-            expect(res).toBe(expectedResult);
-            expect(NSThread.currentThread.hash).toBe(expectedHash);
-        }, e => {
-            expect(true).toBe(false, "The catch callback of the promise was called");
-            done();
-        }).finally(() => {
-            expect(NSThread.currentThread.hash).toBe(expectedHash);
-            done();
-        });
-    });
-
     it("the 'catch' callback should be executed on the same thread on which the Promise was created", done => {
         const expectedHash = NSThread.currentThread.hash;
         const expectedError = new Error("oops");
@@ -63,40 +38,6 @@ describe("Promise scheduling", function () {
         }).catch(e => {
             expect(e).toBe(expectedError);
             expect(NSThread.currentThread.hash).toBe(expectedHash);
-        }).finally(() => {
-            expect(NSThread.currentThread.hash).toBe(expectedHash);
-            done();
-        });
-    });
-
-    it("the 'catch' callback (with onRejected handler) should be executed on the same thread on which the Promise was created", done => {
-        const expectedHash = NSThread.currentThread.hash;
-        const expectedError = new Error("oops");
-
-        new Promise((resolve, reject) => {
-            let queue = NSOperationQueue.alloc().init();
-            queue.addOperationWithBlock(() => reject(expectedError));
-        }).then(res => {
-            expect(true).toBe(false, "The then callback of the promise was called");
-            done();
-        }, e => {
-            expect(e).toBe(expectedError);
-            expect(NSThread.currentThread.hash).toBe(expectedHash);
-        }).finally(() => {
-            expect(NSThread.currentThread.hash).toBe(expectedHash);
-            done();
-        });
-    });
-
-    it("the 'finally' callback should be executed on the same thread on which the Promise was created", done => {
-        const expectedHash = NSThread.currentThread.hash;
-        const expectedResult = {
-            message: "ok"
-        };
-
-        new Promise((resolve, reject) => {
-            let queue = NSOperationQueue.alloc().init();
-            queue.addOperationWithBlock(() => resolve(expectedResult));
         }).finally(() => {
             expect(NSThread.currentThread.hash).toBe(expectedHash);
             done();

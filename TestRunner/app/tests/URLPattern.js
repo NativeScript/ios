@@ -10,16 +10,6 @@ describe("URLPattern", function () {
     expect(exceptionCaught).toBe(true);
   });
 
-  it("does not throw on valid URLPattern", function () {
-    var exceptionCaught = false;
-    try {
-      const pattern = new URLPattern("https://example.com/books/:id");
-    } catch (e) {
-      exceptionCaught = true;
-    }
-    expect(exceptionCaught).toBe(false);
-  });
-
   it("parses simple pattern", function () {
     const pattern = new URLPattern("https://example.com/books/:id");
     expect(pattern.protocol).toBe("https");

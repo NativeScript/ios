@@ -105,6 +105,85 @@ describe("loader hardening", function () {
         });
     });
 
+    function rejectionOf(promise) {
+        return promise.then(function () {
+            return null;
+        }, function (e) {
+            return e;
+        });
+    }
+
+    // Path and URL APIs read a specifier as a C string, so everything after a
+    // U+0000 would be dropped and a different module loaded.
+    describe("module specifiers containing U+0000", function () {
+        var rule = "a module specifier must not contain U+0000";
+
+        it("fail a static import from a file module, loading nothing", function (done) {
+            rejectionOf(import("~/tests/loaderhardening/nulStaticImporter.mjs")).then(function (e) {
+                expect(e instanceof Error).toBe(true);
+                var message = String((e && e.message) || e);
+                expect(message).toContain(rule);
+                expect(message.indexOf("\u0000")).toBe(-1);
+                expect(globalThis.__nsNulDecoyStaticEvaluated).toBeUndefined();
+                done();
+            });
+        });
+
+        it("reject an import() from a file module, loading nothing", function (done) {
+            import("~/tests/loaderhardening/nulDynamicImporter.mjs").then(function (mod) {
+                return Promise.all([
+                    rejectionOf(mod.load("./nulDecoyDynamic.mjs\u0000junk")),
+                    rejectionOf(mod.load("./nulDecoyDynamic.mjs?v=1\u0000junk")),
+                ]);
+            }).then(function (errors) {
+                errors.forEach(function (e) {
+                    expect(e instanceof Error).toBe(true);
+                    var message = String((e && e.message) || e);
+                    expect(message).toContain(rule);
+                    expect(message.indexOf("\u0000")).toBe(-1);
+                });
+                expect(globalThis.__nsNulDecoyDynamicEvaluated).toBeUndefined();
+                done();
+            }).catch(function (e) {
+                expect("rejected: " + String((e && e.message) || e)).toBe("resolved");
+                done();
+            });
+        });
+    });
+
+    describe("package.json main", function () {
+        var unlocatable = "Unable to locate main entry in ";
+
+        it("falls back to index when main is not a string", function () {
+            var req = require("ns:module").createRequire(fixtures + "/");
+            expect(req("./pkgNonStringMain").entry).toBe("index");
+        });
+
+        it("cannot locate a main holding a lone surrogate", function () {
+            var req = require("ns:module").createRequire(fixtures + "/");
+            expect(messageOf(function () {
+                req("./pkgSurrogateMain");
+            })).toContain(unlocatable + fixtures + "/pkgSurrogateMain/package.json");
+            expect(globalThis.__nsPkgSurrogateMainIndexLoaded).toBeUndefined();
+        });
+
+        it("cannot locate a main containing U+0000", function () {
+            var req = require("ns:module").createRequire(fixtures + "/");
+            expect(messageOf(function () {
+                req("./pkgNulMain");
+            })).toContain(unlocatable + fixtures + "/pkgNulMain/package.json");
+            expect(globalThis.__nsPkgNulMainIndexLoaded).toBeUndefined();
+        });
+
+        it("cannot locate the main of a package.json that is not an object", function () {
+            var req = require("ns:module").createRequire(fixtures + "/");
+            expect(messageOf(function () {
+                req("./pkgArrayJson");
+            })).toContain(unlocatable + fixtures + "/pkgArrayJson/package.json");
+            expect(globalThis.__nsPkgArrayJsonIndexLoaded).toBeUndefined();
+        });
+    });
+
     // configureLoader's deadline is validated in ns-module.js; the native
     // binding re-validates so the boundary holds on its own.
     describe("pumping deadline", function () {

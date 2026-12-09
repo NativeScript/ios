@@ -1,4 +1,5 @@
 #include "NativeScriptPlatform.h"
+#include "Helpers.h"
 
 using namespace v8;
 
@@ -46,11 +47,9 @@ class V8TaskRunnerAdapter : public v8::TaskRunner {
   }
 
  private:
-  void Post(std::unique_ptr<Task> task, bool nestable, double delaySeconds) {
+  bool Post(std::unique_ptr<Task> task, bool nestable, double delaySeconds) {
     auto loop = NativeScriptPlatform::Instance()->LookupEventLoop(isolate_);
-    if (loop != nullptr) {
-      loop->PostV8Task(std::move(task), nestable, delaySeconds);
-    }
+    return loop != nullptr && loop->PostV8Task(std::move(task), nestable, delaySeconds);
   }
 
   Isolate* isolate_;
@@ -148,8 +147,14 @@ double NativeScriptPlatform::CurrentClockTimeMillisecondsHighResolution() {
   return default_->CurrentClockTimeMillisecondsHighResolution();
 }
 
+// V8 calls this after printing a fatal error (failed CHECK, fatal OOM, flag error) to stderr.
+// The default printer names frames by exported symbols only, which the release framework's
+// stripped symbol table makes wrong, and gives nothing to decode them with.
 Platform::StackTracePrinter NativeScriptPlatform::GetStackTracePrinter() {
-  return default_->GetStackTracePrinter();
+  return []() {
+    Log(@"V8 fatal error (message on stderr). Native stack trace:");
+    tns::LogBacktrace();
+  };
 }
 
 TracingController* NativeScriptPlatform::GetTracingController() {

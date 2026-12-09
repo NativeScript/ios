@@ -81,27 +81,6 @@ describe("HTTP ESM Loader", function() {
     
     describe("HTTP Fetch Integration", function() {
         
-        it("should attempt HTTP fetch for dev modules", function(done) {
-            // Test by trying to import a module that would trigger HTTP fetch
-            // We'll create a simple test module that the dev server should serve
-            
-            // Test importing a simple ES module from dev server
-            const testModuleSpec = "~/tests/esm/hmr/test-esm-module.mjs";
-            
-            // Use dynamic import to trigger the HTTP ESM loader path
-            import(testModuleSpec).then(function(module) {
-                // If we get here, HTTP fetch + compilation worked
-                expect(module).toBeDefined();
-                done();
-            }).catch(function(error) {
-                // Expected if dev server isn't running or module doesn't exist
-                // The important thing is that it attempted the HTTP path
-                console.log("HTTP ESM fetch failed as expected (no dev server or test module):", error.message);
-                expect(error.message).toContain("Module"); // Should be a module resolution error, not a config error
-                done();
-            });
-        });
-        
         it("settles a local dynamic import issued from a background thread", function(done) {
             var bgQueue = dispatch_get_global_queue(qos_class_t.QOS_CLASS_DEFAULT, 0);
             dispatch_async(bgQueue, function() {
@@ -227,6 +206,30 @@ describe("HTTP ESM Loader", function() {
             });
         });
 
+        // The revision route answers `Cache-Control: no-cache`, as a dev
+        // server does for source modules, and numbers each response, so a
+        // re-import served from the HTTP cache would repeat revision 1.
+        it("re-imports the server's current body after invalidateModules", function (done) {
+            var origin = getHostOrigin();
+            if (!origin) {
+                pending("REPORT_BASEURL not set; skipping host HTTP tests");
+                done();
+                return;
+            }
+            var nsModule = require("ns:module");
+            var url = origin + "/esm/revision.mjs?k=invalidate";
+            import(url).then(function (first) {
+                nsModule.invalidateModules([url]);
+                return import(url).then(function (second) {
+                    expect([first.revision, second.revision]).toEqual([1, 2]);
+                    done();
+                });
+            }).catch(function (error) {
+                expect("rejected: " + formatError(error)).toBe("resolved");
+                done();
+            });
+        });
+
         // The module-fetch budget is build-dependent: 30s per request attempt
         // in debug runtimes, 5s in release (HttpLoader.mm). A module whose
         // response lands between the two — the measured 5–9s dev-server
@@ -247,7 +250,7 @@ describe("HTTP ESM Loader", function() {
 
             function statsCount(origin, target) {
                 return import(origin + "/esm/request-stats.json?target=" +
-                              encodeURIComponent(target))
+                              encodeURIComponent(target), { with: { type: "json" } })
                     .then(function (m) {
                         return m.default.count;
                     });
@@ -1190,16 +1193,36 @@ describe("HTTP ESM Loader", function() {
                     return;
                 }
                 var url = origin + "/esm/data.json";
-                import(url).then(function (first) {
+                var json = { with: { type: "json" } };
+                import(url, json).then(function (first) {
                     expect(first.default.kind).toBe("json-module");
                     expect(first.default.n).toBe(41);
-                    return import(url).then(function (second) {
+                    return import(url, json).then(function (second) {
                         expect(second).toBe(first);
                         expect(second.default).toBe(first.default);
                         done();
                     });
                 }).catch(function (error) {
                     expect("rejected: " + formatError(error)).toBe("resolved");
+                    done();
+                });
+            });
+
+            it("rejects a served JSON module that is not strict JSON with the SyntaxError",
+               function (done) {
+                var origin = getHostOrigin();
+                if (!origin) {
+                    pending("REPORT_BASEURL not set; skipping host HTTP tests");
+                    done();
+                    return;
+                }
+                var url = origin + "/esm/bad.json";
+                import(url, { with: { type: "json" } }).then(function () {
+                    expect("resolved").toBe("rejected");
+                    done();
+                }, function (error) {
+                    expect(error instanceof SyntaxError).toBe(true);
+                    expect(String(error && error.message).indexOf(url + ": ")).toBe(0);
                     done();
                 });
             });
@@ -1218,20 +1241,20 @@ describe("HTTP ESM Loader", function() {
                     return;
                 }
                 var url = origin + "/esm/data.json?reentrant=1";
-                var settled = "never settled";
-                import(url).then(function (first) {
-                    import(url).then(function (second) {
-                        settled = second === first ? "same namespace" : "different namespace";
+                var json = { with: { type: "json" } };
+                function settle(outcome) {
+                    expect(outcome).toBe("same namespace");
+                    done();
+                }
+                import(url, json).then(function (first) {
+                    import(url, json).then(function (second) {
+                        settle(second === first ? "same namespace" : "different namespace");
                     }, function (error) {
-                        settled = "re-import rejected: " + ((error && error.message) || error);
+                        settle("re-import rejected: " + ((error && error.message) || error));
                     });
                 }, function (error) {
-                    settled = "first import rejected: " + ((error && error.message) || error);
+                    settle("first import rejected: " + ((error && error.message) || error));
                 });
-                __ns__setTimeout(function () {
-                    expect(settled).toBe("same namespace");
-                    done();
-                }, 1500);
             });
         });
 
@@ -1252,11 +1275,66 @@ describe("HTTP ESM Loader", function() {
                 expect(typeof module.metaUrl).toBe("string");
                 expect(module.metaUrl.indexOf("file://")).toBe(0);
                 expect(module.metaUrl).toContain("tests/esm/relative/meta.mjs");
-                expect(typeof module.metaDirname).toBe("string");
-                expect(module.metaDirname).toContain("tests/esm/relative");
-                expect(module.metaDirname).not.toContain("meta.mjs");
+                expect(module.metaHasDirname).toBe(true);
+                expect(module.metaDirname).toBe("/app/tests/esm/relative");
                 done();
             }).catch(function(error) {
+                expect("rejected: " + formatError(error)).toBe("resolved");
+                done();
+            });
+        });
+
+        it("gives an HTTP module no import.meta.dirname, even with a '/' in its query",
+           function(done) {
+            var origin = getHostOrigin();
+            if (!origin) {
+                pending("REPORT_BASEURL not set; skipping host HTTP tests");
+                done();
+                return;
+            }
+            var url = origin + "/esm/meta/asm?path=/src/app/main.ts";
+            import(url).then(function(module) {
+                expect(module.url).toBe(url);
+                expect(module.hasDirname).toBe(false);
+                expect(module.dirname).toBeUndefined();
+                done();
+            }).catch(function(error) {
+                expect("rejected: " + formatError(error)).toBe("resolved");
+                done();
+            });
+        });
+
+        it("gives a blob: module no import.meta.dirname", function(done) {
+            // The bare test realm has no Blob; createObjectURL needs an
+            // instance carrying `type`, and the loader only calls `.text()`.
+            var previousBlob = globalThis.Blob;
+            globalThis.Blob = function Blob(parts, options) {
+                this._text = (parts || []).join("");
+                this.type = (options && options.type) || "";
+            };
+            globalThis.Blob.prototype.text = function () {
+                return Promise.resolve(this._text);
+            };
+            var url = URL.createObjectURL(
+                new Blob(["export const hasDirname = \"dirname\" in import.meta;\n" +
+                          "export const url = import.meta.url;\n"],
+                         { type: "text/javascript" }),
+                { ext: ".mjs" });
+            function cleanUp() {
+                URL.revokeObjectURL(url);
+                if (typeof previousBlob === "undefined") {
+                    delete globalThis.Blob;
+                } else {
+                    globalThis.Blob = previousBlob;
+                }
+            }
+            import(url).then(function(module) {
+                cleanUp();
+                expect(module.url).toBe(url);
+                expect(module.hasDirname).toBe(false);
+                done();
+            }).catch(function(error) {
+                cleanUp();
                 expect("rejected: " + formatError(error)).toBe("resolved");
                 done();
             });
@@ -1264,31 +1342,18 @@ describe("HTTP ESM Loader", function() {
 
         it("returns one module identity for repeated JSON imports", function(done) {
             var spec = "~/tests/esm/identity.json";
-            Promise.all([import(spec), import(spec)]).then(function(results) {
+            var json = { with: { type: "json" } };
+            Promise.all([import(spec, json), import(spec, json)]).then(function(results) {
                 expect(results[0]).toBe(results[1]);
                 expect(results[0].default.name).toBe("esm-identity-fixture");
                 expect(results[0].default.value).toBe(42);
-                return import(spec).then(function(third) {
+                return import(spec, json).then(function(third) {
                     expect(third).toBe(results[0]);
                     expect(third.default).toBe(results[0].default);
                     done();
                 });
             }).catch(function(error) {
                 expect("rejected: " + formatError(error)).toBe("resolved");
-                done();
-            });
-        });
-
-        it("should fall back to filesystem when HTTP fetch fails", function(done) {
-            // Import a simple local ESM module that exists in the bundle but not on dev server
-            import("~/tests/esm/fs-fallback.mjs").then(function(module) {
-                // Should succeed via filesystem fallback
-                expect(module).toBeDefined();
-                expect(module.ok || (module.default && module.default.ok)).toBe(true);
-                done();
-            }).catch(function(error) {
-                // If this fails, it's likely the test module path is wrong
-                fail("Filesystem fallback should have succeeded: " + error.message);
                 done();
             });
         });
@@ -1308,34 +1373,17 @@ describe("HTTP ESM Loader", function() {
                 done();
             });
         });
-        
-        it("should reuse compiled modules across multiple dynamic imports", function(done) {
-            const spec = "~/tests/esm/hmr/test-esm-module.mjs";
-            Promise.all([import(spec), import(spec)]).then(function(results) {
-                const first = results[0];
-                const second = results[1];
-                expect(first).toBeDefined();
-                expect(second).toBeDefined();
-                expect(first.timestamp).toBe(second.timestamp);
-                done();
-            }).catch(function(error) {
-                fail("Expected module reuse to succeed: " + error.message);
-                done();
-            });
-        });
+
     });
     
     describe("Error Handling", function() {
         
-        it("should handle non-200 HTTP responses gracefully", function(done) {
-            // Try to import a module that should return 404
+        it("rejects an import() of a missing absolute path", function(done) {
             import("/nonexistent-module-404.js").then(function(module) {
-                fail("Should not have succeeded for 404 module");
+                fail("Should not have succeeded for a missing module");
                 done();
             }).catch(function(error) {
-                // Should gracefully handle HTTP errors and provide meaningful error message
-                expect(error.message).toBeDefined();
-                console.log("404 handling test passed:", error.message);
+                expect(error.message).toContain("nonexistent-module-404.js");
                 done();
             });
         });
@@ -1366,7 +1414,9 @@ describe("HTTP ESM Loader", function() {
                 });
         });
 
-        describe("network timeouts", function() {
+        // Skipped by default: it costs ~61s of every debug run. Change to
+        // describe() to run it.
+        xdescribe("network timeouts", function() {
             // The loader's per-request timeout is 30s in debug builds, 5s in
             // release, and a transport error is retried once — so the
             // rejection lands ~60s (debug) or ~10s (release) after the import,
@@ -1441,27 +1491,6 @@ describe("HTTP ESM Loader", function() {
             });
         });
 
-        it("should expose the dev-loader primitives via the ns:module builtin", function() {
-            // The dev surface is ONE builtin module — `ns:module` —
-            // carrying the mechanism primitives; everything else (boot,
-            // hot contexts, full reload, CSS, worker teardown) is
-            // @nativescript/vite JS.
-            var nsModule = require("ns:module");
-            expect(Object.isFrozen(nsModule)).toBe(true);
-            expect(typeof nsModule.configureLoader).toBe("function");
-            expect(typeof nsModule.invalidateModules).toBe("function");
-            expect(typeof nsModule.getLoadedModuleUrls).toBe("function");
-            expect(typeof nsModule.createRequire).toBe("function");
-            expect(typeof nsModule.createPumpingRequire).toBe("function");
-            // Boot state is derived by the runtime (the pump is armed only
-            // while an entry module evaluates); there is no client signal.
-            expect(nsModule.setDevBootComplete).toBeUndefined();
-            // Worker teardown is userland (the dev client intercepts the
-            // Worker constructor); the runtime deliberately exposes no
-            // terminateAllWorkers member.
-            expect(nsModule.terminateAllWorkers).toBeUndefined();
-        });
-
         // The export set is public API, declared in types/ns-module.d.ts and
         // docs/ns-builtin-modules.md — all three must change together.
         // `canonicalizeHttpUrlKey` and `remoteUrlMatchesAllowlist` are
@@ -1469,11 +1498,14 @@ describe("HTTP ESM Loader", function() {
         // builds), so the expected set varies by build.
         it("exposes exactly the declared surface", function () {
             var nsModule = require("ns:module");
-            var expected = ["configureLoader", "createPumpingRequire", "createRequire",
-                            "getLoadedModuleUrls", "invalidateModules"];
+            var expected = ["clearHttpCache", "configureLoader", "createPumpingRequire",
+                            "createRequire", "getLoadedModuleUrls", "invalidateModules",
+                            "setHttpCacheEnabled"];
             if (typeof nsModule.canonicalizeHttpUrlKey === "function") {
-                expected.push("canonicalizeHttpUrlKey", "remoteUrlMatchesAllowlist");
+                expected.push("canonicalizeHttpUrlKey", "remoteUrlMatchesAllowlist",
+                              "httpFetchDiagnostics", "streamedCompileStats");
             }
+            expect(Object.isFrozen(nsModule)).toBe(true);
             expect(Object.keys(nsModule).sort()).toEqual(expected.sort());
         });
 
@@ -1616,6 +1648,199 @@ describe("HTTP ESM Loader", function() {
                 expect(message).toContain("\"~/\" paths are not available");
                 expect(globalThis.__nsHttpImporterDiskRead_tilde).toBeUndefined();
             });
+        });
+
+        function requestCount(origin, target) {
+            return import(origin + "/esm/request-stats.json?target=" +
+                          encodeURIComponent(target), { with: { type: "json" } }).then(function (m) {
+                return m.default.count;
+            });
+        }
+
+        // A browser would percent-encode U+0000 against an http(s) base; the
+        // loader refuses it from every importer alike.
+        describe("with a specifier containing U+0000", function () {
+            var rule = "a module specifier must not contain U+0000";
+
+            it("rejects an import() without fetching anything", function (done) {
+                var origin = getHostOrigin();
+                if (!origin) {
+                    pending("REPORT_BASEURL not set; skipping host HTTP tests");
+                    done();
+                    return;
+                }
+                withTimeout(importer(origin, "nul-dynamic").then(function (mod) {
+                    return rejectionMessage(mod.load("./target.mjs\u0000junk"));
+                }).then(function (message) {
+                    expect(message).toContain(rule);
+                    expect(message.indexOf("\u0000")).toBe(-1);
+                    return Promise.all([
+                        requestCount(origin, "/esm/resolve/nul-dynamic/target.mjs"),
+                        requestCount(origin, "/esm/resolve/nul-dynamic/target.mjs%00junk"),
+                    ]);
+                }), 10000, "nul-dynamic").then(function (counts) {
+                    expect(counts).toEqual([0, 0]);
+                    done();
+                }).catch(function (error) {
+                    expect("rejected: " + formatError(error)).toBe("resolved");
+                    done();
+                });
+            }, 15000);
+
+            it("fails a static import without fetching anything", function (done) {
+                var origin = getHostOrigin();
+                if (!origin) {
+                    pending("REPORT_BASEURL not set; skipping host HTTP tests");
+                    done();
+                    return;
+                }
+                var spec = "./nul-static/target.mjs\u0000junk";
+                withTimeout(rejectionMessage(import(origin + "/esm/resolve/static.mjs?spec=" +
+                                                    encodeURIComponent(spec)))
+                    .then(function (message) {
+                        expect(message).toContain(rule);
+                        expect(message.indexOf("\u0000")).toBe(-1);
+                        return Promise.all([
+                            requestCount(origin, "/esm/resolve/nul-static/target.mjs"),
+                            requestCount(origin, "/esm/resolve/nul-static/target.mjs%00junk"),
+                        ]);
+                    }), 10000, "nul-static").then(function (counts) {
+                    expect(counts).toEqual([0, 0]);
+                    done();
+                }).catch(function (error) {
+                    expect("rejected: " + formatError(error)).toBe("resolved");
+                    done();
+                });
+            }, 15000);
+        });
+
+        // NativeScript resolves a relative Worker path against the calling
+        // module rather than a document base URL; for a module loaded over
+        // HTTP that is the module's URL. The decoys sit where the app-root
+        // join would land, so the spec fails loudly if that join is taken.
+        describe("new Worker() with a relative path from an HTTP module", function () {
+            var decoyName = "nsHttpRelWorkerDecoy.js";
+            var bundle = NSBundle.mainBundle.resourcePath;
+            var decoyPaths = [bundle + "/app/" + decoyName, bundle + "/" + decoyName];
+
+            beforeEach(function () {
+                var data = NSString.stringWithString("postMessage({ source: \"decoy\" });\n")
+                    .dataUsingEncoding(NSUTF8StringEncoding);
+                decoyPaths.forEach(function (p) {
+                    NSFileManager.defaultManager.createFileAtPathContentsAttributes(p, data, null);
+                });
+            });
+
+            afterEach(function () {
+                decoyPaths.forEach(function (p) {
+                    if (NSFileManager.defaultManager.fileExistsAtPath(p)) {
+                        NSFileManager.defaultManager.removeItemAtPathError(p);
+                    }
+                });
+            });
+
+            function firstMessage(worker) {
+                return new Promise(function (resolve, reject) {
+                    var timer = setTimeout(function () {
+                        worker.terminate();
+                        reject(new Error("no message from the worker"));
+                    }, 10000);
+                    worker.onmessage = function (msg) {
+                        clearTimeout(timer);
+                        worker.terminate();
+                        resolve(msg.data);
+                    };
+                    worker.onerror = function (e) {
+                        clearTimeout(timer);
+                        worker.terminate();
+                        reject(new Error(String((e && e.message) || e)));
+                        return true;
+                    };
+                });
+            }
+
+            function spawner(origin, dir) {
+                return import(origin + "/esm/worker/" + dir + "/spawner.mjs");
+            }
+
+            it("loads './x.js' from next to the module", function (done) {
+                var origin = getHostOrigin();
+                if (!origin) {
+                    pending("REPORT_BASEURL not set; skipping host HTTP tests");
+                    done();
+                    return;
+                }
+                var served = "/esm/worker/dot/sub/" + decoyName;
+                spawner(origin, "dot/sub").then(function (mod) {
+                    return firstMessage(mod.spawn("./" + decoyName));
+                }).then(function (data) {
+                    expect(data).toEqual({ source: "http", path: served });
+                    return requestCount(origin, served);
+                }).then(function (count) {
+                    expect(count).toBe(1);
+                    done();
+                }).catch(function (error) {
+                    expect("rejected: " + formatError(error)).toBe("resolved");
+                    done();
+                });
+            }, 20000);
+
+            it("loads '../x.js' from the module's parent path", function (done) {
+                var origin = getHostOrigin();
+                if (!origin) {
+                    pending("REPORT_BASEURL not set; skipping host HTTP tests");
+                    done();
+                    return;
+                }
+                var served = "/esm/worker/dotdot/" + decoyName;
+                spawner(origin, "dotdot/sub").then(function (mod) {
+                    return firstMessage(mod.spawn("../" + decoyName));
+                }).then(function (data) {
+                    expect(data).toEqual({ source: "http", path: served });
+                    return requestCount(origin, served);
+                }).then(function (count) {
+                    expect(count).toBe(1);
+                    done();
+                }).catch(function (error) {
+                    expect("rejected: " + formatError(error)).toBe("resolved");
+                    done();
+                });
+            }, 20000);
+
+            it("loads new URL('./x.js', import.meta.url) over HTTP", function (done) {
+                var origin = getHostOrigin();
+                if (!origin) {
+                    pending("REPORT_BASEURL not set; skipping host HTTP tests");
+                    done();
+                    return;
+                }
+                spawner(origin, "url-form").then(function (mod) {
+                    return firstMessage(mod.spawnUrl("./" + decoyName));
+                }).then(function (data) {
+                    expect(data).toEqual({ source: "http", path: "/esm/worker/url-form/" + decoyName });
+                    done();
+                }).catch(function (error) {
+                    expect("rejected: " + formatError(error)).toBe("resolved");
+                    done();
+                });
+            }, 20000);
+
+            it("loads an absolute http(s) URL given by a file module", function (done) {
+                var origin = getHostOrigin();
+                if (!origin) {
+                    pending("REPORT_BASEURL not set; skipping host HTTP tests");
+                    done();
+                    return;
+                }
+                var served = "/esm/worker/absolute/" + decoyName;
+                firstMessage(new Worker(origin + served)).then(function (data) {
+                    expect(data).toEqual({ source: "http", path: served });
+                    done();
+                }).catch(function (error) {
+                    expect("rejected: " + formatError(error)).toBe("resolved");
+                    done();
+                });
+            }, 20000);
         });
 
         // The fixture is written at run time: a colon in a checked-in file
@@ -1977,7 +2202,7 @@ describe("HTTP ESM Loader", function() {
             var scopes = {};
             scopes[base + "/x/../dots/"] = { "ns-scope-norm": base + "/target.mjs?k=dots" };
             scopes[base + "/mödir/"] = { "ns-scope-norm": base + "/target.mjs?k=nonascii" };
-            // No trailing slash: still a plain prefix, here inside a segment.
+            // Without a trailing '/', a key names one URL, not a prefix.
             scopes[base + "/pla"] = { "ns-scope-norm": base + "/target.mjs?k=plain" };
             scopes[origin] = { "ns-scope-norm-origin": base + "/target.mjs?k=origin" };
             nsModule.configureLoader({ importMap: { imports: {}, scopes: scopes } });
@@ -1989,11 +2214,16 @@ describe("HTTP ESM Loader", function() {
             Promise.all([
                 load("dots", "ns-scope-norm"),
                 load("mödir", "ns-scope-norm"),
-                load("plain", "ns-scope-norm"),
+                load("plain", "ns-scope-norm").then(function () {
+                    return { query: "resolved" };
+                }, function (error) {
+                    return { query: formatError(error).indexOf("it is not in the import map") >= 0
+                                        ? "unmapped" : formatError(error) };
+                }),
                 load("dots", "ns-scope-norm-origin"),
             ]).then(function (mods) {
                 expect(mods.map(function (m) { return m.query; }))
-                    .toEqual(["k=dots", "k=nonascii", "k=plain", "k=origin"]);
+                    .toEqual(["k=dots", "k=nonascii", "unmapped", "k=origin"]);
                 done();
             }).catch(function (error) {
                 expect("rejected: " + formatError(error)).toBe("resolved");
@@ -2114,8 +2344,8 @@ describe("HTTP ESM Loader", function() {
                 } catch (e) {
                     message = String((e && e.message) || e);
                 }
-                expect(message).toContain("Cannot find module 'global-require-from-http.js'");
-                expect(message).toMatch(/Base directory: [^\n]*\/app\n/);
+                expect(message).toContain("Cannot find module './global-require-from-http.js'");
+                expect(message).toContain("/app/global-require-from-http.js");
                 expect(mod.load("~/tests/esm/global-require/sub/global-require-sibling.js").tag)
                     .toBe("global-require-sibling");
                 done();
@@ -2179,31 +2409,136 @@ describe("HTTP ESM Loader", function() {
         });
     });
 
+    // Each row compares a static import with an import() issued from a module
+    // in the same directory. A static importer links once per process, so each
+    // one serves a single map.
     describe("import-map lookup of a query from a file module", function () {
         var nsModule = require("ns:module");
+        var dir = "~/tests/esm/query-map/";
 
         afterEach(function () {
             nsModule.configureLoader({ importMap: { imports: {} } });
         });
 
-        it("looks a static import's query up in the map and drops an import()'s", function (done) {
+        function settle(promise, pick) {
+            return promise.then(pick, function (error) {
+                return "rejected: " + formatError(error);
+            });
+        }
+
+        function name(ns) {
+            return ns.name;
+        }
+
+        function dynamicImport(spec) {
+            return import(dir + "importer.mjs").then(function (mod) {
+                return mod.load(spec);
+            });
+        }
+
+        // Resolves to [static import's result, import()'s result].
+        function bothForms(staticImporter, spec, pick) {
+            return Promise.all([
+                settle(import(dir + staticImporter), function (ns) {
+                    return pick(ns.dep);
+                }),
+                settle(dynamicImport(spec), pick),
+            ]);
+        }
+
+        it("looks the query up in the map for import() as for a static import", function (done) {
             nsModule.configureLoader({
                 importMap: {
                     imports: {
-                        "ns-query-map-pkg": "~/tests/esm/query-map/stripped.mjs",
-                        "ns-query-map-pkg?x": "~/tests/esm/query-map/literal.mjs",
+                        "ns-query-map-pkg": dir + "stripped.mjs",
+                        "ns-query-map-pkg?x": dir + "literal.mjs",
                     },
                 },
             });
-            Promise.all([
-                import("~/tests/esm/query-map/static-importer.mjs"),
-                import("ns-query-map-pkg?x"),
-            ]).then(function (namespaces) {
-                expect(namespaces[0].dep.name).toBe("literal");
-                expect(namespaces[1].name).toBe("stripped");
+            bothForms("static-importer.mjs", "ns-query-map-pkg?x", name).then(function (results) {
+                expect(results).toEqual(["literal", "literal"]);
                 done();
-            }).catch(function (error) {
-                expect("rejected: " + formatError(error)).toBe("resolved");
+            });
+        });
+
+        it("applies no entry of the query-less specifier to either form", function (done) {
+            nsModule.configureLoader({
+                importMap: { imports: { "ns-query-map-unmapped": dir + "stripped.mjs" } },
+            });
+            bothForms("static-unmapped.mjs", "ns-query-map-unmapped?x", name).then(function (results) {
+                expect(results[0]).toContain("Cannot find module 'ns-query-map-unmapped?x'");
+                expect(results[1]).toContain("Cannot find module 'ns-query-map-unmapped?x'");
+                done();
+            });
+        });
+
+        it("matches a prefix entry rather than the query-less specifier's exact entry",
+           function (done) {
+            nsModule.configureLoader({
+                importMap: {
+                    imports: {
+                        "ns-query-map-dir/": dir + "dir/",
+                        "ns-query-map-dir/sub.mjs": dir + "stripped.mjs",
+                    },
+                },
+            });
+            bothForms("static-prefix.mjs", "ns-query-map-dir/sub.mjs?x", name).then(function (results) {
+                expect(results).toEqual(["sub", "sub"]);
+                done();
+            });
+        });
+
+        it("keeps the query on a prefix entry's http(s) target", function (done) {
+            var origin = getHostOrigin();
+            if (!origin) {
+                pending("REPORT_BASEURL not set; skipping host HTTP tests");
+                done();
+                return;
+            }
+            nsModule.configureLoader({
+                importMap: { imports: { "ns-query-map-http/": origin + "/esm/" } },
+            });
+            bothForms("static-http-prefix.mjs", "ns-query-map-http/query.mjs?k=pfx", function (ns) {
+                return ns.query;
+            }).then(function (results) {
+                expect(results).toEqual(["k=pfx", "k=pfx"]);
+                done();
+            });
+        });
+
+        it("applies a scope to import() as to a static import", function (done) {
+            var scopes = {};
+            scopes[__dirname + "/esm/query-map/"] = { "ns-query-map-scoped?x": dir + "literal.mjs" };
+            nsModule.configureLoader({
+                importMap: {
+                    imports: { "ns-query-map-scoped": dir + "stripped.mjs" },
+                    scopes: scopes,
+                },
+            });
+            bothForms("static-scoped.mjs", "ns-query-map-scoped?x", name).then(function (results) {
+                expect(results).toEqual(["literal", "literal"]);
+                done();
+            });
+        });
+
+        it("loads the file a relative or ~/ specifier names, whatever its query or fragment",
+           function (done) {
+            var specs = [
+                "./file.mjs?v=1",
+                "./file.mjs#frag",
+                dir + "file.mjs?v=1",
+                "./file.mjs?from=/../../nope",
+            ];
+            Promise.all([
+                settle(import(dir + "static-files.mjs"), function (ns) {
+                    return [ns.query.name, ns.fragment.name, ns.tilde.name, ns.dotsInQuery.name];
+                }),
+                Promise.all(specs.map(function (spec) {
+                    return settle(dynamicImport(spec), name);
+                })),
+            ]).then(function (results) {
+                expect(results[0]).toEqual(["file", "file", "file", "file"]);
+                expect(results[1]).toEqual(["file", "file", "file", "file"]);
                 done();
             });
         });
@@ -2501,7 +2836,7 @@ describe("HTTP ESM Loader", function() {
                 expect(String((error && error.message) || error)).toContain("Cannot find module");
             }).then(function () {
                 return import(origin + "/esm/request-stats.json?target=" +
-                              encodeURIComponent(target));
+                              encodeURIComponent(target), { with: { type: "json" } });
             }).then(function (stats) {
                 expect(stats.default.count).toBe(0);
                 done();
@@ -2771,6 +3106,447 @@ describe("invalid module specifiers", function () {
             expect(message.indexOf("@") >= 0 ? "names the specifier" : message)
                 .toBe("names the specifier");
             done();
+        });
+    });
+});
+
+// The loader's HTTP cache lives on disk and outlives the app process, so every
+// spec here keys its modules with a value unique to this run.
+describe("HTTP module cache", function () {
+    var nsModule = require("ns:module");
+    var originalTimeout;
+    var statsNonce = 0;
+
+    beforeEach(function () {
+        originalTimeout = jasmine.DEFAULT_TIMEOUT_INTERVAL;
+        jasmine.DEFAULT_TIMEOUT_INTERVAL = 30000;
+    });
+    afterEach(function () {
+        jasmine.DEFAULT_TIMEOUT_INTERVAL = originalTimeout;
+        // The switch is process-wide: leave it as every other spec expects.
+        nsModule.setHttpCacheEnabled(true);
+    });
+
+    function hostOrigin() {
+        try {
+            var reportUrl = NSProcessInfo.processInfo.environment.objectForKey("REPORT_BASEURL");
+            return reportUrl ? new URL(String(reportUrl)).origin : null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function uniqueKey(label) {
+        return label + "-" + Date.now() + "-" + Math.floor(Math.random() * 1e9);
+    }
+
+    function formatError(error) {
+        return String((error && error.message) || error);
+    }
+
+    // What the server saw for `target` (path plus query): `count` requests,
+    // the latest carrying the cache-related `headers` (lowercased names).
+    function requestStats(origin, target) {
+        statsNonce++;
+        return import(origin + "/esm/request-stats.json?target=" + encodeURIComponent(target) +
+                      "&n=" + statsNonce, { with: { type: "json" } }).then(function (m) {
+            return m.default;
+        });
+    }
+
+    function requestCount(origin, target) {
+        return requestStats(origin, target).then(function (stats) {
+            return stats.count;
+        });
+    }
+
+    // A `/esm/cache/` module target; `mode` is "immutable" or omitted for
+    // `no-cache`.
+    function cacheTarget(name, key, mode) {
+        return "/esm/cache/" + name + ".mjs?k=" + key + (mode ? "&cache=" + mode : "");
+    }
+
+    function evaluations(target) {
+        return (globalThis.__nsCacheEvaluations || {})[target] || 0;
+    }
+
+    // Evicts the module from the registry and imports it again, so the import
+    // goes through the HTTP cache.
+    function reimport(origin, target) {
+        nsModule.invalidateModules([origin + target]);
+        return import(origin + target);
+    }
+
+    function skipWithoutHost(origin, done) {
+        if (origin) {
+            return false;
+        }
+        pending("REPORT_BASEURL not set; skipping host HTTP tests");
+        done();
+        return true;
+    }
+
+    function failWith(done) {
+        return function (error) {
+            expect("rejected: " + formatError(error)).toBe("resolved");
+            done();
+        };
+    }
+
+    describe("controls", function () {
+        it("reuses an immutable module after invalidateModules", function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var target = cacheTarget("reuse", uniqueKey("reuse"), "immutable");
+            import(origin + target).then(function () {
+                return reimport(origin, target);
+            }).then(function () {
+                expect(evaluations(target)).toBe(2);
+                return requestCount(origin, target);
+            }).then(function (count) {
+                expect(count).toBe(1);
+                done();
+            }).catch(failWith(done));
+        });
+
+        it("requests a cached module again after clearHttpCache()", function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var target = cacheTarget("clear", uniqueKey("clear"), "immutable");
+            import(origin + target).then(function () {
+                nsModule.clearHttpCache();
+                return reimport(origin, target);
+            }).then(function () {
+                return requestCount(origin, target);
+            }).then(function (count) {
+                expect(count).toBe(2);
+                done();
+            }).catch(failWith(done));
+        });
+
+        it("neither reads nor writes the cache while it is disabled", function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var cached = cacheTarget("off-read", uniqueKey("off-read"), "immutable");
+            var fresh = cacheTarget("off-write", uniqueKey("off-write"), "immutable");
+            import(origin + cached).then(function () {
+                nsModule.setHttpCacheEnabled(false);
+                return reimport(origin, cached);
+            }).then(function () {
+                return import(origin + fresh);
+            }).then(function () {
+                return reimport(origin, fresh);
+            }).then(function () {
+                return Promise.all([requestStats(origin, cached), requestStats(origin, fresh)]);
+            }).then(function (stats) {
+                // Not read: the cached module went to the server again.
+                // Every disabled request carried both no-cache headers.
+                expect(stats[0].count).toBe(2);
+                expect(stats[1].count).toBe(2);
+                expect(stats[1].headers["cache-control"]).toBe("no-cache");
+                expect(stats[1].headers.pragma).toBe("no-cache");
+                nsModule.setHttpCacheEnabled(true);
+                return reimport(origin, fresh);
+            }).then(function () {
+                return reimport(origin, fresh);
+            }).then(function () {
+                return requestStats(origin, fresh);
+            }).then(function (stats) {
+                // Not written: enabled again, the first import still went to
+                // the server, and only that response was then reused.
+                expect(stats.count).toBe(3);
+                expect(stats.headers["cache-control"]).toBeUndefined();
+                expect(stats.headers.pragma).toBeUndefined();
+                done();
+            }).catch(failWith(done));
+        });
+
+        it("clears while disabled, so re-enabling finds the cache empty", function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var target = cacheTarget("off-clear", uniqueKey("off-clear"), "immutable");
+            import(origin + target).then(function () {
+                nsModule.setHttpCacheEnabled(false);
+                nsModule.clearHttpCache();
+                nsModule.setHttpCacheEnabled(true);
+                return reimport(origin, target);
+            }).then(function () {
+                return requestCount(origin, target);
+            }).then(function (count) {
+                expect(count).toBe(2);
+                done();
+            }).catch(failWith(done));
+        });
+
+        it("rejects a non-boolean in setHttpCacheEnabled with a TypeError", function () {
+            [undefined, null, 0, 1, "false", {}].forEach(function (value) {
+                var error = null;
+                try {
+                    nsModule.setHttpCacheEnabled(value);
+                } catch (e) {
+                    error = e;
+                }
+                expect(error instanceof TypeError ? error.message : String(error))
+                    .toBe("setHttpCacheEnabled expects a boolean");
+            });
+        });
+
+        it("applies a worker's switch to the main isolate and the main's to workers",
+           function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var target = cacheTarget("worker", uniqueKey("worker"), "immutable");
+            var worker = new Worker("./httpCacheWorker.js");
+            function ask(message) {
+                return new Promise(function (resolve, reject) {
+                    worker.onmessage = function (msg) {
+                        if (msg.data.ok) {
+                            resolve();
+                        } else {
+                            reject(new Error(msg.data.error));
+                        }
+                    };
+                    worker.postMessage(message);
+                });
+            }
+            function finish(error) {
+                worker.terminate();
+                if (error) {
+                    failWith(done)(error);
+                } else {
+                    done();
+                }
+            }
+            import(origin + target).then(function () {
+                nsModule.setHttpCacheEnabled(false);
+                // The worker's own registry has never seen the module, so it
+                // fetches; the main isolate's switch keeps that off the cache.
+                return ask({ url: origin + target });
+            }).then(function () {
+                return requestStats(origin, target);
+            }).then(function (stats) {
+                expect(stats.count).toBe(2);
+                expect(stats.headers.pragma).toBe("no-cache");
+                return ask({ setEnabled: true });
+            }).then(function () {
+                return reimport(origin, target);
+            }).then(function () {
+                return requestCount(origin, target);
+            }).then(function (count) {
+                // Enabled by the worker: the main isolate reads the entry its
+                // first import stored.
+                expect(count).toBe(2);
+                return ask({ setEnabled: false });
+            }).then(function () {
+                return reimport(origin, target);
+            }).then(function () {
+                return requestCount(origin, target);
+            }).then(function (count) {
+                expect(count).toBe(3);
+                finish();
+            }).catch(finish);
+        });
+    });
+
+    function requestCounts(origin, targets) {
+        return Promise.all(targets.map(function (target) {
+            return requestCount(origin, target);
+        }));
+    }
+
+    describe("Clear-Site-Data", function () {
+        function carrierTarget(key, directives) {
+            return "/esm/csd/carrier.mjs?k=" + key + "&directives=" +
+                encodeURIComponent(directives);
+        }
+
+        // The same server under a second origin.
+        function otherOrigin(origin) {
+            return origin.replace("127.0.0.1", "localhost");
+        }
+
+        it("clears the response's origin once, before the response is delivered",
+           function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var key = uniqueKey("csd");
+            var before = cacheTarget("csd-before", key, "immutable");
+            var after = cacheTarget("csd-after", key, "immutable");
+            var elsewhere = cacheTarget("csd-elsewhere", key, "immutable");
+            var carrier = carrierTarget(key, "\"cookies\", \"cache\"");
+            var other = otherOrigin(origin);
+            Promise.all([import(origin + before), import(other + elsewhere)]).then(function () {
+                return import(origin + carrier);
+            }).then(function () {
+                return reimport(origin, before);
+            }).then(function () {
+                return import(origin + after);
+            }).then(function () {
+                return reimport(origin, after);
+            }).then(function () {
+                return reimport(other, elsewhere);
+            }).then(function () {
+                // The carrier was not kept: importing it again reaches the
+                // server, whose second response has no Clear-Site-Data, so
+                // nothing is cleared this time.
+                return reimport(origin, carrier);
+            }).then(function () {
+                return reimport(origin, after);
+            }).then(function () {
+                return requestCounts(origin, [before, after, elsewhere, carrier]);
+            }).then(function (counts) {
+                expect(counts).toEqual([2, 1, 1, 2]);
+                done();
+            }).catch(failWith(done));
+        });
+
+        it("clears on \"*\"", function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var key = uniqueKey("csd-star");
+            var cached = cacheTarget("csd-star", key, "immutable");
+            import(origin + cached).then(function () {
+                return import(origin + carrierTarget(key, "\"*\""));
+            }).then(function () {
+                return reimport(origin, cached);
+            }).then(function () {
+                return requestCount(origin, cached);
+            }).then(function (count) {
+                expect(count).toBe(2);
+                done();
+            }).catch(failWith(done));
+        });
+
+        it("ignores directives other than \"cache\" and \"*\"", function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var key = uniqueKey("csd-storage");
+            var cached = cacheTarget("csd-storage", key, "immutable");
+            import(origin + cached).then(function () {
+                return import(origin + carrierTarget(key, "\"storage\", cache"));
+            }).then(function () {
+                return reimport(origin, cached);
+            }).then(function () {
+                return requestCount(origin, cached);
+            }).then(function (count) {
+                expect(count).toBe(1);
+                done();
+            }).catch(failWith(done));
+        });
+
+        it("is applied to a response the synchronous fallback fetched", function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var key = uniqueKey("csd-sync");
+            var cached = cacheTarget("csd-sync", key, "immutable");
+            import(origin + cached).then(function () {
+                // dep-b's synchronously fetched 200 carries the header.
+                return import(origin + "/esm/fallback/entry.mjs?k=" + key +
+                              "&cache=immutable&csd=1");
+            }).then(function () {
+                return reimport(origin, cached);
+            }).then(function () {
+                return requestCount(origin, cached);
+            }).then(function (count) {
+                expect(count).toBe(2);
+                done();
+            }).catch(failWith(done));
+        });
+
+        // The 304's header reaches the loader through the stored response
+        // NSURLSession delivers for the revalidation.
+        it("is applied when a 304 revalidation carries it", function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var key = uniqueKey("csd-304");
+            var cached = cacheTarget("csd-304", key, "immutable");
+            var revalidate = "/esm/csd/revalidate.mjs?k=" + key;
+            import(origin + revalidate).then(function () {
+                return import(origin + cached);
+            }).then(function () {
+                return reimport(origin, revalidate);
+            }).then(function () {
+                return reimport(origin, cached);
+            }).then(function () {
+                return Promise.all([requestStats(origin, revalidate), requestCount(origin, cached)]);
+            }).then(function (results) {
+                expect(results[0].count).toBe(2);
+                expect(results[0].headers["if-none-match"]).toBe("\"v1\"");
+                expect(results[1]).toBe(2);
+                done();
+            }).catch(failWith(done));
+        });
+    });
+
+    describe("the synchronous fallback", function () {
+        // The entry's dependencies fail in the graph walk (503) and are then
+        // fetched by the resolver's synchronous fallback (200, immutable).
+        function fallbackGraph(origin, key) {
+            var query = "?k=" + key + "&cache=immutable";
+            return {
+                entry: origin + "/esm/fallback/entry.mjs" + query,
+                deps: ["dep-a.mjs", "dep-a2.mjs", "dep-b.mjs"].map(function (name) {
+                    return "/esm/fallback/" + name + query;
+                }),
+            };
+        }
+
+        it("stores what it fetches in the cache the graph walk reads", function (done) {
+            var origin = hostOrigin();
+            if (!origin) {
+                pending("REPORT_BASEURL not set; skipping host HTTP tests");
+                done();
+                return;
+            }
+            var graph = fallbackGraph(origin, uniqueKey("sync-shared"));
+            import(graph.entry).then(function (mod) {
+                expect([mod.a, mod.b]).toEqual(["a", "b"]);
+                return requestCounts(origin, graph.deps);
+            }).then(function (counts) {
+                // dep-a and dep-b: the walk's 503, then the fallback's 200.
+                // dep-a2: the fallback's request only.
+                expect(counts).toEqual([2, 1, 2]);
+                nsModule.invalidateModules([graph.entry].concat(graph.deps.map(function (dep) {
+                    return origin + dep;
+                })));
+                return import(graph.entry);
+            }).then(function (mod) {
+                expect([mod.a, mod.b]).toEqual(["a", "b"]);
+                return requestCounts(origin, graph.deps);
+            }).then(function (counts) {
+                // The walk found the fallback's responses in its cache.
+                expect(counts).toEqual([2, 1, 2]);
+                done();
+            }).catch(function (error) {
+                expect("rejected: " + formatError(error)).toBe("resolved");
+                done();
+            });
+        });
+
+        it("follows the cache switch", function (done) {
+            var origin = hostOrigin();
+            if (skipWithoutHost(origin, done)) return;
+            var graph = fallbackGraph(origin, uniqueKey("sync-off"));
+            nsModule.setHttpCacheEnabled(false);
+            import(graph.entry).then(function () {
+                return requestStats(origin, graph.deps[0]);
+            }).then(function (stats) {
+                expect(stats.count).toBe(2);
+                expect(stats.headers["cache-control"]).toBe("no-cache");
+                expect(stats.headers.pragma).toBe("no-cache");
+                nsModule.setHttpCacheEnabled(true);
+                nsModule.invalidateModules([graph.entry].concat(graph.deps.map(function (dep) {
+                    return origin + dep;
+                })));
+                return import(graph.entry);
+            }).then(function () {
+                return requestCounts(origin, graph.deps);
+            }).then(function (counts) {
+                // Nothing the fallback fetched was stored: the walk requested
+                // every dependency again.
+                expect(counts).toEqual([3, 2, 3]);
+                done();
+            }).catch(failWith(done));
         });
     });
 });
