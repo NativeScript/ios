@@ -996,8 +996,12 @@ Local<FunctionTemplate> MetadataBuilder::GetOrCreateConstructorFunctionTemplateI
 
   if (meta->type() == MetaType::ProtocolType) {
     const ProtocolMeta* protoMeta = static_cast<const ProtocolMeta*>(meta);
-    tns::SetValue(isolate, ctorFunc,
-                  new ObjCProtocolWrapper(objc_getProtocol(meta->name()), protoMeta));
+    Protocol* protocol = objc_getProtocol(meta->name());
+    if (protocol == nil) {
+      SymbolLoader::instance().ensureModule(meta->topLevelModule());
+      protocol = objc_getProtocol(meta->name());
+    }
+    tns::SetValue(isolate, ctorFunc, new ObjCProtocolWrapper(protocol, protoMeta));
     cache->ProtocolCtorFuncs.emplace(meta->name(), new Persistent<v8::Function>(isolate, ctorFunc));
   } else {
     Class klass = objc_getClass(meta->name());

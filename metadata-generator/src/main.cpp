@@ -123,6 +123,9 @@ public:
      }
    }
 
+   std::vector<clang::Module*> reexportOnly =
+       reexportOnlyModules(modules, metasByModules);
+
    // Serialize Meta objects to binary metadata
    if (!cla_outputBinFile.empty()) {
      binary::MetaFile file(
@@ -130,7 +133,7 @@ public:
          10);  // Average number of hash collisions: 10 per bucket
      binary::BinarySerializer serializer(&file);
      serializer.serializeContainer(metasByModules);
-     serializer.serializeModules(reexportOnlyModules(modules, metasByModules));
+     serializer.serializeModules(reexportOnly);
      file.save(cla_outputBinFile);
    }
 
@@ -169,6 +172,11 @@ public:
      }
      std::string docSetPath =
          cla_docSetFile.empty() ? "" : cla_docSetFile.getValue();
+     // Every other output has been written: the declaration-less entries
+     // only give these modules their namespace typings.
+     for (clang::Module* module : reexportOnly) {
+       metasByModules.emplace_back(module, std::vector<Meta::Meta*>());
+     }
      std::map<std::string, std::string> files =
          TypeScript::DefinitionWriter::writeModules(
              metasByModules, _visitor.getMetaFactory().getTypeFactory(),
