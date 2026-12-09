@@ -246,8 +246,9 @@ public:
     InterfaceMeta* base;
 
     // The module of the category that merged each protocol into `protocols`,
-    // for protocols the category adopts. A protocol the @interface itself also
-    // adopts may appear here too.
+    // for protocols the category adopts: the first category of the class's own
+    // top-level module, otherwise the first category. A protocol the
+    // @interface itself also adopts may appear here too.
     std::unordered_map<ProtocolMeta*, clang::Module*> categoryProtocolModules;
 
     virtual void visit(MetaVisitor* visitor) override;

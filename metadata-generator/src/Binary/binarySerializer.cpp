@@ -56,17 +56,8 @@ void binary::BinarySerializer::serializeBase(::Meta::Meta* meta, binary::Meta& b
         flags |= BinaryFlags::IsIosAppExtensionAvailable;
 
     // module
-    clang::Module* topLevelModule = meta->module->getTopLevelModule();
-    std::string topLevelModuleName = topLevelModule->getFullModuleName();
-    MetaFileOffset moduleOffset = this->file->getFromTopLevelModulesTable(topLevelModuleName);
-    if (moduleOffset != 0)
-        binaryMetaStruct._topLevelModule = moduleOffset;
-    else {
-        binary::ModuleMeta moduleMeta{};
-        serializeModule(topLevelModule, moduleMeta);
-        binaryMetaStruct._topLevelModule = moduleMeta.save(this->heapWriter);
-        this->file->registerInTopLevelModulesTable(topLevelModuleName, binaryMetaStruct._topLevelModule);
-    }
+    binaryMetaStruct._topLevelModule =
+        this->topLevelModuleRecord(meta->module->getTopLevelModule());
 
     // introduced in
     binaryMetaStruct._introduced = convertVersion(meta->introducedIn);
@@ -216,6 +207,28 @@ void binary::BinarySerializer::serializeContainer(std::vector<std::pair<clang::M
         }
     }
     this->finish(container);
+}
+
+void binary::BinarySerializer::serializeModules(
+    const std::vector<clang::Module*>& topLevelModules) {
+  for (clang::Module* module : topLevelModules) {
+    this->topLevelModuleRecord(module);
+  }
+}
+
+binary::MetaFileOffset binary::BinarySerializer::topLevelModuleRecord(
+    clang::Module* topLevelModule) {
+  std::string topLevelModuleName = topLevelModule->getFullModuleName();
+  MetaFileOffset moduleOffset =
+      this->file->getFromTopLevelModulesTable(topLevelModuleName);
+  if (moduleOffset != 0) {
+    return moduleOffset;
+  }
+  binary::ModuleMeta moduleMeta{};
+  serializeModule(topLevelModule, moduleMeta);
+  moduleOffset = moduleMeta.save(this->heapWriter);
+  this->file->registerInTopLevelModulesTable(topLevelModuleName, moduleOffset);
+  return moduleOffset;
 }
 
 static llvm::ErrorOr<llvm::SmallString<128>> getFrameworkLib(clang::Module* framework, const std::string& library) {

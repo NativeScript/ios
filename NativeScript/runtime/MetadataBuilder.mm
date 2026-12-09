@@ -509,8 +509,7 @@ Local<Value> MetadataBuilder::ResolveMetaValue(Local<Context> context, const Met
 
   if (meta->type() == MetaType::Function) {
     auto cache = Caches::Get(isolate);
-    std::string funcName = meta->name();
-    auto it = cache->CFunctions.find(funcName);
+    auto it = cache->CFunctions.find(meta);
     if (it != cache->CFunctions.end()) {
       return it->second->Get(isolate);
     }
@@ -539,7 +538,7 @@ Local<Value> MetadataBuilder::ResolveMetaValue(Local<Context> context, const Met
 
     auto uniquePersistent = std::make_unique<Persistent<v8::Function>>(isolate, func);
     uniquePersistent->SetWrapperClassId(Constants::ClassTypes::DataWrapper);
-    cache->CFunctions.emplace(funcName, std::move(uniquePersistent));
+    cache->CFunctions.emplace(meta, std::move(uniquePersistent));
     return func;
   }
 

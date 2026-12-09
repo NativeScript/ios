@@ -1,5 +1,7 @@
 #include "NativeNamespaces.h"
 
+#include <objc/runtime.h>
+
 #include <memory>
 #include <string_view>
 #include <unordered_map>
@@ -168,13 +170,18 @@ const Meta* FindMeta(const Namespace& ns, const std::string& name) {
   });
 }
 
-std::string AbsentMessage(const Namespace& ns, const std::string& name) {
+std::string AbsentMessage(const Namespace& ns, const std::string& name, bool missingSymbol) {
   if (ns.kind == NamespaceKind::kOtherPlatform) {
     return "'" + name + "' from '" + ns.specifier + "' is not available on " +
            std::string(kPlatform);
   }
   if (ns.own == nullptr) {
     return "'" + ns.specifier + "' is not a namespace in this app's metadata";
+  }
+  if (missingSymbol) {
+    return "'" + name + "' from '" + ns.specifier +
+           "' is in this app's metadata but missing at runtime (a newer OS, or a library the "
+           "app doesn't link)";
   }
   if (ArgConverter::GetMeta(name) != nullptr) {
     return "'" + name + "' is not exported by '" + ns.specifier + "'";
@@ -183,17 +190,31 @@ std::string AbsentMessage(const Namespace& ns, const std::string& name) {
          "' is not in this app's metadata (excluded, or unavailable on this target)";
 }
 
-// The value `name` resolves to in `ns`; empty when absent. `memoizable` is
-// false for native variables, whose value is read on every access.
+// The value `name` resolves to in `ns`; empty when absent, with
+// `missingSymbol` set when the namespace exports the name but the process
+// lacks its native symbol. `memoizable` is false for native variables, whose
+// value is read on every access.
 Local<Value> Materialize(Local<Context> context, const Namespace& ns, const std::string& name,
-                         bool& memoizable) {
+                         bool& memoizable, bool* missingSymbol = nullptr) {
   memoizable = false;
+  if (missingSymbol != nullptr) {
+    *missingSymbol = false;
+  }
+  // Metadata lookups compare C strings.
+  if (name.find('\0') != std::string::npos) {
+    return Local<Value>();
+  }
   const Meta* meta = FindMeta(ns, name);
   if (meta == nullptr) {
     return Local<Value>();
   }
   Local<Value> value = MetadataBuilder::ResolveMetaValue(context, meta);
-  if (value.IsEmpty() || (value->IsUndefined() && meta->type() != MetaType::Var)) {
+  // After ResolveMetaValue, which loads the class's framework if it has to.
+  bool classMissing = meta->type() == MetaType::Interface && objc_getClass(meta->name()) == nil;
+  if (value.IsEmpty() || classMissing || (value->IsUndefined() && meta->type() != MetaType::Var)) {
+    if (missingSymbol != nullptr) {
+      *missingSymbol = true;
+    }
     return Local<Value>();
   }
   memoizable = meta->type() != MetaType::Var;
@@ -282,22 +303,28 @@ Intercepted NamespaceGetter(Local<v8::Name> property, const PropertyCallbackInfo
 
 // Both the setter and the definer: V8 routes a define of a new property
 // through the setter interceptor too, so the memoizing define passes both.
+Intercepted Reject(const std::string& name, const char* verb,
+                   const PropertyCallbackInfo<v8::Boolean>& info) {
+  Isolate* isolate = info.GetIsolate();
+  info.GetReturnValue().Set(false);
+  if (info.ShouldThrowOnError()) {
+    const Namespace* ns = NamespaceOf(info.Holder());
+    std::string specifier = ns != nullptr ? ns->specifier : "ns:native";
+    isolate->ThrowException(Exception::TypeError(
+        tns::ToV8String(isolate, std::string("Cannot ") + verb + " '" + name + "' on '" +
+                                     specifier + "': ns:native namespaces are read-only")));
+  }
+  return Intercepted::kYes;
+}
+
 Intercepted RejectWrite(Local<v8::Name> property, const PropertyCallbackInfo<v8::Boolean>& info) {
   Isolate* isolate = info.GetIsolate();
   if (IsMemoizing(Caches::StateFor<NativeNamespaceState>(isolate), NamespaceOf(info.Holder()),
                   property)) {
     return Intercepted::kNo;
   }
-  info.GetReturnValue().Set(false);
-  if (info.ShouldThrowOnError()) {
-    std::string name = property->IsString() ? tns::ToString(isolate, property) : "a symbol";
-    const Namespace* ns = NamespaceOf(info.Holder());
-    std::string specifier = ns != nullptr ? ns->specifier : "ns:native";
-    isolate->ThrowException(Exception::TypeError(
-        tns::ToV8String(isolate, "Cannot define '" + name + "' on '" + specifier +
-                                     "': ns:native namespaces are read-only")));
-  }
-  return Intercepted::kYes;
+  return Reject(property->IsString() ? tns::ToString(isolate, property) : "a symbol", "define",
+                info);
 }
 
 Intercepted NamespaceSetter(Local<v8::Name> property, Local<Value> value,
@@ -308,6 +335,36 @@ Intercepted NamespaceSetter(Local<v8::Name> property, Local<Value> value,
 Intercepted NamespaceDefiner(Local<v8::Name> property, const PropertyDescriptor& desc,
                              const PropertyCallbackInfo<v8::Boolean>& info) {
   return RejectWrite(property, info);
+}
+
+// A member nothing has read yet is no own property, so V8 would report its
+// deletion as done.
+Intercepted NamespaceDeleter(Local<v8::Name> property,
+                             const PropertyCallbackInfo<v8::Boolean>& info) {
+  if (!property->IsString()) {
+    return Intercepted::kNo;
+  }
+  Isolate* isolate = info.GetIsolate();
+  const Namespace* ns = NamespaceOf(info.Holder());
+  if (ns == nullptr) {
+    return Intercepted::kNo;
+  }
+  std::string name = tns::ToString(isolate, property);
+  bool memoizable = false;
+  if (Materialize(isolate->GetCurrentContext(), *ns, name, memoizable).IsEmpty()) {
+    return Intercepted::kNo;
+  }
+  return Reject(name, "delete", info);
+}
+
+Intercepted IndexedSetter(uint32_t index, Local<Value> value,
+                          const PropertyCallbackInfo<v8::Boolean>& info) {
+  return Reject(std::to_string(index), "define", info);
+}
+
+Intercepted IndexedDefiner(uint32_t index, const PropertyDescriptor& desc,
+                           const PropertyCallbackInfo<v8::Boolean>& info) {
+  return Reject(std::to_string(index), "define", info);
 }
 
 // `in` and hasOwnProperty: present exactly when a read finds a value.
@@ -342,11 +399,29 @@ MaybeLocal<Object> GetOrCreateNamespace(Local<Context> context, const Namespace&
   }
 
   if (state->namespaceTemplate.IsEmpty()) {
-    Local<ObjectTemplate> tmpl = ObjectTemplate::New(isolate);
+    Local<v8::FunctionTemplate> constructor = v8::FunctionTemplate::New(isolate);
+    Local<ObjectTemplate> tmpl = constructor->InstanceTemplate();
     tmpl->SetInternalFieldCount(1);
     tmpl->SetHandler(NamedPropertyHandlerConfiguration(
-        NamespaceGetter, NamespaceSetter, NamespaceQuery, nullptr, nullptr, NamespaceDefiner,
-        nullptr, Local<Value>(), PropertyHandlerFlags::kNonMasking));
+        NamespaceGetter, NamespaceSetter, NamespaceQuery, NamespaceDeleter, nullptr,
+        NamespaceDefiner, nullptr, Local<Value>(), PropertyHandlerFlags::kNonMasking));
+    tmpl->SetHandler(IndexedPropertyHandlerConfiguration(
+        nullptr, IndexedSetter, static_cast<IndexedPropertyQueryCallback>(nullptr), nullptr,
+        nullptr, IndexedDefiner, static_cast<IndexedPropertyDescriptorCallback>(nullptr)));
+    // kNonMasking: the interceptor only answers for names the prototype
+    // chain lacks, so the chain must stay Object.prototype.
+    tmpl->SetImmutableProto();
+    // Instances inherit the constructor's `prototype`. V8 makes that a fresh
+    // extensible object, and anything written to it would shadow every
+    // member nothing has read yet, so point it at Object.prototype before
+    // the first instance exists.
+    Local<v8::Function> function;
+    Local<Value> objectPrototype = v8::Object::New(isolate)->GetPrototype();
+    if (!constructor->GetFunction(context).ToLocal(&function) ||
+        function->Set(context, tns::ToV8String(isolate, "prototype"), objectPrototype)
+            .IsNothing()) {
+      return MaybeLocal<Object>();
+    }
     state->namespaceTemplate.Reset(isolate, tmpl);
   }
 
@@ -409,10 +484,12 @@ void Resolve(const FunctionCallbackInfo<Value>& info, bool throwIfAbsent) {
   }
   const Namespace& ns = *GetNamespace(state, parsed.ns);
   bool memoizable = false;
+  bool missingSymbol = false;
   Local<Value> value;
   {
     TryCatch tc(isolate);
-    value = Materialize(isolate->GetCurrentContext(), ns, parsed.symbol, memoizable);
+    value =
+        Materialize(isolate->GetCurrentContext(), ns, parsed.symbol, memoizable, &missingSymbol);
     if (tc.HasCaught()) {
       tc.ReThrow();
       return;
@@ -423,8 +500,8 @@ void Resolve(const FunctionCallbackInfo<Value>& info, bool throwIfAbsent) {
     return;
   }
   if (throwIfAbsent) {
-    isolate->ThrowException(
-        Exception::Error(tns::ToV8String(isolate, AbsentMessage(ns, parsed.symbol))));
+    isolate->ThrowException(Exception::Error(
+        tns::ToV8String(isolate, AbsentMessage(ns, parsed.symbol, missingSymbol))));
   }
 }
 

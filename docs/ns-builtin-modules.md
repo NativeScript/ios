@@ -941,8 +941,7 @@ them.
 
 ### `ns:native`
 
-Native APIs as modules (RFC rfcs#58). **Experimental, iOS-only** until the
-Android runtime implements it.
+Native APIs as modules (RFC rfcs#58). **Experimental.**
 
 `ns:native` is the base module, with three exports:
 
@@ -1001,15 +1000,19 @@ A namespace object is a lazy, read-only view over the runtime's binding cache:
   `ns:native/ios/Foundation` does not export `UIView`. When several of those
   modules declare the same name, the namespace's own module wins.
 - A name the namespace doesn't export, one absent from the running app's
-  metadata, and one whose native symbol the process lacks all read as
-  `undefined`, as an absent global does. So does every name of a namespace
-  the metadata has no module for, and of another platform's namespace.
-- `in` and `hasOwnProperty` report `true` exactly for names that read as a
-  value. The object enumerates nothing: `Object.keys()` lists no members,
+  metadata, and one whose native symbol or class the process lacks all read
+  as `undefined`. So does every name of a namespace the metadata has no module
+  for, and of another platform's namespace.
+- `in` and `hasOwnProperty` report `true` exactly for native names that read
+  as a value. The object enumerates nothing: `Object.keys()` lists no members,
   touched or not.
-- Assigning, defining or deleting a member fails (a `TypeError` in strict
-  code). `Object.freeze()` and `Object.preventExtensions()` throw a
-  `TypeError`: the object stays extensible so members can bind on first read.
+- Its prototype is `Object.prototype`, which can't be replaced. Names it
+  inherits from there (`toString`, `hasOwnProperty`) read as those functions
+  and are `in` the object, but are not own properties.
+- Assigning, defining or deleting a member, touched or not, and assigning or
+  defining an index, fails (a `TypeError` in strict code).
+  `Object.freeze()` and `Object.preventExtensions()` throw a `TypeError`: the
+  object stays extensible so members can bind on first read.
 
 #### As modules
 
@@ -1021,18 +1024,35 @@ exports, so unlowered code fails to link.
 
 `types/ns-native.d.ts` declares `ns:native` with an empty `NativeModules`
 interface; generated declarations add one entry per namespace, which types
-`namespace()`, `resolve()` and `tryResolve()` for literal specifiers.
+`namespace()`, `resolve()` and `tryResolve()` for literal specifiers. Those
+functions type `visionos` and `macos` specifiers as their `ios` entry; the
+generated `ns:native/ios/<Module>` declarations have no alias modules.
 
 *Platform note (iOS):* the generator records each module's re-exports in the
 metadata. With metadata from an earlier generator, which has no such record,
 a namespace whose module the metadata knows exports every name, as the global
-object does.
+object does. A class the metadata lists but the process lacks reads as
+`undefined` here, where the global holds a constructor whose `new` throws.
 
-*Platform note (iOS):* `namespace()` and `resolve()` share the lazy binding
-cache with the global object, so whichever path reaches an entry first
-creates its value. The namespace modules are not registry rows: the module
-resolver serves any `ns:native/` specifier from that one family, so they are
-not listed among the rows below.
+*Platform note (Android):* a namespace is a JVM package, Java and Kotlin
+declarations alike, and exports the classes and interfaces it declares
+directly: never a subpackage, and never a name containing `$`. A nested type
+is `Outer.Inner` in `resolve()`, as many levels deep as it nests. A Kotlin
+companion is the nested name it has in Kotlin source:
+`resolve(".../KotlinClassWithCompanion.Companion")` is the companion object,
+as `KotlinClassWithCompanion.Companion` is. Only types in the static metadata
+resolve, as for the global package objects; a type the device lacks (one from
+a later API level) reads as `undefined` here, where the global's package
+property throws. Android metadata describes JVM types only, so every name of
+an `ns:native/shared/<library>` namespace is absent.
+
+*Platform note:* `namespace()` and `resolve()` share the lazy binding cache
+with the global objects, so whichever path reaches an entry first creates its
+value, along with the extras the global path installs (on Android, an
+interface's `Symbol.hasInstance` and `org.json.JSONObject.from`). The
+namespace modules are not registry rows: the module resolver serves any
+`ns:native/` specifier from that one family, so they are not listed among the
+rows below.
 
 ### `ns:inspector`
 

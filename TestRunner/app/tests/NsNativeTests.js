@@ -127,6 +127,58 @@ describe("ns:native", function () {
         expect(ns.functionWithUChar).toBe(functionWithUChar);
     });
 
+    it("rejects deleting a member nothing has read yet", function () {
+        var ns = nsNative.namespace(FIXTURES);
+        expect(outcome(function () {
+            "use strict";
+            delete ns.functionWithCharPtr;
+        })).toBe("TypeError");
+        expect(delete ns.functionWithFloatPtr).toBe(false);
+        expect(Reflect.deleteProperty(ns, "functionWithShortPtr")).toBe(false);
+        expect(delete ns.TNSNoSuchSymbol).toBe(true);
+        expect(ns.functionWithCharPtr).toBe(functionWithCharPtr);
+        expect(ns.functionWithFloatPtr).toBe(functionWithFloatPtr);
+        expect(ns.functionWithShortPtr).toBe(functionWithShortPtr);
+    });
+
+    it("rejects index writes", function () {
+        var ns = nsNative.namespace(FIXTURES);
+        expect(outcome(function () {
+            "use strict";
+            ns[0] = 1;
+        })).toBe("TypeError");
+        expect(outcome(function () { ns[1] = 1; })).toBe("ok");
+        expect(outcome(function () { Object.defineProperty(ns, "2", { value: 1 }); })).toBe("TypeError");
+        expect(Reflect.defineProperty(ns, 3, { value: 1 })).toBe(false);
+        expect(ns[0]).toBeUndefined();
+        expect(ns[1]).toBeUndefined();
+        expect(0 in ns).toBe(false);
+        expect(Object.getOwnPropertyNames(ns).filter(function (key) { return /^\d+$/.test(key); })).toEqual([]);
+    });
+
+    it("keeps its prototype", function () {
+        var ns = nsNative.namespace(FIXTURES);
+        expect(Object.getPrototypeOf(ns)).toBe(Object.prototype);
+        expect(outcome(function () { Object.setPrototypeOf(ns, { functionWithIntPtr: 1 }); })).toBe("TypeError");
+        expect(Reflect.setPrototypeOf(ns, null)).toBe(false);
+        expect(ns.functionWithIntPtr).toBe(functionWithIntPtr);
+    });
+
+    it("matches a name exactly, embedded NULs included", function () {
+        var ns = nsNative.namespace(FIXTURES);
+        expect(ns["TNSApi\0suffix"]).toBeUndefined();
+        expect("TNSApi\0suffix" in ns).toBe(false);
+        expect(nsNative.tryResolve(FIXTURES + "/TNSApi\0suffix")).toBeUndefined();
+        expect(nsNative.resolve(FIXTURES + "/TNSApi")).toBe(TNSApi);
+    });
+
+    it("reads a class the binary lacks as undefined", function () {
+        var ns = nsNative.namespace(FIXTURES);
+        expect(ns.TNSClassMissingAtRuntime).toBeUndefined();
+        expect("TNSClassMissingAtRuntime" in ns).toBe(false);
+        expect(nsNative.tryResolve(FIXTURES + "/TNSClassMissingAtRuntime")).toBeUndefined();
+    });
+
     it("survives the runtime's generic consumers", function (done) {
         var ns = nsNative.namespace(FIXTURES);
         var util = require("ns:util");
@@ -185,6 +237,12 @@ describe("ns:native", function () {
             expect(function () {
                 nsNative.resolve(FIXTURES + "/TNSNoSuchSymbol");
             }).toThrowError(/TNSNoSuchSymbol.*not in this app's metadata/);
+            expect(function () {
+                nsNative.resolve(FIXTURES + "/TNSFunctionMissingAtRuntime");
+            }).toThrowError(/TNSFunctionMissingAtRuntime.*in this app's metadata but missing at runtime/);
+            expect(function () {
+                nsNative.resolve(FIXTURES + "/TNSClassMissingAtRuntime");
+            }).toThrowError(/TNSClassMissingAtRuntime.*missing at runtime/);
             expect(function () {
                 nsNative.resolve("ns:native/ios/Foundation/UIView");
             }).toThrowError(/'UIView' is not exported by 'ns:native\/ios\/Foundation'/);

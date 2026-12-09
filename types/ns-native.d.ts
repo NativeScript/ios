@@ -11,6 +11,11 @@ declare module "ns:native" {
    */
   interface NativeModules {}
 
+  /** Platform segments the runtime reads as `ios`. */
+  type IosPlatformAlias = "visionos" | "macos";
+
+  // Not `Readonly<NativeModules[M]>`: mapping a namespace creates a type per
+  // export of it.
   /**
    * A lazy, read-only view of one namespace: `ns:native/<platform>/<namespace>`.
    * The same object on every call, and the default export of the namespace's
@@ -19,6 +24,11 @@ declare module "ns:native" {
    * TypeError only for a malformed specifier.
    */
   export function namespace<M extends keyof NativeModules>(specifier: M): NativeModules[M];
+  export function namespace<N extends string>(
+    specifier: `ns:native/${IosPlatformAlias}/${N}`,
+  ): `ns:native/ios/${N}` extends infer M extends keyof NativeModules
+    ? NativeModules[M]
+    : Readonly<Record<string, unknown>>;
   export function namespace(specifier: string): Readonly<Record<string, unknown>>;
 
   /**
@@ -31,7 +41,7 @@ declare module "ns:native" {
    */
   type ResolvedSymbol<S extends string> =
     S extends `ns:native/${infer P}/${infer N}/${infer K}`
-      ? `ns:native/${P}/${N}` extends infer M extends keyof NativeModules
+      ? `ns:native/${P extends IosPlatformAlias ? "ios" : P}/${N}` extends infer M extends keyof NativeModules
         ? K extends keyof NativeModules[M]
           ? NativeModules[M][K]
           : never

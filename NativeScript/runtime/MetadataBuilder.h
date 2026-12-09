@@ -64,10 +64,13 @@ class MetadataBuilder {
       v8::Local<v8::Context> context, v8::Local<v8::Value> getter);
   // The JS value `meta` stands for: its class or protocol constructor, C
   // function, struct constructor, evaluated JS code or the current value of a
-  // native variable. Every caller gets the same object for the same entry,
-  // whether it reached it through the global object, an ns:native namespace
-  // or resolve(). Empty when the entry's native symbol is missing from the
-  // process. Callers check `meta->isAvailable()` first.
+  // native variable. Every binding is cached, so callers get the same object
+  // for the same entry whether they reached it through the global object, an
+  // ns:native namespace or resolve(); a native variable is read again on every
+  // call instead. Empty when a function's or variable's native symbol is
+  // missing from the process; `undefined` when no constructor could be made.
+  // A class constructor is returned even when the class itself is missing.
+  // Callers check `meta->isAvailable()` first.
   static v8::Local<v8::Value> ResolveMetaValue(v8::Local<v8::Context> context,
                                                const Meta* meta);
 
