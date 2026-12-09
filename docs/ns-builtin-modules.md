@@ -941,9 +941,7 @@ them.
 
 ### `ns:native`
 
-Native APIs as modules (RFC rfcs#58). **Experimental, iOS-only** until the
-Android runtime ships it (NativeScript/android#2183); the Android platform notes
-describe that implementation.
+Native APIs as modules (RFC rfcs#58). **Experimental.**
 
 `ns:native` is the base module, with three exports:
 
