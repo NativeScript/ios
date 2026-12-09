@@ -5,14 +5,10 @@ describe("Metadata", function () {
     });
 
     it("Swift objects should be marshalled correctly", function () {
-        expect(global.TNSSwiftLikeFactory).toBeDefined();
         expect(global.TNSSwiftLikeFactory.name).toBe("TNSSwiftLikeFactory");
         const swiftLikeObj = TNSSwiftLikeFactory.create();
         expect(swiftLikeObj.constructor).toBe(global.TNSSwiftLike);
         expect(swiftLikeObj.constructor.name).toBe("_TtC17NativeScriptTests12TNSSwiftLike");
-        var expectedName = NSProcessInfo.processInfo.isOperatingSystemAtLeastVersion({ majorVersion: 13, minorVersion: 4, patchVersion: 0 })
-            ? "_TtC17NativeScriptTests12TNSSwiftLike"
-            : "NativeScriptTests.TNSSwiftLike";
-        expect(NSString.stringWithUTF8String(class_getName(swiftLikeObj.constructor)).toString()).toBe(expectedName);
+        expect(NSString.stringWithUTF8String(class_getName(swiftLikeObj.constructor)).toString()).toBe("_TtC17NativeScriptTests12TNSSwiftLike");
     });
 });

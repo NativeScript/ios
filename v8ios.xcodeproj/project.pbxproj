@@ -2122,7 +2122,7 @@
 				C2DDEB2E229EAB3B00345BFE /* Sources */,
 				C2DDEB2F229EAB3B00345BFE /* Frameworks */,
 				C2DDEB30229EAB3B00345BFE /* Resources */,
-				65A6D684291F63A30074DF31 /* ShellScript */,
+				65A6D684291F63A30074DF31 /* Copy Headers into Framework */,
 			);
 			buildRules = (
 			);
@@ -2357,8 +2357,9 @@
 			shellPath = /bin/sh;
 			shellScript = "exec \"${SRCROOT}/tools/generate-version-header.sh\" --package \"${SRCROOT}/package.json\" --out \"${SRCROOT}/NativeScript/runtime/generated/Version.h\"\n";
 		};
-		65A6D684291F63A30074DF31 /* ShellScript */ = {
+		65A6D684291F63A30074DF31 /* Copy Headers into Framework */ = {
 			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
 			files = (
 			);
@@ -2366,13 +2367,14 @@
 			);
 			inputPaths = (
 			);
+			name = "Copy Headers into Framework";
 			outputFileListPaths = (
 			);
 			outputPaths = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "cd \"${SRCROOT}/NativeScript\"\n\necho 'Copying headers into Framework..'\nfor H in `find . -name \"*.h\" -o -name \"*.hpp\"`;  do\n    echo \"copying ${H} to ${BUILT_PRODUCTS_DIR}/${PUBLIC_HEADERS_FOLDER_PATH}/${H}\"\n    ditto \"${H}\" \"${BUILT_PRODUCTS_DIR}/${PUBLIC_HEADERS_FOLDER_PATH}/${H}\"\ndone\n";
+			shellScript = "exec \"${SRCROOT}/tools/copy-framework-headers.sh\" --src \"${SRCROOT}/NativeScript\" --out \"${BUILT_PRODUCTS_DIR}/${PUBLIC_HEADERS_FOLDER_PATH}\"\n";
 		};
 		7A51E7C02F00000000000001 /* Stage Test Runner Dependencies */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -3836,7 +3838,7 @@
 					"$(SRCROOT)/NativeScript/runtime-common/include",
 					"$(SRCROOT)/NativeScript/runtime-common/src",
 				);
-				IPHONEOS_DEPLOYMENT_TARGET = 13.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				OTHER_CFLAGS = (
 					"-fno-rtti",
 					"-Wall",
@@ -3874,7 +3876,7 @@
 					"$(SRCROOT)/NativeScript/runtime-common/include",
 					"$(SRCROOT)/NativeScript/runtime-common/src",
 				);
-				IPHONEOS_DEPLOYMENT_TARGET = 13.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				OTHER_CFLAGS = (
 					"-fno-rtti",
 					"-Wall",

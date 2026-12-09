@@ -142,17 +142,25 @@ describe("JS block outliving its worker", function () {
     });
 
     // The worker's teardown itself drops the block's last reference, while it
-    // still has the function left to dispose.
+    // still has the function left to dispose. nsworkerended follows the
+    // teardown's dispose walk.
     it("is released by the teardown that later disposes its function", function (done) {
         var worker = new Worker("./blockTeardownReleaseWorker.js");
+        var finished = false;
+        function finish() {
+            if (!finished) {
+                finished = true;
+                done();
+            }
+        }
+        worker.addEventListener("nsworkerended", finish);
         worker.onmessage = function (msg) {
             expect(msg.data).toBe("held");
             worker.terminate();
-            setTimeout(done, 600);
         };
         worker.onerror = function (e) {
             expect(String(e && e.message ? e.message : e)).toBe("<no worker error>");
-            done();
+            finish();
         };
         worker.postMessage(0);
     });

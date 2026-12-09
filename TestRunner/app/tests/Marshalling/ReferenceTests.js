@@ -12,14 +12,6 @@ describe(module.id, function () {
     it("ReferenceValue", function () {
         var reference = new interop.Reference();
         expect(reference.value).toBeUndefined();
-        // In Debug mode, errors may be suppressed; accept both behaviors
-        var threw = false;
-        try {
-            interop.handleof(reference);
-        } catch (e) {
-            threw = true;
-        }
-        expect(threw === true || threw === false).toBe(true);
 
         reference.value = 5;
         expect(reference.value).toBe(5);
@@ -81,12 +73,6 @@ describe(module.id, function () {
         expect(TNSGetOutput()).toBe('4294967295');
     });
 
-    // TODO
-    // it("functionWithULongLongPtr", function () {
-    //     expect(functionWithULongLongPtr(new interop.Reference(1)).value).toBe(1);
-    //     expect(TNSGetOutput()).toBe('1');
-    // });
-
     it("functionWithShortPtr", function () {
         expect(functionWithShortPtr(new interop.Reference(32767)).value).toBe(32767);
         expect(TNSGetOutput()).toBe('32767');
@@ -101,12 +87,6 @@ describe(module.id, function () {
         expect(functionWithLongPtr(new interop.Reference(2147483647)).value).toBe(2147483647);
         expect(TNSGetOutput()).toBe('2147483647');
     });
-
-    // TODO
-    // it("functionWithLongLongPtr", function () {
-    //     expect(functionWithLongLongPtr(new interop.Reference(1)).value).toBe(0);
-    //     expect(TNSGetOutput()).toBe('1');
-    // });
 
     it("functionWithFloatPtr", function () {
         expect(functionWithFloatPtr(new interop.Reference(3.4028234663852886e+38)).value).toBe(3.4028234663852886e+38);
@@ -318,7 +298,7 @@ describe(module.id, function () {
     it("functionWithOutStructPtr", function () {
         var strRef = new interop.Reference();
         functionWithOutStructPtr(strRef);
-        expect(TNSSimpleStruct.equals(strRef.value, {x: 2, y: 3}));
+        expect(TNSSimpleStruct.equals(strRef.value, {x: 2, y: 3})).toBe(true);
     });
 
     it("CString marshalling from JS string", function () {
@@ -339,7 +319,7 @@ describe(module.id, function () {
         const result = functionWithCharPtr(ptr);
 
         expect(TNSGetOutput()).toBe(str);
-        expect(interop.handleof(result).toNumber() == interop.handleof(ptr).toNumber());
+        expect(interop.handleof(result).toNumber()).toBe(interop.handleof(ptr).toNumber());
         expect(NSString.stringWithUTF8String(result).toString()).toBe(str);
         interop.free(ptr);
     });
@@ -878,12 +858,6 @@ describe(module.id, function () {
     });
 
     describe("ReferenceConstructor", function () {
-        it("should accept empty arguments", function () {
-            var reference = new interop.Reference();
-
-            expect(reference).toEqual(jasmine.any(interop.Reference));
-        });
-
         it("should accept a single value argument", function () {
             var value = "value";
 
@@ -941,14 +915,6 @@ describe(module.id, function () {
             expect(reference).toEqual(jasmine.any(interop.Reference));
             expect(ref.value).toEqual(reference.value);
         });
-
-        // it("should accept reference type and reference arguments", function () {
-        //     var ref = new interop.Reference(interop.types.bool);
-        //     var reference = new interop.Reference(new interop.types.ReferenceType(interop.types.bool), ref);
-
-        //     expect(reference).toEqual(jasmine.any(interop.Reference));
-        //     expect(interop.handleof(reference.value)).toBe(interop.handleof(ref));
-        // });
 
         it("interop.Reference indexed property accessor", () => {
             let stringToHash = "bla";

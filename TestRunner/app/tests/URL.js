@@ -9,16 +9,6 @@ describe("URL", function () {
     expect(exceptionCaught).toBe(true);
   });
 
-  it("does not throw on valid URL", function () {
-    var exceptionCaught = false;
-    try {
-      const url = new URL("https://google.com");
-    } catch (e) {
-      exceptionCaught = true;
-    }
-    expect(exceptionCaught).toBe(false);
-  });
-
   it("parses simple urls", function () {
     const url = new URL("https://google.com");
     expect(url.protocol).toBe("https:");

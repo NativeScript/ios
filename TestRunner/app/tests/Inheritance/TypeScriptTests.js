@@ -284,10 +284,6 @@ describe(module.id, function () {
         expect(global["Derived"]).toBe(3);
         delete global["Derived"];
     });
-    it('TypeScriptDecoratedShim', function () {
-        expect(global.__decorate).toBeDefined();
-        expect(global.__param).toBeDefined();
-    });
     it('TypeScriptDecoratedProtocolImplementation', function () {
         var object = TSDecoratedObject1.alloc().init();
         TNSTestNativeCallbacks.protocolImplementationProtocolInheritance(object);

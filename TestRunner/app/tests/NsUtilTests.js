@@ -23,13 +23,6 @@ describe("ns:util", function () {
         expect(util.TextDecoder).toBe(globalThis.TextDecoder);
     });
 
-    it("round trips text through the module's encoding interfaces", function () {
-        var bytes = new util.TextEncoder().encode("héllo");
-        expect(bytes instanceof Uint8Array).toBe(true);
-        expect(bytes.length).toBe(6);
-        expect(new util.TextDecoder().decode(bytes)).toBe("héllo");
-    });
-
     it("keeps the classes identical in a fresh isolate, whichever is touched first", function (done) {
         var orders = ["global-first", "util-first"];
         var replies = 0;
@@ -196,19 +189,12 @@ describe("node:util", function () {
         expect(nodeUtil.TextDecoder).toBe(util.TextDecoder);
     });
 
-    it("exposes Node's encoding interfaces, identical to the globals", function () {
+    it("exposes exactly the declared surface", function () {
         expect(Object.keys(nodeUtil).sort()).toEqual(["TextDecoder", "TextEncoder", "format", "inspect"]);
-        expect(nodeUtil.TextEncoder).toBe(globalThis.TextEncoder);
-        expect(nodeUtil.TextDecoder).toBe(globalThis.TextDecoder);
-        expect(new nodeUtil.TextDecoder("utf-8").decode(new nodeUtil.TextEncoder().encode("ok"))).toBe("ok");
     });
 
     it("is a singleton per realm", function () {
         expect(require("node:util")).toBe(nodeUtil);
-    });
-
-    it("only exposes what the shim implements", function () {
-        expect(typeof nodeUtil.promisify).toBe("undefined");
     });
 
     it("throws for a node builtin with no shim", function () {

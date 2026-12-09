@@ -15,17 +15,6 @@ describe(module.id, function () {
         var actual = TNSGetOutput();
         expect(actual).toBe("127");
     });
-    // it("Exception in callback propagates to caller and doesn't crash app", function () {
-	// 	const jsCallback = TNSPrimitives.extend({
-	// 		methodWithChar: function (x) {
-	// 			throw new Error("Called with " + x);
-	// 		}
-	// 	}).alloc().init();
-
-	// 	// const invocation = () => jsCallback.methodWithChar(NSNumber.numberWithInt(127));
-	// 	const invocation = () => jsCallback.performSelectorWithObject("methodWithChar:", NSNumber.numberWithInt(127));
-    //     expect(invocation).toThrow();
-    // });
     it("DerivedMethodWithChar2", function () {
         var result = TNSPrimitives.extend({
             methodWithChar: function (x) {
@@ -114,26 +103,6 @@ describe(module.id, function () {
         expect(actual).toBe("-2147483648");
     });
 
-    //TODO
-    // it("DerivedMethodWithLongLong1", function() {
-    //     var result = TNSPrimitives.extend({}).alloc().init().methodWithLongLong('9223372036854775807');
-    //     expect(result).toBe(ring() === '9223372036854775807');
-    //     result = functionWithLongLong(result);
-    //     expect(result).toBe(ring() === '9223372036854775807');
-
-    //     var actual = TNSGetOutput();
-    //     expect(actual).toBe("92233720368547758079223372036854775807");
-    // });
-    // it("DerivedMethodWithLongLong2", function() {
-    //     var result = TNSPrimitives.extend({}).alloc().init().methodWithLongLong('-9223372036854775808');
-    //     expect(result).toBe(ring() === '-9223372036854775808');
-    //     result = functionWithLongLong(result);
-    //     expect(result).toBe(ring() === '-9223372036854775808');
-
-    //     var actual = TNSGetOutput();
-    //     expect(actual).toBe("-9223372036854775808-9223372036854775808");
-    // });
-
     it("DerivedMethodWithUChar", function () {
         var result = TNSPrimitives.extend({
             methodWithUChar: function (x) {
@@ -184,44 +153,6 @@ describe(module.id, function () {
         var actual = TNSGetOutput();
         expect(actual).toBe("4294967295");
     });
-
-    // TODO
-    // it("DerivedMethodWithULongLong", function() {
-    //     var result = TNSPrimitives.extend({}).alloc().init().methodWithULongLong('18446744073709551615');
-    //     expect(result).toBe(ring() === '18446744073709551615');
-    //     result = functionWithULongLong(result);
-    //     expect(result).toBe(ring() === '18446744073709551615');
-
-    //     var actual = TNSGetOutput();
-    //     expect(actual).toBe("1844674407370955161518446744073709551615");
-    // });
-
-    // it("DerivedMethodWithFloat1", function () {
-    //     var result = TNSPrimitives.extend({
-    //         methodWithFloat: function (x) {
-    //             expect(TNSPrimitives.prototype.methodWithFloat.apply(this, arguments)).toBe(3.4028234663852886e+38);
-    //             return x;
-    //         }
-    //     }).alloc().init().methodWithFloat(3.40282347e+38);
-    //     expect(result).toBe(3.40282347e+38);
-
-    //     var actual = TNSGetOutput();
-    //     expect(actual).toBe("340282346638528859811704183484516925440.000000000000000000000000000000000000000000000");
-    // });
-
-// TODO: This test passes only on iPhone 5s
-//    it("DerivedMethodWithFloat2", function() {
-//        var result = TNSPrimitives.extend({
-//            methodWithFloat: function(x) {
-//                expect(TNSPrimitives.prototype.methodWithFloat.apply(this, arguments)).toBe(1.1754943508222875e-38);
-//                return x;
-//            }
-//        }).alloc().init().methodWithFloat(1.17549435e-38);
-//        expect(result).toBe(1.17549435e-38);
-//
-//        var actual = TNSGetOutput();
-//        expect(actual).toBe("0.000000000000000000000000000000000000011754944");
-//    });
 
     it("DerivedMethodWithDouble1", function () {
         var result = TNSPrimitives.extend({
