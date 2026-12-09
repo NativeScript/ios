@@ -2,7 +2,6 @@
 #define WorkerInspectorClient_h
 
 #include <CoreFoundation/CoreFoundation.h>
-
 #include <atomic>
 #include <cstdint>
 #include <memory>

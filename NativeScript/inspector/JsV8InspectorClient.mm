@@ -270,10 +270,11 @@ JsV8InspectorClient* JsV8InspectorClient::GetInstance() { return instance_; }
 
 void JsV8InspectorClient::enableInspector(int argc, char** argv) {
   int waitForDebuggerSubscription;
-  notify_register_dispatch(NOTIFICATION("WaitForDebugger"), &waitForDebuggerSubscription,
-                           dispatch_get_main_queue(), ^(int token) {
-                             this->StartDebuggerWait();
-                           });
+  notify_register_dispatch(
+      NOTIFICATION("WaitForDebugger"), &waitForDebuggerSubscription, dispatch_get_main_queue(),
+      ^(int token) {
+        this->StartDebuggerWait();
+      });
 
   int attachRequestSubscription;
   notify_register_dispatch(
@@ -749,7 +750,7 @@ void JsV8InspectorClient::HandleQueued(const InspectorQueue::Item& item) {
       }
       for (auto it = this->pendingJsReplies_.begin(); it != this->pendingJsReplies_.end();) {
         it = it->second.connectionId == item.connectionId ? this->pendingJsReplies_.erase(it)
-                                                          : std::next(it);
+                                                           : std::next(it);
       }
       sessions_->Disconnect(item.connectionId);
       // After the session: a hook that pauses must not hold the app for a
@@ -995,8 +996,8 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
   // which still gets the commands their handlers do not define. The router
   // answers enable and disable itself, so those never reach it.
   bool jsDomain = this->jsDomains_.count(domain) != 0 && arg->IsObject();
-  if (jsDomain &&
-      this->DispatchToJsDomain(connectionId, context, arg.As<Object>(), domain, command)) {
+  if (jsDomain && this->DispatchToJsDomain(connectionId, context, arg.As<Object>(), domain,
+                                           command)) {
     return;
   }
 
@@ -1063,7 +1064,8 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
       if (hasHandler && command == "disable") {
         this->rememberedEnables_[domain].erase(connectionId);
       }
-      auto returnString = GetReturnMessageFromDomainHandlerResult(result, json_message["id"]);
+      auto returnString =
+          GetReturnMessageFromDomainHandlerResult(result, json_message["id"]);
 
       if (returnString.size() > 0) {
         this->pendingJsReplies_.erase(handlerId);
@@ -1764,9 +1766,7 @@ bool JsV8InspectorClient::CallDomainHandlerFunction(Local<Context> context,
       TryCatch messageTc(isolate);
       Local<Value> message;
       if (exception->IsNativeError() &&
-          exception.As<Object>()
-              ->Get(context, tns::ToV8String(isolate, "message"))
-              .ToLocal(&message) &&
+          exception.As<Object>()->Get(context, tns::ToV8String(isolate, "message")).ToLocal(&message) &&
           message->IsString()) {
         thrownMessage = tns::ToString(isolate, message);
       } else if (exception->ToString(context).ToLocal(&message)) {
@@ -1783,8 +1783,8 @@ bool JsV8InspectorClient::CallDomainHandlerFunction(Local<Context> context,
   return success;
 }
 
-std::string JsV8InspectorClient::GetReturnMessageFromDomainHandlerResult(const Local<Value>& result,
-                                                                         const json& requestId) {
+std::string JsV8InspectorClient::GetReturnMessageFromDomainHandlerResult(
+    const Local<Value>& result, const json& requestId) {
   if (result.IsEmpty() ||
       !(result->IsBoolean() || result->IsObject() || result->IsNullOrUndefined())) {
     return "";

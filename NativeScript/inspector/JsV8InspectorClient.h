@@ -14,13 +14,13 @@
 #include <vector>
 
 #include "InspectorQueue.h"
+#include "third_party/json.hpp"
 #include "InspectorSessions.h"
 #include "include/v8-inspector.h"
 #include "ns-v8-tracing-agent-impl.h"
 #include "runtime/IsolateWrapper.h"
 #include "runtime/Runtime.h"
 #include "src/inspector/v8-console-message.h"
-#include "third_party/json.hpp"
 
 namespace v8_inspector {
 
@@ -79,13 +79,11 @@ class JsV8InspectorClient : V8InspectorClient {
   // Fills `enabledBefore` with the frontends that enabled the domain while
   // nothing handled it. False, with `error` set, for a domain V8 or the
   // runtime implements, or one already registered.
-  bool RegisterJsDomain(const std::string& name,
-                        std::vector<uint64_t>& enabledBefore,
+  bool RegisterJsDomain(const std::string& name, std::vector<uint64_t>& enabledBefore,
                         std::string& error);
   // `enabled`: frontends that still have it enabled, for a later
   // registration of the name.
-  void UnregisterJsDomain(const std::string& name,
-                          const std::vector<uint64_t>& enabled);
+  void UnregisterJsDomain(const std::string& name, const std::vector<uint64_t>& enabled);
   std::vector<uint64_t> Connections();
   // Null once the frontend is gone or leaving.
   V8InspectorSession* SessionFor(uint64_t connectionId);
@@ -168,8 +166,7 @@ class JsV8InspectorClient : V8InspectorClient {
   std::map<std::string, std::set<uint64_t>> rememberedEnables_;
   // Whether the JS domain router handled the command.
   bool DispatchToJsDomain(uint64_t connectionId, v8::Local<v8::Context> context,
-                          v8::Local<v8::Object> message,
-                          const std::string& domain,
+                          v8::Local<v8::Object> message, const std::string& domain,
                           const std::string& command);
   void NotifyJsDomainsClosed(uint64_t connectionId);
   int64_t lastJsRequestId_ = 0;

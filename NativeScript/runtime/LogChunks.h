@@ -11,17 +11,17 @@
 namespace tns {
 
 // os_log replaces whatever exceeds its buffer with "<…>". The buffer also holds
-// a few bytes of bookkeeping per argument, which left 996 bytes of text with
-// two arguments on iPadOS 26.7, so stay well below that.
+// a few bytes of bookkeeping per argument, which left 996 bytes of text with two
+// arguments on iPadOS 26.7, so stay well below that.
 constexpr size_t kMaxLogChunkBytes = 900;
 
 // How a chunk connects to the one after it.
 enum class LogChunkBreak { kNone, kJoin, kLine };
 
 // Calls emit with consecutive pieces of message, each at most maxBytes long and
-// never ending inside a UTF-8 sequence. A piece ends at the last line break
-// that fits, so that lines stay intact whenever they can; that line break is
-// dropped, since every piece is logged as a line of its own.
+// never ending inside a UTF-8 sequence. A piece ends at the last line break that
+// fits, so that lines stay intact whenever they can; that line break is dropped,
+// since every piece is logged as a line of its own.
 template <typename Emit>
 void ForEachLogChunk(std::string_view message, size_t maxBytes, Emit&& emit) {
   while (message.size() > maxBytes) {
@@ -31,8 +31,7 @@ void ForEachLogChunk(std::string_view message, size_t maxBytes, Emit&& emit) {
 
     if (end == std::string_view::npos || end == 0) {
       end = maxBytes;
-      while (end > 0 &&
-             (static_cast<unsigned char>(message[end]) & 0xC0) == 0x80) {
+      while (end > 0 && (static_cast<unsigned char>(message[end]) & 0xC0) == 0x80) {
         end--;
       }
       // Not UTF-8 at all: any cut is as good as another.
@@ -65,11 +64,9 @@ constexpr int kNewestLogFormat = 1;
 // decimal ones (messages of several GB).
 constexpr size_t kMaxLogChunkHeaderBytes = 40;
 
-inline std::string_view FormatLogChunkHeader(
-    char (&buffer)[kMaxLogChunkHeaderBytes], uint32_t id, size_t index,
-    size_t count) {
-  int length =
-      snprintf(buffer, sizeof(buffer), "[ns %x %zu/%zu] ", id, index, count);
+inline std::string_view FormatLogChunkHeader(char (&buffer)[kMaxLogChunkHeaderBytes], uint32_t id,
+                                             size_t index, size_t count) {
+  int length = snprintf(buffer, sizeof(buffer), "[ns %x %zu/%zu] ", id, index, count);
   if (length < 0) {
     return {};
   }
@@ -79,8 +76,7 @@ inline std::string_view FormatLogChunkHeader(
 }
 
 inline bool IsLogWhitespace(char c) {
-  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' ||
-         c == '\f';
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
 }
 
 // Calls emit with consecutive slices of text, each at most maxBytes long and
@@ -101,13 +97,11 @@ void ForEachLogSlice(std::string_view text, size_t maxBytes, Emit&& emit) {
 
   while (text.size() > maxBytes) {
     size_t lineBreak = text.rfind('\n', maxBytes);
-    size_t end =
-        lineBreak == std::string_view::npos ? 0 : backOverWhitespace(lineBreak);
+    size_t end = lineBreak == std::string_view::npos ? 0 : backOverWhitespace(lineBreak);
 
     if (end == 0) {
       end = maxBytes;
-      while (end > 0 &&
-             (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) {
+      while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) {
         end--;
       }
       // Not UTF-8 at all: any cut is as good as another.
@@ -129,8 +123,8 @@ void ForEachLogSlice(std::string_view text, size_t maxBytes, Emit&& emit) {
 // Calls emit with the header and text of each piece of prefix + message, split
 // in format 1 as the message with the given id.
 template <typename Emit>
-void ForEachFramedLogChunk(std::string_view prefix, std::string_view message,
-                           uint32_t id, Emit&& emit) {
+void ForEachFramedLogChunk(std::string_view prefix, std::string_view message, uint32_t id,
+                           Emit&& emit) {
   std::string text;
   text.reserve(prefix.size() + message.size());
   text.append(prefix).append(message);

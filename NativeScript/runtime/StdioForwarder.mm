@@ -121,7 +121,8 @@ void StartStdioForwarding() {
     setvbuf(stdout, nullptr, _IOLBF, 0);
 
     // Serial, so that the chunks of a split line stay together.
-    dispatch_queue_t queue = dispatch_queue_create("org.nativescript.stdio", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_t queue =
+        dispatch_queue_create("org.nativescript.stdio", DISPATCH_QUEUE_SERIAL);
     Forward(STDOUT_FILENO, "stdout", queue);
 #if !TARGET_OS_SIMULATOR && !TARGET_OS_MACCATALYST
     // On the simulator and Mac Catalyst NSLog reaches the unified log as well,

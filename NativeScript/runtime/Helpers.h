@@ -447,8 +447,9 @@ bool IsDevNull(int fd);
 // Logs the two parts as one entry.
 static inline void TNS_WriteOsLogEntry(os_log_t log, os_log_type_t type, std::string_view first,
                                        std::string_view second) {
-  os_log_with_type(log, type, "%{public}.*s%{public}.*s", static_cast<int>(first.size()),
-                   first.data(), static_cast<int>(second.size()), second.data());
+  os_log_with_type(log, type, "%{public}.*s%{public}.*s",
+                   static_cast<int>(first.size()), first.data(), static_cast<int>(second.size()),
+                   second.data());
 }
 
 static inline void TNS_WriteToOsLog(std::string_view text, os_log_type_t type = OS_LOG_TYPE_DEFAULT,

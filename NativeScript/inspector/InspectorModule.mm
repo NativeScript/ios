@@ -10,8 +10,8 @@
 #include "Helpers.h"
 #include "JsV8InspectorClient.h"
 #include "include/inspector/Runtime.h"
-#include "third_party/inspector_protocol/crdtp/json.h"
 #include "utils.h"
+#include "third_party/inspector_protocol/crdtp/json.h"
 
 using namespace v8;
 
@@ -189,8 +189,8 @@ void WrapObjectCallback(const FunctionCallbackInfo<Value>& info) {
     return;
   }
   Local<Context> context = isolate->GetCurrentContext();
-  std::string group =
-      info.Length() > 2 && info[2]->IsString() ? tns::ToString(isolate, info[2]) : std::string();
+  std::string group = info.Length() > 2 && info[2]->IsString() ? tns::ToString(isolate, info[2])
+                                                               : std::string();
   bool preview = info.Length() > 3 && info[3]->BooleanValue(isolate);
   std::unique_ptr<protocol::Runtime::API::RemoteObject> remote =
       session->wrapObject(context, info[1], Make8BitStringView(group), preview);
@@ -258,8 +258,8 @@ void AddInspectedObjectCallback(const FunctionCallbackInfo<Value>& info) {
     return;
   }
   if (info.Length() < 2 || !info[1]->IsFunction()) {
-    isolate->ThrowException(
-        Exception::TypeError(tns::ToV8String(isolate, "addInspectedObject expects a function")));
+    isolate->ThrowException(Exception::TypeError(
+        tns::ToV8String(isolate, "addInspectedObject expects a function")));
     return;
   }
   session->addInspectedObject(
@@ -290,14 +290,16 @@ void MonotonicTimeCallback(const FunctionCallbackInfo<Value>& info) {
     mach_timebase_info(&value);
     return value;
   }();
-  double nanoseconds = static_cast<double>(mach_absolute_time()) * timebase.numer / timebase.denom;
+  double nanoseconds =
+      static_cast<double>(mach_absolute_time()) * timebase.numer / timebase.denom;
   info.GetReturnValue().Set(nanoseconds / 1e9);
 }
 
 // Network.TimeSinceEpoch: seconds, fractional.
 void WallTimeCallback(const FunctionCallbackInfo<Value>& info) {
-  info.GetReturnValue().Set(
-      std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count());
+  info.GetReturnValue().Set(std::chrono::duration<double>(
+                                std::chrono::system_clock::now().time_since_epoch())
+                                .count());
 }
 
 void LogErrorCallback(const FunctionCallbackInfo<Value>& info) {
@@ -311,8 +313,7 @@ MaybeLocal<Object> NsInspectorBinding(Local<Context> context) {
   Local<Object> binding = Object::New(isolate);
   bool available = JsV8InspectorClient::ForIsolate(isolate) != nullptr;
   if (!binding
-           ->Set(context, tns::ToV8String(isolate, "available"),
-                 v8::Boolean::New(isolate, available))
+           ->Set(context, tns::ToV8String(isolate, "available"), v8::Boolean::New(isolate, available))
            .FromMaybe(false)) {
     return MaybeLocal<Object>();
   }

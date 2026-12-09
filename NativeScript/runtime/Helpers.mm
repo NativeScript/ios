@@ -410,8 +410,8 @@ void tns::InitializeLogCategoriesFromEnvironment() {
 bool tns::IsDevNull(int fd) {
   struct stat target;
   struct stat devNull;
-  return fstat(fd, &target) == 0 && stat("/dev/null", &devNull) == 0 && S_ISCHR(target.st_mode) &&
-         target.st_rdev == devNull.st_rdev;
+  return fstat(fd, &target) == 0 && stat("/dev/null", &devNull) == 0 &&
+         S_ISCHR(target.st_mode) && target.st_rdev == devNull.st_rdev;
 }
 
 // A console attached to the app would show the headers, so they also need stdout
