@@ -1,4 +1,78 @@
 #!/usr/bin/env bash
+
+function resolve_clang() {
+    # 1) If NS_LD is set and executable, honor it.
+    if [[ -n "$NS_LD" && -x "$NS_LD" ]]; then
+        echo "$NS_LD"
+        return 0
+    fi
+
+    # 2) TOOLCHAIN_DIR (if provided)
+    if [[ -n "$TOOLCHAIN_DIR" && -x "$TOOLCHAIN_DIR/usr/bin/clang" ]]; then
+        echo "$TOOLCHAIN_DIR/usr/bin/clang"
+        return 0
+    fi
+
+    # 3) Xcode's DT_TOOLCHAIN_DIR (provided by xcodebuild)
+    if [[ -n "$DT_TOOLCHAIN_DIR" && -x "$DT_TOOLCHAIN_DIR/usr/bin/clang" ]]; then
+        echo "$DT_TOOLCHAIN_DIR/usr/bin/clang"
+        return 0
+    fi
+
+    # 4) xcrun lookup (most reliable within Xcode build env)
+    local xcrun_clang
+    xcrun_clang=$(xcrun --find clang 2>/dev/null) || true
+    if [[ -n "$xcrun_clang" && -x "$xcrun_clang" ]]; then
+        echo "$xcrun_clang"
+        return 0
+    fi
+
+    # 5) Xcode default toolchain from xcode-select
+    local xcode_path
+    xcode_path=$(xcode-select -p 2>/dev/null) || true
+    if [[ -n "$xcode_path" && -x "$xcode_path/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang" ]]; then
+        echo "$xcode_path/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang"
+        return 0
+    fi
+
+    # 6) System fallback
+    if [[ -x "/usr/bin/clang" ]]; then
+        echo "/usr/bin/clang"
+        return 0
+    fi
+
+    return 1
+}
+
+is_framework_stub_link() {
+    local arg previous_arg=""
+    local dynamiclib=0 adhoc_codesign=0 framework_install_name=0
+
+    for arg in "$@"; do
+        case "$arg" in
+            __TNSMetadata|-Wl,*__TNSMetadata*) return 1 ;;
+            -dynamiclib) dynamiclib=1 ;;
+            -adhoc_codesign) adhoc_codesign=1 ;;
+        esac
+
+        if [[ "$previous_arg" == "-install_name" && "$arg" == @rpath/*.framework/* ]]; then
+            framework_install_name=1
+        fi
+        previous_arg="$arg"
+    done
+
+    (( dynamiclib && adhoc_codesign && framework_install_name ))
+}
+
+# Xcode links framework stubs without the app's build environment.
+if is_framework_stub_link "$@"; then
+    if ! clang_path=$(resolve_clang); then
+        printf '%s\n' 'NSLD: Could not locate clang for the framework stub.' >&2
+        exit 1
+    fi
+    exec "$clang_path" "$@"
+fi
+
 source ./.build_env_vars.sh
 
 function getArch() {
@@ -66,50 +140,6 @@ export OTHER_CFLAGS="$OTHER_CFLAGS -fmodule-map-file=\"$MODULES_DIR/module.modul
 printf "Generating metadata..."
 GEN_METADATA $TARGET_ARCH
 DELETE_SWIFT_MODULES_DIR
-
-function resolve_clang() {
-    # 1) If NS_LD is set and executable, honor it.
-    if [[ -n "$NS_LD" && -x "$NS_LD" ]]; then
-        echo "$NS_LD"
-        return 0
-    fi
-
-    # 2) TOOLCHAIN_DIR (if provided)
-    if [[ -n "$TOOLCHAIN_DIR" && -x "$TOOLCHAIN_DIR/usr/bin/clang" ]]; then
-        echo "$TOOLCHAIN_DIR/usr/bin/clang"
-        return 0
-    fi
-
-    # 3) Xcode's DT_TOOLCHAIN_DIR (provided by xcodebuild)
-    if [[ -n "$DT_TOOLCHAIN_DIR" && -x "$DT_TOOLCHAIN_DIR/usr/bin/clang" ]]; then
-        echo "$DT_TOOLCHAIN_DIR/usr/bin/clang"
-        return 0
-    fi
-
-    # 4) xcrun lookup (most reliable within Xcode build env)
-    local xcrun_clang
-    xcrun_clang=$(xcrun --find clang 2>/dev/null) || true
-    if [[ -n "$xcrun_clang" && -x "$xcrun_clang" ]]; then
-        echo "$xcrun_clang"
-        return 0
-    fi
-
-    # 5) Xcode default toolchain from xcode-select
-    local xcode_path
-    xcode_path=$(xcode-select -p 2>/dev/null) || true
-    if [[ -n "$xcode_path" && -x "$xcode_path/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang" ]]; then
-        echo "$xcode_path/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang"
-        return 0
-    fi
-
-    # 6) System fallback
-    if [[ -x "/usr/bin/clang" ]]; then
-        echo "/usr/bin/clang"
-        return 0
-    fi
-
-    return 1
-}
 
 CLANG_PATH=$(resolve_clang)
 if [[ -z "$CLANG_PATH" ]]; then
