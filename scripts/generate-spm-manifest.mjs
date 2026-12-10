@@ -164,7 +164,8 @@ let package = Package(
     platforms: [
         .iOS(.v15),
         .macCatalyst(.v15),
-        .visionOS(.v1),
+        // XROS_DEPLOYMENT_TARGET of the frameworks; .v2 needs tools-version 6.0.
+        .visionOS("2.0"),
     ],
     products: [
         // iOS family (iphoneos + iphonesimulator + Mac Catalyst). Apps built by
