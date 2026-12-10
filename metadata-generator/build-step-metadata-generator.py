@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import os
+import re
 import shlex
 import subprocess
 import filecmp
@@ -77,7 +78,10 @@ elif effective_platform_name == "-iphoneos":
 
 sdk_version = env("SDK_VERSION") or "13.0"
 llvm_target_triple_suffix = env_or_empty("LLVM_TARGET_TRIPLE_SUFFIX")
-llvm_target_triple_os_version = "ios{}".format(sdk_version)
+# The OS part of the triple ("ios", "xros", "tvos", ...) comes from Xcode's LLVM_TARGET_TRIPLE_OS_VERSION;
+# its version is the deployment target, so the SDK version is substituted.
+llvm_target_triple_os = re.sub(r"[0-9.]+$", "", env_or_empty("LLVM_TARGET_TRIPLE_OS_VERSION")) or "ios"
+llvm_target_triple_os_version = "{}{}".format(llvm_target_triple_os, sdk_version)
 # env("LLVM_TARGET_TRIPLE_OS_VERSION") is the deployment target, so doesn't have all APIs
 # usually it's ios9.0 for NativeScript projects
 llvm_target_triple_vendor = env("LLVM_TARGET_TRIPLE_VENDOR") or "apple"
