@@ -930,6 +930,142 @@ describe(module.id, function () {
             'because NativeClass({ ios: { exposedMethods } }) sets its exposed methods. Remove it.']);
     });
 
+    it('ESClassFailedOptionReadIsCatchable', function () {
+        class ESThrowingStaticObject extends NSObject {
+            static get ObjCExposedMethods() {
+                throw new Error('static read failed');
+            }
+        }
+
+        expect(function () {
+            new ESThrowingStaticObject();
+        }).toThrowError(/static read failed/);
+        // Nothing was registered, so the next use fails the same way
+        expect(NSClassFromString('ESThrowingStaticObject')).toBeNull();
+        expect(function () {
+            NSStringFromClass(ESThrowingStaticObject);
+        }).toThrowError(/static read failed/);
+    });
+
+    it('ESClassUseDuringRegistrationThrows', function () {
+        var nested;
+        class ESReentrantObject extends NSObject {
+            static get ObjCExposedMethods() {
+                try {
+                    NSStringFromClass(ESReentrantObject);
+                } catch (e) {
+                    nested = e;
+                }
+                return {};
+            }
+        }
+
+        var object = new ESReentrantObject();
+        expect(nested instanceof TypeError).toBe(true);
+        expect(nested.message).toMatch(/"ESReentrantObject" was used by code that runs while it is being registered/);
+        // One class, under its own name
+        expect(NSStringFromClass(object.class())).toBe('ESReentrantObject');
+        expect(NSClassFromString('ESReentrantObject1')).toBeNull();
+    });
+
+    it('ESClassWarningHandlerSeesTheRegisteredClass', function () {
+        class ESWarnReentrantObject extends NSObject {
+            static ObjCProtocols = [];
+        }
+        NativeClass(ESWarnReentrantObject);
+
+        var seen = [];
+        var previousWarn = console.warn;
+        console.warn = function () {
+            seen.push(NSStringFromClass(ESWarnReentrantObject));
+        };
+        try {
+            new ESWarnReentrantObject();
+        } finally {
+            console.warn = previousWarn;
+        }
+
+        expect(seen).toEqual(['ESWarnReentrantObject']);
+        expect(NSClassFromString('ESWarnReentrantObject1')).toBeNull();
+    });
+
+    it('ESClassInvalidProtocolThrows', function () {
+        const ESNotAProtocol = NativeClass({ ios: { protocols: [NSObject] } })(
+            class ESNotAProtocolObject extends NSObject {}
+        );
+        expect(function () {
+            new ESNotAProtocol();
+        }).toThrowError(TypeError, /class "ESNotAProtocolObject" lists NSObject among its protocols, which is not an Objective-C protocol/);
+        expect(NSClassFromString('ESNotAProtocolObject')).toBeNull();
+
+        class ESUndefinedProtocolObject extends TNSBaseInterface {
+            static ObjCProtocols = [undefined];
+        }
+        // Every way of first using a class reports it
+        expect(function () {
+            ESUndefinedProtocolObject.alloc();
+        }).toThrowError(TypeError, /lists undefined among its protocols/);
+        expect(function () {
+            ESUndefinedProtocolObject.new();
+        }).toThrowError(TypeError, /lists undefined among its protocols/);
+        expect(function () {
+            return ESUndefinedProtocolObject.baseProperty;
+        }).toThrowError(TypeError, /lists undefined among its protocols/);
+        expect(function () {
+            NSStringFromClass(ESUndefinedProtocolObject);
+        }).toThrowError(TypeError, /lists undefined among its protocols/);
+        expect(NSClassFromString('ESUndefinedProtocolObject')).toBeNull();
+    });
+
+    it('ESClassInvalidExposedMethodThrows', function () {
+        function registering(exposedMethods) {
+            const ESInvalidExposed = NativeClass({ ios: { exposedMethods: exposedMethods } })(
+                class ESInvalidExposedObject extends NSObject {
+                    foo() {}
+                    ['update:'](value) {}
+                }
+            );
+            return function () {
+                new ESInvalidExposed();
+            };
+        }
+
+        expect(registering({ foo: { params: [] } }))
+            .toThrowError(TypeError, /exposed method "foo" of class "ESInvalidExposedObject" has an invalid `returns`/);
+        expect(registering({ 'update:': { returns: interop.types.void, params: [{}] } }))
+            .toThrowError(TypeError, /exposed method "update:" of class "ESInvalidExposedObject" has an invalid `params\[0\]`/);
+        expect(registering({ 'update:': { returns: interop.types.void, params: interop.types.id } }))
+            .toThrowError(TypeError, /has an invalid `params`: expected an array/);
+        expect(NSClassFromString('ESInvalidExposedObject')).toBeNull();
+
+        class ESInvalidStaticExposedObject extends NSObject {
+            static ObjCExposedMethods = { foo: 5 };
+            foo() {}
+        }
+        expect(function () {
+            new ESInvalidStaticExposedObject();
+        }).toThrowError(TypeError, /exposed method "foo" of class "ESInvalidStaticExposedObject" must be an object/);
+
+        expect(function () {
+            NativeClass({ ios: { exposedMethods: [] } })(class ESArrayExposed extends NSObject {});
+        }).toThrowError(TypeError, /`ios.exposedMethods` must map method names/);
+    });
+
+    it('ESClassExposedMethodNamedProto', function () {
+        const ESProtoOption = NativeClass({
+            ios: { exposedMethods: { ['__proto__']: { returns: interop.types.void } } }
+        })(class ESProtoOptionObject extends NSObject {
+            ['__proto__']() {}
+        });
+        class ESProtoStaticObject extends NSObject {
+            static ObjCExposedMethods = { ['__proto__']: { returns: interop.types.void } };
+            ['__proto__']() {}
+        }
+
+        expect(new ESProtoOption().respondsToSelector('__proto__')).toBe(true);
+        expect(new ESProtoStaticObject().respondsToSelector('__proto__')).toBe(true);
+    });
+
     it('ESClassExposedMethods', function () {
         class ESExposedObject extends NSObject {
             static ObjCExposedMethods = {

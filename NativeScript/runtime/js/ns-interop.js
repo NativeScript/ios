@@ -22,6 +22,7 @@ const {
   ArrayIsArray,
   ArrayPrototypeConcat,
   ObjectAssign,
+  ObjectCreate,
   ObjectDefineProperty,
   ObjectFreeze,
   TypeError,
@@ -55,12 +56,13 @@ function applyIosOptions(ios) {
     result.protocols = ArrayPrototypeConcat([], protocols);
   }
   if (exposedMethods !== undefined && exposedMethods !== null) {
-    if (typeof exposedMethods !== "object") {
+    if (typeof exposedMethods !== "object" || ArrayIsArray(exposedMethods)) {
       throw new TypeError(
         "NativeClass: `ios.exposedMethods` must map method names to { returns, params }"
       );
     }
-    result.exposedMethods = ObjectAssign({}, exposedMethods);
+    // Without a prototype, a "__proto__" entry is copied as an own key.
+    result.exposedMethods = ObjectAssign(ObjectCreate(null), exposedMethods);
   }
   return result;
 }

@@ -438,16 +438,159 @@ static std::string ClassNameForMessage(Isolate* isolate, Local<v8::Function> cto
 
 // Every native ES subclass must be decorated with NativeClass, so tooling can find it and the
 // runtime knows it at definition time. An undecorated one still registers, with a warning.
-static void WarnIfNotDecorated(Local<Context> context, Local<v8::Function> ctorFunc) {
+static void WarnIfNotDecorated(Local<Context> context, Local<v8::Function> ctorFunc,
+                               std::vector<std::string>& warnings) {
   Isolate* isolate = v8::Isolate::GetCurrent();
   bool decorated = false;
   if (ctorFunc->HasPrivate(context, NativeClassMark(isolate)).To(&decorated) && decorated) {
     return;
   }
-  WarnToConsole(context, "NativeClass: class \"" + ClassNameForMessage(isolate, ctorFunc) +
-                             "\" extends a native class but is not decorated with NativeClass. "
-                             "Every native subclass must be: add @NativeClass, imported from "
-                             "\"ns:interop\", to its declaration.");
+  warnings.push_back("NativeClass: class \"" + ClassNameForMessage(isolate, ctorFunc) +
+                     "\" extends a native class but is not decorated with NativeClass. "
+                     "Every native subclass must be: add @NativeClass, imported from "
+                     "\"ns:interop\", to its declaration.");
+}
+
+// Set on a constructor while EnsureExtendedClass registers it. Registration runs JS (static
+// getters, accessors on the prototype), and a use of the class from there would otherwise
+// register a second, suffixed class for the same constructor.
+class RegistrationInProgress {
+ public:
+  RegistrationInProgress(Local<Context> context, Local<v8::Function> ctorFunc)
+      : context_(context), ctorFunc_(ctorFunc), key_(Key(v8::Isolate::GetCurrent())) {
+    Isolate* isolate = v8::Isolate::GetCurrent();
+    bool registering = false;
+    if (ctorFunc->HasPrivate(context, key_).To(&registering) && registering) {
+      std::string message = "NativeClass: class \"" + ClassNameForMessage(isolate, ctorFunc) +
+                            "\" was used by code that runs while it is being registered (a "
+                            "static getter, or an accessor on its prototype).";
+      throw NativeScriptException(isolate, Exception::TypeError(tns::ToV8String(isolate, message)),
+                                  message);
+    }
+    ctorFunc->SetPrivate(context, key_, v8::True(isolate)).FromMaybe(false);
+  }
+  ~RegistrationInProgress() { ctorFunc_->DeletePrivate(context_, key_).FromMaybe(false); }
+  RegistrationInProgress(const RegistrationInProgress&) = delete;
+  RegistrationInProgress& operator=(const RegistrationInProgress&) = delete;
+
+ private:
+  static Local<v8::Private> Key(Isolate* isolate) {
+    return v8::Private::ForApi(isolate, tns::ToV8String(isolate, "tns::NativeClassRegistering"));
+  }
+  Local<Context> context_;
+  Local<v8::Function> ctorFunc_;
+  Local<v8::Private> key_;
+};
+
+static NativeScriptException TypeErrorException(Isolate* isolate, const std::string& message) {
+  return NativeScriptException(isolate, Exception::TypeError(tns::ToV8String(isolate, message)),
+                               message);
+}
+
+// The types GetTypeEncodingType accepts: an interop.types type, a class, a protocol, a native
+// object or a pointer type.
+static bool TryGetTypeEncodingType(Isolate* isolate, Local<Value> value,
+                                   BinaryTypeEncodingType* type) {
+  BaseDataWrapper* wrapper = tns::GetValue(isolate, value);
+  if (wrapper == nullptr) {
+    return false;
+  }
+  switch (wrapper->Type()) {
+    case WrapperType::ObjCClass:
+    case WrapperType::ObjCProtocol:
+    case WrapperType::ObjCObject:
+      *type = BinaryTypeEncodingType::IdEncoding;
+      return true;
+    case WrapperType::Primitive:
+      *type = static_cast<PrimitiveDataWrapper*>(wrapper)->TypeEncoding()->type;
+      return true;
+    case WrapperType::PointerType:
+      *type = BinaryTypeEncodingType::PointerEncoding;
+      return true;
+    default:
+      return false;
+  }
+}
+
+static std::string DescribeForMessage(Isolate* isolate, Local<Value> value) {
+  if (value->IsFunction()) {
+    std::string name = tns::ToString(isolate, value.As<v8::Function>()->GetName());
+    return name.empty() ? "an anonymous function" : name;
+  }
+  if (value->IsNullOrUndefined()) {
+    return value->IsNull() ? "null" : "undefined";
+  }
+  return std::string("a value of type ") + tns::ToString(isolate, value->TypeOf(isolate)).c_str();
+}
+
+// What ExposeDynamicMethods would otherwise reject with an abort, as a TypeError naming the class
+// and the entry, before anything is registered with the Objective-C runtime. Reads run JS (getters
+// on the entries), so the caller holds a TryCatch and `false` means one of them threw.
+static bool ValidateIosClassOptions(Local<Context> context, const std::string& className,
+                                    Local<Object> exposedMethods, Local<v8::Array> protocols) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  for (uint32_t i = 0; i < protocols->Length(); i++) {
+    Local<Value> element;
+    if (!protocols->Get(context, i).ToLocal(&element)) {
+      return false;
+    }
+    BaseDataWrapper* wrapper = element->IsFunction() ? tns::GetValue(isolate, element) : nullptr;
+    if (wrapper == nullptr || wrapper->Type() != WrapperType::ObjCProtocol) {
+      throw TypeErrorException(isolate, "NativeClass: class \"" + className + "\" lists " +
+                                            DescribeForMessage(isolate, element) +
+                                            " among its protocols, which is not an "
+                                            "Objective-C protocol.");
+    }
+  }
+
+  Local<v8::Array> names;
+  if (!exposedMethods->GetOwnPropertyNames(context).ToLocal(&names)) {
+    return false;
+  }
+  Local<v8::String> returnsKey = tns::ToV8String(isolate, "returns");
+  Local<v8::String> paramsKey = tns::ToV8String(isolate, "params");
+  const char* typeExpected = ": expected an interop.types type, a class or a protocol.";
+  for (uint32_t i = 0; i < names->Length(); i++) {
+    Local<Value> name;
+    Local<Value> entry;
+    if (!names->Get(context, i).ToLocal(&name) ||
+        !exposedMethods->Get(context, name).ToLocal(&entry)) {
+      return false;
+    }
+    std::string method = "NativeClass: exposed method \"" + tns::ToString(isolate, name) +
+                         "\" of class \"" + className + "\"";
+    if (!entry->IsObject()) {
+      throw TypeErrorException(isolate, method + " must be an object { returns, params }.");
+    }
+    Local<Value> returns;
+    Local<Value> params;
+    if (!entry.As<Object>()->Get(context, returnsKey).ToLocal(&returns) ||
+        !entry.As<Object>()->Get(context, paramsKey).ToLocal(&params)) {
+      return false;
+    }
+    BinaryTypeEncodingType type;
+    if (!TryGetTypeEncodingType(isolate, returns, &type)) {
+      throw TypeErrorException(isolate, method + " has an invalid `returns`" + typeExpected);
+    }
+    if (params->IsNullOrUndefined()) {
+      continue;
+    }
+    if (!params->IsArray()) {
+      throw TypeErrorException(isolate, method + " has an invalid `params`: expected an array.");
+    }
+    Local<v8::Array> paramsArray = params.As<v8::Array>();
+    for (uint32_t p = 0; p < paramsArray->Length(); p++) {
+      Local<Value> param;
+      if (!paramsArray->Get(context, p).ToLocal(&param)) {
+        return false;
+      }
+      if (!TryGetTypeEncodingType(isolate, param, &type)) {
+        throw TypeErrorException(
+            isolate, method + " has an invalid `params[" + std::to_string(p) + "]`" + typeExpected);
+      }
+    }
+  }
+  return true;
 }
 
 struct IosClassOption {
@@ -461,9 +604,12 @@ struct IosClassOption {
 // A class option gathered from this class and every class it extends, base first so a subclass's
 // entries win. Each level contributes its NativeClass option or, without one, its own static: a
 // subclass overriding a method declared by a base still finds its signature. The static is
-// deprecated; the class being registered is warned about its own.
-static Local<Value> CollectIosClassOption(Local<Context> context, Local<v8::Function> ctorFunc,
-                                          const IosClassOption& option, bool isArray) {
+// deprecated; the class being registered is warned about its own. Reads run JS (static getters),
+// so the caller holds a TryCatch and an empty result means one of them threw.
+static MaybeLocal<Object> CollectIosClassOption(Local<Context> context,
+                                                Local<v8::Function> ctorFunc,
+                                                const IosClassOption& option, bool isArray,
+                                                std::vector<std::string>& warnings) {
   Isolate* isolate = v8::Isolate::GetCurrent();
   Local<v8::String> staticName = tns::ToV8String(isolate, option.staticName);
 
@@ -478,30 +624,35 @@ static Local<Value> CollectIosClassOption(Local<Context> context, Local<v8::Func
   for (auto it = levels.rbegin(); it != levels.rend(); ++it) {
     Local<Object> level = *it;
     bool hasOption = level->HasPrivate(context, option.key).FromMaybe(false);
-    bool hasStatic = level->HasOwnProperty(context, staticName).FromMaybe(false);
+    bool hasStatic = false;
+    if (!level->HasOwnProperty(context, staticName).To(&hasStatic)) {
+      return MaybeLocal<Object>();
+    }
 
     if (level == ctorFunc && hasStatic) {
       std::string name = ClassNameForMessage(isolate, ctorFunc);
       std::string ios = std::string("NativeClass({ ios: { ") + option.optionName;
-      WarnToConsole(context, hasOption
-                                 ? "NativeClass: class \"" + name + "\" has a static " +
-                                       option.staticName + ", which is ignored because " + ios +
-                                       " } }) sets its " + option.description + ". Remove it."
-                                 : "NativeClass: class \"" + name + "\" declares its " +
-                                       option.description + " as a static " + option.staticName +
-                                       ", which is deprecated. Pass " + "them as " + ios + ": " +
-                                       option.example + " } }) instead.");
+      warnings.push_back(hasOption ? "NativeClass: class \"" + name + "\" has a static " +
+                                         option.staticName + ", which is ignored because " + ios +
+                                         " } }) sets its " + option.description + ". Remove it."
+                                   : "NativeClass: class \"" + name + "\" declares its " +
+                                         option.description + " as a static " + option.staticName +
+                                         ", which is deprecated. Pass " + "them as " + ios + ": " +
+                                         option.example + " } }) instead.");
     }
 
     Local<Value> value;
     if (hasOption) {
       if (!level->GetPrivate(context, option.key).ToLocal(&value)) {
-        continue;
+        return MaybeLocal<Object>();
       }
-    } else if (!hasStatic || !level->Get(context, staticName).ToLocal(&value)) {
+    } else if (!hasStatic) {
       continue;
+    } else if (!level->Get(context, staticName).ToLocal(&value)) {
+      return MaybeLocal<Object>();
     }
 
+    // Defined, not assigned: a "__proto__" entry stays an own key of the result.
     if (isArray) {
       if (!value->IsArray()) {
         continue;
@@ -509,22 +660,25 @@ static Local<Value> CollectIosClassOption(Local<Context> context, Local<v8::Func
       Local<v8::Array> entries = value.As<v8::Array>();
       for (uint32_t i = 0; i < entries->Length(); i++) {
         Local<Value> entry;
-        if (entries->Get(context, i).ToLocal(&entry)) {
-          result->Set(context, length++, entry).FromMaybe(false);
+        if (!entries->Get(context, i).ToLocal(&entry)) {
+          return MaybeLocal<Object>();
         }
+        result->CreateDataProperty(context, length++, entry).FromMaybe(false);
       }
     } else if (value->IsObject()) {
       Local<v8::Array> names;
       if (!value.As<Object>()->GetOwnPropertyNames(context).ToLocal(&names)) {
-        continue;
+        return MaybeLocal<Object>();
       }
       for (uint32_t i = 0; i < names->Length(); i++) {
         Local<Value> name;
+        Local<v8::String> key;
         Local<Value> entry;
-        if (names->Get(context, i).ToLocal(&name) &&
-            value.As<Object>()->Get(context, name).ToLocal(&entry)) {
-          result->Set(context, name, entry).FromMaybe(false);
+        if (!names->Get(context, i).ToLocal(&name) || !name->ToString(context).ToLocal(&key) ||
+            !value.As<Object>()->Get(context, key).ToLocal(&entry)) {
+          return MaybeLocal<Object>();
         }
+        result->CreateDataProperty(context, key, entry).FromMaybe(false);
       }
     }
   }
@@ -1080,31 +1234,59 @@ Class ClassBuilder::EnsureExtendedClass(Local<Context> context, Local<v8::Functi
                          parentWrapper->Type() == WrapperType::ObjCClass &&
                          static_cast<ObjCClassWrapper*>(parentWrapper)->ESDerivedClass();
 
-  Local<Value> prototypeValue;
-  bool success =
-      ctorFunc->Get(context, tns::ToV8String(isolate, "prototype")).ToLocal(&prototypeValue);
-  tns::Assert(success && !prototypeValue.IsEmpty() && prototypeValue->IsObject(), isolate);
-  Local<Object> implementationObject = prototypeValue.As<Object>();
+  RegistrationInProgress registering(context, ctorFunc);
+  std::string nameForMessage = ClassNameForMessage(isolate, ctorFunc);
 
-  Class nativeBase = class_conformsToProtocol(baseClass, @protocol(TNSDerivedClass))
-                         ? ClassBuilder::FindNativeClass(baseClass)
-                         : baseClass;
-  ThrowIfOverridesInitializer(context, nativeBase, implementationObject,
-                              tns::ToString(isolate, ctorFunc->GetName()));
-  WarnIfNotDecorated(context, ctorFunc);
-
-  // An explicit name survives minification, which mangles the inferred ctor
-  // name and with it any name-based native lookup.
-  // Own property only: an inherited ObjCClassName would make a subclass try to
-  // register under its base's name.
+  // Everything that runs JS or can fail happens before the class pair is registered, so a
+  // failure leaves no Objective-C class behind.
+  std::vector<std::string> warnings;
+  Local<Object> implementationObject;
   std::string className;
-  Local<v8::Name> classNameKey = tns::ToV8String(isolate, "ObjCClassName");
-  bool hasOwnName = false;
-  if (ctorFunc->HasOwnProperty(context, classNameKey.As<v8::String>()).To(&hasOwnName) &&
-      hasOwnName) {
+  Local<Object> exposedMethods;
+  Local<Object> exposedProtocols;
+  {
+    TryCatch tc(isolate);
+    Local<Value> prototypeValue;
+    if (!ctorFunc->Get(context, tns::ToV8String(isolate, "prototype")).ToLocal(&prototypeValue)) {
+      throw NativeScriptException(isolate, tc, "Cannot register class " + nameForMessage);
+    }
+    if (!prototypeValue->IsObject()) {
+      throw TypeErrorException(
+          isolate, "NativeClass: class \"" + nameForMessage + "\" has no prototype object.");
+    }
+    implementationObject = prototypeValue.As<Object>();
+
+    Class nativeBase = class_conformsToProtocol(baseClass, @protocol(TNSDerivedClass))
+                           ? ClassBuilder::FindNativeClass(baseClass)
+                           : baseClass;
+    ThrowIfOverridesInitializer(context, nativeBase, implementationObject,
+                                tns::ToString(isolate, ctorFunc->GetName()));
+    WarnIfNotDecorated(context, ctorFunc, warnings);
+
+    // An explicit name survives minification, which mangles the inferred ctor
+    // name and with it any name-based native lookup.
+    // Own property only: an inherited ObjCClassName would make a subclass try to
+    // register under its base's name.
+    Local<v8::Name> classNameKey = tns::ToV8String(isolate, "ObjCClassName");
+    bool hasOwnName = false;
     Local<Value> explicitName;
-    if (ctorFunc->Get(context, classNameKey).ToLocal(&explicitName) && !explicitName.IsEmpty() &&
-        explicitName->IsString()) {
+    if (!ctorFunc->HasOwnProperty(context, classNameKey.As<v8::String>()).To(&hasOwnName) ||
+        (hasOwnName && !ctorFunc->Get(context, classNameKey).ToLocal(&explicitName)) ||
+        !CollectIosClassOption(context, ctorFunc,
+                               {NativeClassExposedMethods(isolate), "ObjCExposedMethods",
+                                "exposedMethods", "exposed methods", "{ ... }"},
+                               false, warnings)
+             .ToLocal(&exposedMethods) ||
+        !CollectIosClassOption(
+             context, ctorFunc,
+             {NativeClassProtocols(isolate), "ObjCProtocols", "protocols", "protocols", "[...]"},
+             true, warnings)
+             .ToLocal(&exposedProtocols) ||
+        !ValidateIosClassOptions(context, nameForMessage, exposedMethods,
+                                 exposedProtocols.As<v8::Array>())) {
+      throw NativeScriptException(isolate, tc, "Cannot register class " + nameForMessage);
+    }
+    if (!explicitName.IsEmpty() && explicitName->IsString()) {
       className = tns::ToString(isolate, explicitName);
     }
   }
@@ -1123,15 +1305,6 @@ Class ClassBuilder::EnsureExtendedClass(Local<Context> context, Local<v8::Functi
   if (!class_conformsToProtocol(baseClass, @protocol(TNSDerivedClass))) {
     WrapperLifetimeCanary::InstallDeallocHook(extendedClass);
   }
-
-  Local<Value> exposedMethods =
-      CollectIosClassOption(context, ctorFunc,
-                            {NativeClassExposedMethods(isolate), "ObjCExposedMethods",
-                             "exposedMethods", "exposed methods", "{ ... }"},
-                            false);
-  Local<Value> exposedProtocols = CollectIosClassOption(
-      context, ctorFunc,
-      {NativeClassProtocols(isolate), "ObjCProtocols", "protocols", "protocols", "[...]"}, true);
 
   ClassBuilder::ExposeDynamicMethods(context, extendedClass, exposedMethods, exposedProtocols,
                                      implementationObject);
@@ -1158,6 +1331,11 @@ Class ClassBuilder::EnsureExtendedClass(Local<Context> context, Local<v8::Functi
   // inherit the hooks and construct through them.
   if (!parentIsESClass) {
     ClassBuilder::InstallInitializerHooks(isolate, extendedClass);
+  }
+
+  // Last: a console.warn handler that uses the class finds it registered.
+  for (const std::string& warning : warnings) {
+    WarnToConsole(context, warning);
   }
 
   return extendedClass;
@@ -1747,24 +1925,9 @@ std::string ClassBuilder::GetAccessorTypeEncoding(const TypeEncoding* typeEncodi
 }
 
 BinaryTypeEncodingType ClassBuilder::GetTypeEncodingType(Isolate* isolate, Local<Value> value) {
-  if (BaseDataWrapper* wrapper = tns::GetValue(isolate, value)) {
-    if (wrapper->Type() == WrapperType::ObjCClass) {
-      return BinaryTypeEncodingType::IdEncoding;
-    } else if (wrapper->Type() == WrapperType::ObjCProtocol) {
-      return BinaryTypeEncodingType::IdEncoding;
-    } else if (wrapper->Type() == WrapperType::Primitive) {
-      PrimitiveDataWrapper* pdw = static_cast<PrimitiveDataWrapper*>(wrapper);
-      return pdw->TypeEncoding()->type;
-    } else if (wrapper->Type() == WrapperType::ObjCObject) {
-      return BinaryTypeEncodingType::IdEncoding;
-    } else if (wrapper->Type() == WrapperType::PointerType) {
-      return BinaryTypeEncodingType::PointerEncoding;
-    }
-  }
-
-  //  TODO: Unknown encoding type
-  tns::Assert(false, isolate);
-  return BinaryTypeEncodingType::VoidEncoding;
+  BinaryTypeEncodingType type = BinaryTypeEncodingType::VoidEncoding;
+  tns::Assert(TryGetTypeEncodingType(isolate, value, &type), isolate);
+  return type;
 }
 
 void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedClass,

@@ -1037,7 +1037,16 @@ id Interop::ToObject(Local<Context> context, v8::Local<v8::Value> arg) {
       if (arg->IsFunction()) {
         // A plain ES subclass of a native type passed where an `id` is expected - lazily
         // register its derived class and marshal the Objective-C Class object.
-        Class ensured = ClassBuilder::EnsureExtendedClass(context, arg.As<v8::Function>());
+        Class ensured = nil;
+        try {
+          ensured = ClassBuilder::EnsureExtendedClass(context, arg.As<v8::Function>());
+        } catch (NativeScriptException& ex) {
+          // Reported like the adapters' other read failures.
+          TryCatch tc(isolate);
+          ex.ReThrowToV8(isolate);
+          ArgConverter::HandleBoundaryException(context, tc);
+          return [NSNull null];
+        }
         if (ensured != nil) {
           return ensured;
         }
