@@ -954,8 +954,9 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
 
 id Interop::ToObject(Local<Context> context, v8::Local<v8::Value> arg) {
   Isolate* isolate = v8::Isolate::GetCurrent();
-  // Runs inside adapter callbacks invoked by native code, where a C++ throw
-  // cannot propagate; a revoked proxy reads as nil.
+  // Runs inside adapter callbacks invoked by native code, so a revoked proxy
+  // reads as nil. Only a failed lazy class registration throws
+  // (NativeScriptException), and every caller catches it at its boundary.
   Local<Value> original = arg;
   arg = tns::UnwrapProxy(arg);
   Local<Value> source = tns::ProxyReadSource(original, arg);

@@ -285,6 +285,67 @@ describe(module.id, function () {
         }).toThrowError(/defines init\(\), which overrides the initializer init/);
     });
 
+    it('ESClassRegistrationFailureOnStaticAccessThrows', function () {
+        class ESInitOverrideStatic extends TNSDerivedInterface {
+            init() {
+                return super.init();
+            }
+        }
+
+        var overrides = /defines init\(\), which overrides the initializer init/;
+        expect(function () {
+            ESInitOverrideStatic.new();
+        }).toThrowError(overrides);
+        expect(function () {
+            ESInitOverrideStatic.baseMethod();
+        }).toThrowError(overrides);
+        expect(function () {
+            UNUSED(ESInitOverrideStatic.baseProperty);
+        }).toThrowError(overrides);
+        expect(function () {
+            ESInitOverrideStatic.baseProperty = 1;
+        }).toThrowError(overrides);
+        expect(function () {
+            new Proxy(ESInitOverrideStatic, {}).new();
+        }).toThrowError(overrides);
+        // Nothing was registered, so the next access fails the same way
+        expect(function () {
+            ESInitOverrideStatic.new();
+        }).toThrowError(overrides);
+        expect(TNSGetOutput()).toBe('');
+    });
+
+    it('ESClassRegistrationFailureInCollectionReadIsReported', raisesGlobalErrors(function (done) {
+        var uncaught = [];
+        var onError = function (event) {
+            uncaught.push(event.error);
+            event.preventDefault();
+        };
+        global.addEventListener('error', onError);
+        try {
+            class ESInitOverrideArrayElement extends NSObject {
+                init() {
+                    return super.init();
+                }
+            }
+            class ESInitOverrideDictionaryValue extends NSObject {
+                init() {
+                    return super.init();
+                }
+            }
+
+            // Objective-C reads the element: the error is reported and the read answers nil
+            expect(TNSObjCTypes.alloc().init().methodWithNSArrayWrappingDictionary([ESInitOverrideArrayElement])).toBeNull();
+            expect(TNSTestNativeCallbacks.dictionaryValueForKeyKey({ value: ESInitOverrideDictionaryValue }, 'value')).toBeNull();
+            expect(uncaught.length).toBe(2);
+            expect(String(uncaught[0] && uncaught[0].message)).toContain('Class ESInitOverrideArrayElement defines init()');
+            expect(String(uncaught[1] && uncaught[1].message)).toContain('Class ESInitOverrideDictionaryValue defines init()');
+        } finally {
+            global.removeEventListener('error', onError);
+        }
+        done();
+    }));
+
     it('InteropInitializerSymbols', function () {
         expect(typeof interop.initializer.args).toBe('symbol');
         expect(typeof interop.initializer.native).toBe('symbol');
@@ -535,6 +596,20 @@ describe(module.id, function () {
         expect(object.isKindOfClass(ESClassArgObject)).toBe(true);
         expect(object.isMemberOfClass(ESClassArgObject)).toBe(true);
         expect(object.isKindOfClass(NSObject)).toBe(true);
+    });
+
+    it('ESClassStaticCallThroughProxy', function () {
+        class ESProxiedStaticObject extends TNSDerivedInterface {
+        }
+
+        var proxied = new Proxy(ESProxiedStaticObject, {});
+        var object = proxied.new();
+        expect(object instanceof ESProxiedStaticObject).toBe(true);
+        expect(NSStringFromClass(object.class())).toBe('ESProxiedStaticObject');
+
+        expect(function () {
+            NSObject.new.call(new Proxy(class ESNotNative { }, {}));
+        }).toThrowError(TypeError, /Proxy whose target is not a native object/);
     });
 
     function collectWarnings(body) {
