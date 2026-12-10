@@ -54,7 +54,7 @@ declare module "ns:interop" {
        * Protocols the class adopts, added to those it inherits. Replaces the
        * deprecated `static ObjCProtocols`, which is ignored when this is set.
        */
-      protocols?: readonly object[];
+      protocols?: readonly NativeTypeReference[];
       /**
        * Methods to expose to Objective-C with explicit types, for selectors
        * no adopted protocol or base class declares. Replaces the deprecated
@@ -66,12 +66,18 @@ declare module "ns:interop" {
        */
       exposedMethods?: {
         readonly [selector: string]: {
-          readonly returns: Type<any> | object;
-          readonly params?: readonly (Type<any> | object)[];
+          readonly returns: Type<any> | NativeTypeReference;
+          readonly params?: readonly (Type<any> | NativeTypeReference)[];
         };
       };
     };
   }
+
+  /**
+   * A class or protocol as the native typings declare it: both carry a
+   * `prototype`, which an ordinary object literal lacks.
+   */
+  type NativeTypeReference = { readonly prototype: unknown };
 
   export interface NativeClassMembers<O> {
     ios: O extends { readonly ios?: { readonly exposedMethods?: infer M } }
