@@ -4,6 +4,7 @@
 #include "ArgConverter.h"
 #include "ArrayAdapter.h"
 #include "Caches.h"
+#include "ClassBuilder.h"
 #include "Constants.h"
 #include "DictionaryAdapter.h"
 #include "ExtVector.h"
@@ -185,6 +186,45 @@ CFTypeRef Interop::CreateBlock(const uint8_t initialParamIndex, const uint8_t ar
   return CFBridgingRelease(blockPointer);
 }
 
+void Interop::ThrowAsJSError(id exception) {
+  // Preserve the original NSException: build a JS Error carrying its name and
+  // reason, and attach the wrapped native object as `nativeException` (mirrors
+  // the NSError-out path). Throw it via NativeScriptException so the JS catch
+  // handler receives exactly this object.
+  NSException* e = (NSException*)exception;
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  Local<Context> context = isolate->GetCurrentContext();
+
+  NSString* nsName = [e name];
+  NSString* nsReason = [e reason];
+  Local<v8::String> messageV8 = tns::ToV8String(isolate, nsReason ?: (nsName ?: @"NSException"));
+  std::string message = tns::ToString(isolate, messageV8);
+
+  Local<Value> jsErrVal = Exception::Error(messageV8);
+  if (jsErrVal.IsEmpty() || !jsErrVal->IsObject()) {
+    // Fallback: keep the description-only behavior if Error creation fails.
+    throw NativeScriptException(tns::ToString(isolate, [e description]));
+  }
+
+  Local<Object> jsErrObj = jsErrVal.As<Object>();
+  if (nsName != nil) {
+    jsErrObj->Set(context, tns::ToV8String(isolate, "name"), tns::ToV8String(isolate, nsName))
+        .FromMaybe(false);
+  }
+  if (nsReason != nil) {
+    jsErrObj->Set(context, tns::ToV8String(isolate, "message"), tns::ToV8String(isolate, nsReason))
+        .FromMaybe(false);
+  }
+
+  ObjCDataWrapper* wrapper = new ObjCDataWrapper((id)e);
+  Local<Value> nativeWrapper = ArgConverter::CreateJsWrapper(context, wrapper, Local<Object>());
+  tns::DeleteWrapperIfUnused(isolate, nativeWrapper, wrapper);
+  jsErrObj->Set(context, tns::ToV8String(isolate, "nativeException"), nativeWrapper)
+      .FromMaybe(false);
+
+  throw NativeScriptException(isolate, jsErrObj.As<Value>(), message);
+}
+
 Local<Value> Interop::CallFunction(CMethodCall& methodCall) {
   return Interop::CallFunctionInternal(methodCall);
 }
@@ -238,10 +278,11 @@ bool Interop::ReleasesCachedOwnedReturn(bool ownsReturnedObject, OwnedReturnRece
 }
 
 id Interop::CallInitializer(Local<Context> context, const MethodMeta* methodMeta, id target,
-                            Class clazz, V8Args& args) {
+                            Class clazz, V8Args& args, Class superclass) {
   const TypeEncoding* typeEncoding = methodMeta->encodings()->first();
   SEL selector = methodMeta->selector();
-  void* functionPointer = (void*)objc_msgSend;
+  void* functionPointer = superclass != nil ? (void*)objc_msgSendSuper : (void*)objc_msgSend;
+  objc_super sup = {target, superclass};
 
   int initialParameterIndex = 2;
   int argsCount = initialParameterIndex + (int)args.Length();
@@ -250,13 +291,19 @@ id Interop::CallInitializer(Local<Context> context, const MethodMeta* methodMeta
       ParametrizedCall::Get(typeEncoding, initialParameterIndex, argsCount);
   FFICall call(parametrizedCall);
 
-  Interop::SetValue(call.ArgumentBuffer(0), target);
+  if (superclass != nil) {
+    Interop::SetValue(call.ArgumentBuffer(0), &sup);
+  } else {
+    Interop::SetValue(call.ArgumentBuffer(0), target);
+  }
   Interop::SetValue(call.ArgumentBuffer(1), selector);
   try {
     Interop::SetFFIParams(context, typeEncoding, &call, argsCount, initialParameterIndex, args);
   } catch (...) {
     // `target` was allocated for this initializer, which would have consumed it.
-    [target release];
+    if (superclass == nil) {
+      [target release];
+    }
     throw;
   }
 
@@ -771,6 +818,15 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
   } else if (argHelper.isObject() && typeEncoding->type == BinaryTypeEncodingType::ClassEncoding) {
     Local<Object> obj = arg.As<Object>();
     BaseDataWrapper* wrapper = tns::GetValue(isolate, obj);
+    if (wrapper == nullptr && obj->IsFunction()) {
+      // A plain ES subclass of a native type passed where a Class is expected
+      // (e.g. `tableView.registerClassForCellReuseIdentifier(JSClass, ...)`) - lazily
+      // register its derived class first.
+      Class ensured = ClassBuilder::EnsureExtendedClass(context, obj.As<v8::Function>());
+      if (ensured != nil) {
+        wrapper = tns::GetValue(isolate, obj);
+      }
+    }
     tns::Assert(wrapper != nullptr && wrapper->Type() == WrapperType::ObjCClass, isolate);
     ObjCClassWrapper* classWrapper = static_cast<ObjCClassWrapper*>(wrapper);
     Class clazz = classWrapper->Klass();
@@ -962,6 +1018,14 @@ id Interop::ToObject(Local<Context> context, v8::Local<v8::Value> arg) {
       if (releasedReason != tns::ReleasedReason::kNone) {
         tns::ReportReleasedObject(isolate, arg, releasedReason, "collection element", false);
         return [NSNull null];
+      }
+      if (arg->IsFunction()) {
+        // A plain ES subclass of a native type passed where an `id` is expected - lazily
+        // register its derived class and marshal the Objective-C Class object.
+        Class ensured = ClassBuilder::EnsureExtendedClass(context, arg.As<v8::Function>());
+        if (ensured != nil) {
+          return ensured;
+        }
       }
       DictionaryAdapter* adapter = [[DictionaryAdapter alloc] initWithJSObject:source.As<Object>()
                                                                        isolate:isolate];
@@ -1388,6 +1452,16 @@ Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* type
     ObjectManager::Register(context, func);
 
     return func;
+  }
+
+  if (typeEncoding->type == BinaryTypeEncodingType::IncompleteArrayEncoding) {
+    // Only parameters have this type (`const id objects[]`), and the C array's length is
+    // another parameter, so the array goes over as a bare pointer to its first element.
+    uint8_t* result = call->GetResult<uint8_t*>();
+    if (result == nullptr) {
+      return Null(isolate);
+    }
+    return Pointer::NewInstance(context, result);
   }
 
   if (typeEncoding->type == BinaryTypeEncodingType::PointerEncoding) {
@@ -1934,7 +2008,7 @@ Local<Value> Interop::CallFunctionInternal(MethodCall& methodCall) {
 
       if (methodCall.callSuper_) {
         sup.receiver = methodCall.target_;
-        sup.super_class = class_getSuperclass(object_getClass(methodCall.target_));
+        sup.super_class = ClassBuilder::FindNativeClass(object_getClass(methodCall.target_));
         Interop::SetValue(call.ArgumentBuffer(0), &sup);
       } else {
         Interop::SetValue(call.ArgumentBuffer(0), methodCall.target_);
@@ -1992,42 +2066,7 @@ Local<Value> Interop::CallFunctionInternal(MethodCall& methodCall) {
     if (isolate == nullptr || !v8::Locker::IsLocked(isolate)) {
       @throw;
     }
-
-    // Preserve the original NSException: build a JS Error carrying its name and
-    // reason, and attach the wrapped native object as `nativeException` (mirrors
-    // the NSError-out path below). Throw it via NativeScriptException so the JS
-    // catch handler receives exactly this object.
-    Local<Context> context = isolate->GetCurrentContext();
-
-    NSString* nsName = [e name];
-    NSString* nsReason = [e reason];
-    Local<v8::String> messageV8 = tns::ToV8String(isolate, nsReason ?: (nsName ?: @"NSException"));
-    std::string message = tns::ToString(isolate, messageV8);
-
-    Local<Value> jsErrVal = Exception::Error(messageV8);
-    if (jsErrVal.IsEmpty() || !jsErrVal->IsObject()) {
-      // Fallback: keep the description-only behavior if Error creation fails.
-      throw NativeScriptException(tns::ToString(isolate, [e description]));
-    }
-
-    Local<Object> jsErrObj = jsErrVal.As<Object>();
-    if (nsName != nil) {
-      jsErrObj->Set(context, tns::ToV8String(isolate, "name"), tns::ToV8String(isolate, nsName))
-          .FromMaybe(false);
-    }
-    if (nsReason != nil) {
-      jsErrObj
-          ->Set(context, tns::ToV8String(isolate, "message"), tns::ToV8String(isolate, nsReason))
-          .FromMaybe(false);
-    }
-
-    ObjCDataWrapper* wrapper = new ObjCDataWrapper((id)e);
-    Local<Value> nativeWrapper = ArgConverter::CreateJsWrapper(context, wrapper, Local<Object>());
-    tns::DeleteWrapperIfUnused(isolate, nativeWrapper, wrapper);
-    jsErrObj->Set(context, tns::ToV8String(isolate, "nativeException"), nativeWrapper)
-        .FromMaybe(false);
-
-    throw NativeScriptException(isolate, jsErrObj.As<Value>(), message);
+    Interop::ThrowAsJSError(e);
   }
 
   if (errorRef != nullptr) {

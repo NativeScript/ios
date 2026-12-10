@@ -1,9 +1,13 @@
 #ifndef ClassBuilder_h
 #define ClassBuilder_h
 
+#include <string>
+#include <vector>
+
 #include "Common.h"
 #include "IsolateWrapper.h"
 #include "Metadata.h"
+#include "WrapperLifetimeCanary.h"
 
 namespace tns {
 
@@ -40,7 +44,10 @@ class ClassBuilder {
   static std::string GetAccessorTypeEncoding(const TypeEncoding* typeEncoding,
                                              int argsCount,
                                              const char* fallback);
-  // `klass` or its nearest superclass not defined from JS.
+  // `klass` or its nearest superclass not defined from JS: the superclass of
+  // the rootmost JS-defined class in its chain. A JS `super.method()` reaching
+  // a native method dispatches here, as every JS-defined class in between
+  // would call back into JS and recurse.
   static Class FindNativeClass(Class klass);
   // Whether instances of `klass` run a -retain/-release pair that protects
   // and unprotects their wrapper in `isolate`: one this isolate installed, on
@@ -51,6 +58,63 @@ class ClassBuilder {
   // Whether `klass`, not one of its superclasses, implements `selector`.
   static bool ImplementsItself(Class klass, SEL selector);
 
+  // Defines `registerNativeClass(ctor)` on the ns:interop binding, used by
+  // NativeClass({ eager: true }). No-ops on worker isolates, whose class names
+  // are isolate-suffixed and so cannot answer name-based native lookups.
+  static void RegisterNativeClassFunction(v8::Local<v8::Context> context,
+                                          v8::Local<v8::Object> binding);
+
+  // Lazily registers an Objective-C subclass for a plain ES
+  // `class X extends Base {}` constructor function, registering a JS-defined
+  // Base first so the Objective-C hierarchy mirrors the JS one. Returns the
+  // registered class, or nil when ctorFunc is not part of a native inheritance
+  // chain. Idempotent: subsequent calls return the cached class from the ctor's
+  // ObjCClassWrapper.
+  static Class EnsureExtendedClass(v8::Local<v8::Context> context,
+                                   v8::Local<v8::Function> ctorFunc);
+
+  // Resolves the Objective-C class that should be instantiated for a construct
+  // call, honoring `new.target` so that plain ES subclasses of native classes
+  // get their own registered class. Sets *esDerived when that class is one, so
+  // the construct path need not look new.target up again.
+  static Class ResolveConstructedClass(v8::Local<v8::Context> context,
+                                       v8::Local<v8::Value> newTarget,
+                                       Class fallback,
+                                       bool* esDerived = nullptr);
+
+  // False for constructors the runtime builds from templates (native classes,
+  // `.extend()`), which have no script and so can never be ES classes. Lets hot
+  // paths skip the wrapper lookup on a function, which is a private-symbol
+  // read.
+  static bool MayBeESClass(v8::Local<v8::Value> function);
+
+  // The native end of super(...) for an ES class. Binds info.This() to the
+  // object being initialized before the initializer runs, so overrides the
+  // initializer calls see the instance under construction:
+  // - inside an initializer hook (Objective-C started the construction), the
+  //   object already exists and the initializer the caller sent runs unless
+  //   the constructor names another in [interop.initializer.args];
+  // - when adopting an object first seen after an initializer that has no
+  //   hook, the object is bound as is and no initializer runs;
+  // - otherwise (`new X(...)`), klass is allocated and initialized with the
+  //   initializer [interop.initializer.args] names, or `init`.
+  // `thisKind`: the canary handlers info.This() was built with, as for
+  // ArgConverter::ConstructObject.
+  static void ConstructESObject(v8::Local<v8::Context> context,
+                                const v8::FunctionCallbackInfo<v8::Value>& info,
+                                Class klass, CanaryKind thisKind);
+
+  // Runs the ES constructor for an instance of an ES class that reaches JS
+  // without having been constructed, i.e. one initialized through an
+  // initializer the metadata does not list and so has no hook. Returns false
+  // when target is not such an instance.
+  static bool TryAdoptNativeInstance(v8::Local<v8::Context> context, id target,
+                                     v8::Local<v8::Value>& result);
+
+  // Defines `initializer` ({ args, native }) on the ns:interop binding.
+  static void RegisterInitializerSymbols(v8::Local<v8::Context> context,
+                                         v8::Local<v8::Object> interop);
+
  private:
   static std::atomic<unsigned long long> classNameCounter_;
 
@@ -60,6 +124,9 @@ class ClassBuilder {
   static void ExtendedClassConstructorCallback(
       const v8::FunctionCallbackInfo<v8::Value>& info);
 
+  static void SwizzleRetainRelease(v8::Isolate* isolate, Class extendedClass);
+  static void InstallInitializerHooks(v8::Isolate* isolate,
+                                      Class extendedClass);
   static void ExposeDynamicMethods(v8::Local<v8::Context> context,
                                    Class extendedClass,
                                    v8::Local<v8::Value> exposedMethods,

@@ -13,7 +13,10 @@ function check(name, actual, expected) {
     }
 }
 Object.keys(nsInterop).forEach(function (name) {
-    if (name !== "types") {
+    if (name === "NativeClass") {
+        // A global of its own, not a member of the global interop.
+        check(name, NativeClass, nsInterop[name]);
+    } else if (name !== "types") {
         check(name, interop[name], nsInterop[name]);
     }
 });

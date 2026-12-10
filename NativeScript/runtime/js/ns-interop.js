@@ -1,7 +1,8 @@
 "use strict";
 
-// The `ns:interop` builtin module: native memory and C values, the part of
-// interop every platform shares. See docs/ns-builtin-modules.md.
+// The `ns:interop` builtin module: native memory and C values, and the
+// native-subclass contract (NativeClass, initializer), the part of interop
+// every platform shares. See docs/ns-builtin-modules.md.
 
 const {
   Pointer,
@@ -13,8 +14,115 @@ const {
   handleof,
   stringFromCString,
   types,
+  initializer,
+  registerNativeClass,
+  markNativeClass,
 } = binding;
-const { ObjectFreeze } = primordials;
+const {
+  ArrayIsArray,
+  ArrayPrototypeConcat,
+  ObjectAssign,
+  ObjectDefineProperty,
+  ObjectFreeze,
+  TypeError,
+} = primordials;
+
+function defineStatic(target, key, value) {
+  ObjectDefineProperty(target, key, {
+    value,
+    writable: true,
+    configurable: true,
+    enumerable: false,
+  });
+}
+
+// The runtime keeps these out of reach of the class body. They take precedence
+// over the deprecated `static ObjCProtocols` / `static ObjCExposedMethods`.
+function applyIosOptions(ios) {
+  const result = { protocols: undefined, exposedMethods: undefined };
+  if (ios === undefined || ios === null) {
+    return result;
+  }
+  if (typeof ios !== "object") {
+    throw new TypeError("NativeClass: `ios` must be an object of iOS options");
+  }
+  const { protocols, exposedMethods } = ios;
+  if (protocols !== undefined && protocols !== null) {
+    if (!ArrayIsArray(protocols)) {
+      throw new TypeError("NativeClass: `ios.protocols` must be an array of protocols");
+    }
+    // Copies: editing the caller's objects afterwards does not change the class.
+    result.protocols = ArrayPrototypeConcat([], protocols);
+  }
+  if (exposedMethods !== undefined && exposedMethods !== null) {
+    if (typeof exposedMethods !== "object") {
+      throw new TypeError(
+        "NativeClass: `ios.exposedMethods` must map method names to { returns, params }"
+      );
+    }
+    result.exposedMethods = ObjectAssign({}, exposedMethods);
+  }
+  return result;
+}
+
+function applyNativeClass(target, context, options) {
+  if (typeof target !== "function") {
+    throw new TypeError("NativeClass decorates a class");
+  }
+  if (options.id !== undefined && typeof options.id !== "string") {
+    throw new TypeError("NativeClass: `id` must be a string");
+  }
+  if (options.protocols !== undefined || options.exposedMethods !== undefined) {
+    throw new TypeError(
+      "NativeClass: protocols and exposedMethods are iOS options; pass them as " +
+        "{ ios: { protocols, exposedMethods } }"
+    );
+  }
+  if (options.name !== undefined) {
+    if (typeof options.name !== "string" || options.name === "") {
+      throw new TypeError("NativeClass: `name` must be a non-empty string");
+    }
+    // Read back, as an own property, when the class registers. Survives
+    // minifiers, which mangle the inferred constructor name and with it every
+    // name-based native lookup.
+    defineStatic(target, "ObjCClassName", options.name);
+  }
+  const ios = applyIosOptions(options.ios);
+  markNativeClass(target, ios.protocols, ios.exposedMethods);
+
+  if (options.eager) {
+    // Standard decorators run before static field initializers, so a class
+    // whose protocols/exposedMethods come from `static` fields would be
+    // registered without them. addInitializer defers to after the class is
+    // fully defined. Legacy decorators and plain calls already run late.
+    if (context && typeof context.addInitializer === "function") {
+      context.addInitializer(function () {
+        registerNativeClass(this);
+      });
+    } else {
+      registerNativeClass(target);
+    }
+  }
+
+  return target;
+}
+
+// Usable three ways, and the shapes are indistinguishable at the call site:
+// `@NativeClass` / `@NativeClass({...})` under either decorator proposal, and
+// the plain call `NativeClass(class X {})`. A standard (TC39) decorator is
+// handed (value, context); a legacy one and a plain call just the class.
+function NativeClass(arg, maybeContext) {
+  if (typeof arg === "function") {
+    return applyNativeClass(arg, maybeContext, {});
+  }
+  if (arg !== undefined && arg !== null && typeof arg !== "object") {
+    throw new TypeError("NativeClass takes a class or an options object");
+  }
+  const options = arg || {};
+  return function (target, context) {
+    return applyNativeClass(target, context, options);
+  };
+}
 
 exports.Pointer = Pointer;
 exports.Reference = Reference;
@@ -25,4 +133,6 @@ exports.free = free;
 exports.handleof = handleof;
 exports.stringFromCString = stringFromCString;
 exports.types = ObjectFreeze(types);
+exports.initializer = initializer;
+exports.NativeClass = NativeClass;
 ObjectFreeze(exports);
