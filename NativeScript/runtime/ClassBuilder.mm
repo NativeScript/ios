@@ -2,6 +2,7 @@
 #include <Foundation/Foundation.h>
 #include <objc/message.h>
 #include <algorithm>
+#include <functional>
 #include <numeric>
 #include <set>
 #include <sstream>
@@ -1945,7 +1946,22 @@ void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedCl
     bool own = false;
     return !inheritsJsClass || (implementationObject->HasOwnProperty(context, key).To(&own) && own);
   };
+  // What a subclass of a JS-defined class must install itself although it only inherits the JS
+  // method: a selector it exposes, or a method of a protocol it adds, that no superclass
+  // implements. Only a JS function: a native prototype's method would call back into this
+  // selector.
+  Class superclass = class_getSuperclass(extendedClass);
+  auto inheritedImplementation = [&](Local<v8::Name> key, SEL selector) -> Local<v8::Function> {
+    Local<Value> method;
+    if (class_respondsToSelector(superclass, selector) ||
+        !implementationObject->Get(context, key).ToLocal(&method) || !method->IsFunction() ||
+        method.As<v8::Function>()->ScriptId() == UnboundScript::kNoScriptId) {
+      return Local<v8::Function>();
+    }
+    return method.As<v8::Function>();
+  };
   std::vector<const ProtocolMeta*> protocols;
+  std::vector<const ProtocolMeta*> addedProtocols;
   if (!exposedProtocols.IsEmpty() && exposedProtocols->IsArray()) {
     Local<v8::Array> protocolsArray = exposedProtocols.As<v8::Array>();
     for (uint32_t i = 0; i < protocolsArray->Length(); i++) {
@@ -1964,6 +1980,10 @@ void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedCl
       }
 
       protocols.push_back(protoWrapper->ProtoMeta());
+      if (inheritsJsClass && proto != nil && protoWrapper->ProtoMeta() != nullptr &&
+          !class_conformsToProtocol(superclass, proto)) {
+        addedProtocols.push_back(protoWrapper->ProtoMeta());
+      }
     }
   }
 
@@ -1978,17 +1998,26 @@ void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedCl
       bool success = methodNames->Get(context, i).ToLocal(&methodName);
       tns::Assert(success, isolate);
 
-      if (!methodName->IsName() || !isOwnMember(methodName.As<v8::Name>())) {
+      if (!methodName->IsName()) {
         continue;
+      }
+
+      Local<Value> method;
+      if (isOwnMember(methodName.As<v8::Name>())) {
+        success = implementationObject->Get(context, methodName).ToLocal(&method);
+        tns::Assert(success, isolate);
+      } else {
+        std::string inheritedName = tns::ToString(isolate, methodName);
+        method = inheritedImplementation(methodName.As<v8::Name>(),
+                                         sel_registerName(inheritedName.c_str()));
+        if (method.IsEmpty()) {
+          continue;
+        }
       }
 
       Local<Value> methodSignature;
       success = exposedMethods.As<Object>()->Get(context, methodName).ToLocal(&methodSignature);
       tns::Assert(success && methodSignature->IsObject(), isolate);
-
-      Local<Value> method;
-      success = implementationObject->Get(context, methodName).ToLocal(&method);
-      tns::Assert(success, isolate);
 
       if (method.IsEmpty() || !method->IsFunction()) {
         Log(@"No implementation found for exposed method \"%s\"",
@@ -2072,6 +2101,23 @@ void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedCl
   }
 
   const BaseClassMeta* extendedClassMeta = static_cast<const BaseClassMeta*>(m);
+
+  auto installMetaMethod = [&](const MethodMeta* methodMeta, Local<Value> method) {
+    std::shared_ptr<Persistent<Value>> poCallback =
+        std::make_shared<Persistent<Value>>(isolate, method);
+    const TypeEncoding* typeEncoding = methodMeta->encodings()->first();
+    uint8_t argsCount = methodMeta->encodings()->count - 1;
+    SEL selector = methodMeta->selector();
+    MethodCallbackWrapper* userData = new MethodCallbackWrapper(
+        isolate, poCallback, 2, argsCount, typeEncoding,
+        ArgConverter::ReturnOwnership(selector, methodMeta),
+        Interop::ConsumedObjectArgumentIndex(selector, typeEncoding, argsCount));
+    IMP methodBody =
+        Interop::CreateMethod(2, argsCount, typeEncoding, ArgConverter::MethodCallback, userData);
+    std::string typeInfo = GetTypeEncoding(typeEncoding, argsCount);
+    class_replaceMethod(extendedClass, selector,
+                        WrapperLifetimeCanary::WrapDealloc(selector, methodBody), typeInfo.c_str());
+  };
 
   Local<v8::Array> propertyNames;
 
@@ -2182,24 +2228,41 @@ void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedCl
       nativeCalled.push_back(methodName);
     }
 
-    for (int j = 0; j < methodMetas.size(); j++) {
-      const MethodMeta* methodMeta = methodMetas[j];
-      std::shared_ptr<Persistent<Value>> poCallback =
-          std::make_shared<Persistent<Value>>(isolate, method);
-      const TypeEncoding* typeEncoding = methodMeta->encodings()->first();
-      uint8_t argsCount = methodMeta->encodings()->count - 1;
-      SEL selector = methodMeta->selector();
-      MethodCallbackWrapper* userData = new MethodCallbackWrapper(
-          isolate, poCallback, 2, argsCount, typeEncoding,
-          ArgConverter::ReturnOwnership(selector, methodMeta),
-          Interop::ConsumedObjectArgumentIndex(selector, typeEncoding, argsCount));
-      IMP methodBody =
-          Interop::CreateMethod(2, argsCount, typeEncoding, ArgConverter::MethodCallback, userData);
-      std::string typeInfo = GetTypeEncoding(typeEncoding, argsCount);
-      class_replaceMethod(extendedClass, selector,
-                          WrapperLifetimeCanary::WrapDealloc(selector, methodBody),
-                          typeInfo.c_str());
+    for (const MethodMeta* methodMeta : methodMetas) {
+      installMetaMethod(methodMeta, method);
     }
+  }
+
+  // Methods of a protocol this class adds that only a JS-defined base implements, as an
+  // ordinary method its native superclass never exposed.
+  std::set<const ProtocolMeta*> visitedProtocols;
+  std::function<void(const ProtocolMeta*)> installInherited = [&](const ProtocolMeta* meta) {
+    if (!visitedProtocols.insert(meta).second) {
+      return;
+    }
+    for (auto it = meta->instanceMethods->begin(); it != meta->instanceMethods->end(); it++) {
+      const MethodMeta* methodMeta = (*it).valuePtr();
+      Local<v8::String> key = tns::ToV8String(isolate, methodMeta->jsName());
+      bool own = false;
+      if (methodMeta->isInitializer() ||
+          (implementationObject->HasOwnProperty(context, key).To(&own) && own) ||
+          ImplementsItself(extendedClass, methodMeta->selector())) {
+        continue;
+      }
+      Local<v8::Function> method = inheritedImplementation(key, methodMeta->selector());
+      if (!method.IsEmpty()) {
+        installMetaMethod(methodMeta, method);
+      }
+    }
+    for (auto it = meta->protocols->begin(); it != meta->protocols->end(); it++) {
+      const Meta* base = ArgConverter::GetMeta((*it).valuePtr());
+      if (base != nullptr && base->type() == MetaType::ProtocolType) {
+        installInherited(static_cast<const ProtocolMeta*>(base));
+      }
+    }
+  };
+  for (const ProtocolMeta* protocolMeta : addedProtocols) {
+    installInherited(protocolMeta);
   }
 
   MetadataBuilder::GuardNativeCalledMethods(

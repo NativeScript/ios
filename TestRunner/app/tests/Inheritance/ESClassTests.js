@@ -1066,6 +1066,39 @@ describe(module.id, function () {
         expect(new ESProtoStaticObject().respondsToSelector('__proto__')).toBe(true);
     });
 
+    it('ESClassExposesAMethodItsJSBaseImplements', function () {
+        class ESExposeBaseObject extends NSObject {
+            voidSelector() {
+                TNSLog('inherited voidSelector called');
+            }
+        }
+        const ESExposeLeaf = NativeClass({
+            ios: { exposedMethods: { voidSelector: { returns: interop.types.void } } }
+        })(class ESExposeLeafObject extends ESExposeBaseObject {});
+
+        expect(new ESExposeBaseObject().respondsToSelector('voidSelector')).toBe(false);
+        TNSTestNativeCallbacks.inheritanceVoidSelector(new ESExposeLeaf());
+        expect(TNSGetOutput()).toBe('inherited voidSelector called');
+    });
+
+    it('ESClassAdoptsAProtocolItsJSBaseImplements', function () {
+        class ESProtocolBaseObject extends NSObject {
+            baseProtocolMethod1() {
+                TNSLog('baseProtocolMethod1 called');
+            }
+            baseProtocolMethod2() {
+                TNSLog('baseProtocolMethod2 called');
+            }
+        }
+        const ESProtocolLeaf = NativeClass({ ios: { protocols: [TNSBaseProtocol2] } })(
+            class ESProtocolLeafObject extends ESProtocolBaseObject {}
+        );
+
+        TNSTestNativeCallbacks.protocolImplementationProtocolInheritance(new ESProtocolLeaf());
+        expect(TNSGetOutput()).toBe('baseProtocolMethod1 called' +
+            'baseProtocolMethod2 called');
+    });
+
     it('ESClassExposedMethods', function () {
         class ESExposedObject extends NSObject {
             static ObjCExposedMethods = {
