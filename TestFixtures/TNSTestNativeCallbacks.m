@@ -419,6 +419,24 @@
   });
 }
 
++ (NSUInteger)retainOnBackgroundQueueThenRelease:(__unsafe_unretained id)object {
+  // ARC: the parameter and the block capture are unretained, so only the retain and release
+  // below reach the object, and they are sent as plain messages so its own -retain/-release run.
+  SEL retainSel = NSSelectorFromString(@"retain");
+  SEL releaseSel = NSSelectorFromString(@"release");
+  SEL retainCountSel = NSSelectorFromString(@"retainCount");
+  __block NSUInteger countBeforeRetain = 0;
+  dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+    countBeforeRetain = ((NSUInteger (*)(id, SEL))objc_msgSend)(object, retainCountSel);
+    ((id (*)(id, SEL))objc_msgSend)(object, retainSel);
+    dispatch_semaphore_signal(semaphore);
+  });
+  dispatch_semaphore_wait(semaphore, DISPATCH_TIME_FOREVER);
+  ((void (*)(id, SEL))objc_msgSend)(object, releaseSel);
+  return countBeforeRetain;
+}
+
 - (void (^)())getBlock {
   return nil;
 }

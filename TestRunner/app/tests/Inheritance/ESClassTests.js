@@ -1099,6 +1099,57 @@ describe(module.id, function () {
             'baseProtocolMethod2 called');
     });
 
+    it('ESClassBackgroundRetainFollowsTheRetainCount', function (done) {
+        class ESBackgroundRetainObject extends NSObject {
+        }
+
+        function scrub(n) {
+            return n > 0 ? scrub(n - 1) + n : 0;
+        }
+
+        // Retained on another thread, then released on this one before the runtime thread
+        // handles the retain: the wrapper is not left protected, so it is collected.
+        var makers = {
+            'new': function () { return new ESBackgroundRetainObject(); },
+            'alloc().init()': function () { return ESBackgroundRetainObject.alloc().init(); },
+        };
+        var tables = {};
+        Object.keys(makers).forEach(function (name) {
+            var table = NSHashTable.weakObjectsHashTable();
+            tables[name] = table;
+            (function () {
+                var object = makers[name]();
+                table.addObject(object);
+                expect(TNSTestNativeCallbacks.retainOnBackgroundQueueThenRelease(object))
+                    .withContext(name).toBe(1);
+            })();
+        });
+
+        // Read once, at the end: allObjects retains and releases what it returns, and that
+        // release would itself bring a stale protection back in line with the retain count.
+        function settle(rounds) {
+            scrub(300);
+            __collect();
+            __collect();
+            setTimeout(function () {
+                if (rounds > 1) {
+                    settle(rounds - 1);
+                    return;
+                }
+                var alive = Object.keys(tables).filter(function (name) {
+                    return tables[name].allObjects.count !== 0;
+                });
+                expect(alive).toEqual([]);
+                done();
+            }, 10);
+        }
+        // The retain's task runs on the event loop's internal lane, not necessarily before the
+        // next timer; collecting before it runs would find nothing left to protect.
+        setTimeout(function () {
+            settle(5);
+        }, 100);
+    });
+
     it('ESClassExposedMethods', function () {
         class ESExposedObject extends NSObject {
             static ObjCExposedMethods = {

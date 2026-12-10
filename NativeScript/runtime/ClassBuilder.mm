@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <functional>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <unordered_set>
@@ -1017,10 +1018,11 @@ void ClassBuilder::RegisterNativeTypeScriptExtendsFunction(Local<Context> contex
   tns::Assert(success, isolate);
 }
 
-// Brings the wrapper of `self` in sync with a retain count that just changed:
-// reconciles a wrapper whose ownership ObjectManager tracks, else protects or
-// unprotects it. The caller holds the isolate's lock and is inside it.
-static void SyncGcProtection(Isolate* isolate, Caches* cache, id self, bool protect) {
+// Brings the wrapper of `self` in sync with its retain count: reconciles a wrapper whose
+// ownership ObjectManager tracks, else protects or unprotects it, as `protect` says or, without
+// it, as the current count says. The caller holds the isolate's lock and is inside it.
+static void SyncGcProtection(Isolate* isolate, Caches* cache, id self,
+                             std::optional<bool> protect) {
   auto it = cache->Instances.find(self);
   if (it == cache->Instances.end() || it->second == nullptr) {
     return;
@@ -1033,7 +1035,7 @@ static void SyncGcProtection(Isolate* isolate, Caches* cache, id self, bool prot
   ObjCDataWrapper* objcWrapper = static_cast<ObjCDataWrapper*>(wrapper);
   if (objcWrapper->OwnershipState() != nullptr) {
     ObjectManager::ReconcileOwnership(isolate, objcWrapper);
-  } else if (protect) {
+  } else if (protect.value_or([self retainCount] > 1)) {
     objcWrapper->GcProtect();
   } else {
     objcWrapper->GcUnprotect();
@@ -1044,8 +1046,10 @@ static void SyncGcProtection(Isolate* isolate, Caches* cache, id self, bool prot
 // isolate and holds the lock, as for native code called from JS. That skips the liveness check,
 // the Locker, the isolate scope and the thread check the general path needs. Returns false when
 // this thread is not inside the isolate, so the caller takes that path.
-static bool SyncGcProtectionInIsolate(Isolate* isolate, id self, bool protect) {
-  if (Isolate::TryGetCurrent() != isolate || !v8::Locker::IsLocked(isolate)) {
+static bool SyncGcProtectionInIsolate(const IsolateWrapper& isolateWrapper, Isolate* isolate,
+                                      id self, bool protect) {
+  if (Isolate::TryGetCurrent() != isolate || !v8::Locker::IsLocked(isolate) ||
+      !isolateWrapper.BelongsTo(isolate)) {
     return false;
   }
   void* raw = isolate->GetData(tns::Constants::CACHES_ISOLATE_SLOT);
@@ -1059,6 +1063,31 @@ static bool SyncGcProtectionInIsolate(Isolate* isolate, id self, bool protect) {
   return true;
 }
 
+// The general path, for a thread outside the isolate. On the isolate's runtime thread it syncs
+// inline; elsewhere it posts to the runtime's loop, which by the time the task runs may have seen
+// other retains and releases, so the task follows the count then. Off the runtime thread it reads
+// nothing of the isolate or the runtime, either of which a teardown may be freeing: a loop that
+// shut down drops the post.
+static void SyncGcProtectionOutsideIsolate(const IsolateWrapper& isolateWrapper, Isolate* isolate,
+                                           const std::weak_ptr<EventLoop>& weakLoop, id self) {
+  void* weakSelf = (__bridge void*)self;
+  auto sync = [isolateWrapper, weakSelf, isolate]() {
+    v8::Locker locker(isolate);
+    if (!isolateWrapper.IsValid()) {
+      return;
+    }
+    Isolate::Scope isolate_scope(isolate);
+    SyncGcProtection(isolate, isolateWrapper.GetCache().get(), (id)weakSelf, std::nullopt);
+  };
+  Runtime* current = Runtime::GetCurrentRuntime();
+  if (current != nullptr && current->GetIsolate() == isolate && isolateWrapper.BelongsTo(isolate)) {
+    sync();
+  } else if (std::shared_ptr<EventLoop> loop = weakLoop.lock()) {
+    // bare entry: the closure does its own Locker ceremony
+    loop->PostInternalBare(sync);
+  }
+}
+
 void ClassBuilder::SwizzleRetainRelease(Isolate* isolate, Class extendedClass) {
   // The rooted and canary lifetime modes read native ownership from retain
   // counts when a major collection starts, so they need no swizzle.
@@ -1066,6 +1095,9 @@ void ClassBuilder::SwizzleRetainRelease(Isolate* isolate, Class extendedClass) {
     return;
   }
   IsolateWrapper isolateWrapper(isolate);
+  Runtime* runtime = Runtime::GetRuntime(isolate);
+  std::weak_ptr<EventLoop> weakLoop =
+      runtime != nullptr ? runtime->GetEventLoop() : std::shared_ptr<EventLoop>();
 
   /// We swizzle the retain and release methods for the following reason:
   /// When we instantiate a native class via a JavaScript call we add it to the object
@@ -1084,26 +1116,8 @@ void ClassBuilder::SwizzleRetainRelease(Isolate* isolate, Class extendedClass) {
     }
     // After the retain: reconciling reads the new retain count.
     id result = retain(self, @selector(retain));
-    if (SyncGcProtectionInIsolate(isolate, self, true) || !isolateWrapper.IsValid()) {
-      return result;
-    }
-    void* weakSelf = (__bridge void*)self;
-    auto gcProtect = [isolateWrapper, weakSelf, isolate]() {
-      auto innerCache = isolateWrapper.GetCache();
-      if (innerCache->Instances.find((id)weakSelf) == innerCache->Instances.end()) {
-        return;
-      }
-      v8::Locker locker(isolate);
-      Isolate::Scope isolate_scope(isolate);
-      SyncGcProtection(isolate, innerCache.get(), (id)weakSelf, true);
-    };
-    auto runtime = Runtime::GetRuntime(isolate);
-    if (!runtime->IsOnRuntimeThread()) {
-      // bare entry: the closure does its own Locker ceremony, exactly
-      // like the performed block it replaces
-      runtime->GetEventLoop()->PostInternalBare(gcProtect);
-    } else {
-      gcProtect();
+    if (!SyncGcProtectionInIsolate(isolateWrapper, isolate, self, true)) {
+      SyncGcProtectionOutsideIsolate(isolateWrapper, isolate, weakLoop, self);
     }
     return result;
   });
@@ -1120,26 +1134,8 @@ void ClassBuilder::SwizzleRetainRelease(Isolate* isolate, Class extendedClass) {
     // After the release: reconciling reads the new retain count, and the
     // Instances entry still holds the object.
     release(self, @selector(release));
-    if (SyncGcProtectionInIsolate(isolate, self, false) || !isolateWrapper.IsValid()) {
-      return;
-    }
-    void* weakSelf = (__bridge void*)self;
-    auto gcUnprotect = [isolateWrapper, weakSelf, isolate]() {
-      auto innerCache = isolateWrapper.GetCache();
-      if (innerCache->Instances.find((id)weakSelf) == innerCache->Instances.end()) {
-        return;
-      }
-      v8::Locker locker(isolate);
-      Isolate::Scope isolate_scope(isolate);
-      SyncGcProtection(isolate, innerCache.get(), (id)weakSelf, false);
-    };
-    auto runtime = Runtime::GetRuntime(isolate);
-    if (!runtime->IsOnRuntimeThread()) {
-      // bare entry: the closure does its own Locker ceremony, exactly
-      // like the performed block it replaces
-      runtime->GetEventLoop()->PostInternalBare(gcUnprotect);
-    } else {
-      gcUnprotect();
+    if (!SyncGcProtectionInIsolate(isolateWrapper, isolate, self, false)) {
+      SyncGcProtectionOutsideIsolate(isolateWrapper, isolate, weakLoop, self);
     }
   });
   class_addMethod(extendedClass, @selector(release), newRelease, "v@:");
