@@ -153,7 +153,8 @@ if (opts.strict && !includeVision) {
   process.exit(1);
 }
 
-const visionPlatform = includeVision ? `\n        .visionOS(.v1),` : "";
+// XROS_DEPLOYMENT_TARGET of the frameworks; .v2 needs tools-version 6.0.
+const visionPlatform = includeVision ? `\n        .visionOS("2.0"),` : "";
 const visionProduct = includeVision
   ? `\n        // visionOS family (xros + xrsimulator)
         .library(name: "NativeScriptVisionOS", targets: ["NativeScriptVisionOS", "TKLiveSyncVisionOS", "NativeScriptLeakProbeVisionOS"]),`
