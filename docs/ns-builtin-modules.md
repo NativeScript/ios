@@ -916,7 +916,7 @@ import { NativeClass, initializer, type Args } from "ns:interop";
 @NativeClass
 class Cell extends UITableViewCell {
   owner?: Owner;
-  constructor(options: Args<{ owner: Owner }, UITableViewCell.Initializers>) {
+  constructor(options: Args<{ owner: Owner }>) {
     super(options);
     if (!options[initializer.native]) {
       this.owner = options.owner;
@@ -924,6 +924,13 @@ class Cell extends UITableViewCell {
   }
 }
 ```
+
+`Args<T, I>` types that parameter: `T` is the class's own options and `I` the
+initializer tokens its callers may pass. Without `I` they may pass none, and
+the options still go on to the base constructor. A class whose callers choose
+the initializer, or that reads the tokens the runtime fills in when native
+code created the object, declares the base's: `Args<{ owner: Owner },
+UITableViewCell.Initializers>`.
 
 `NativeClass` works as a standard or legacy (`experimentalDecorators`)
 decorator and as a plain call (`NativeClass(class extends NSObject {})`),
