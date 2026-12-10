@@ -609,6 +609,21 @@ describe(module.id, function () {
         expect(array.containsObject(ESIdArgObject)).toBe(true);
         expect(array.indexOfObject(ESIdArgObject)).toBe(0);
 
+        class ESInitOverrideIdArg extends NSObject {
+            init() {
+                return super.init();
+            }
+        }
+
+        var reference = new interop.Reference(interop.types.id, interop.alloc(interop.sizeof(interop.types.id)));
+        expect(function () {
+            array.addObject(ESInitOverrideIdArg);
+        }).toThrowError(/defines init\(\), which overrides the initializer init/);
+        expect(function () {
+            reference[0] = ESInitOverrideIdArg;
+        }).toThrowError(/defines init\(\), which overrides the initializer init/);
+        expect(array.count).toBe(1);
+
         // A function outside a native hierarchy still goes over as an object
         var plain = function () { };
         array.addObject(plain);
