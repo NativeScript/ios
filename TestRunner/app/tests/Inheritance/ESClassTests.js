@@ -168,6 +168,18 @@ describe(module.id, function () {
             new ESBareTokensSuperObject();
         }).toThrowError(/initWithPrimitive:.*interop\.initializer\.args/);
 
+        class ESOwnTokenLikeOptionObject extends TNSCInterface {
+            constructor(options) {
+                const { primitive, ...rest } = options;
+                super(rest);
+                this.primitive = primitive;
+            }
+        }
+
+        expect(new ESOwnTokenLikeOptionObject({ primitive: 7 }).primitive).toBe(7);
+        expect(TNSGetOutput()).toBe('init called');
+        TNSClearOutput();
+
         class ESUnknownTokensObject extends TNSCInterface {
             constructor() {
                 super({ [interop.initializer.args]: { primitve: 7 } });
@@ -1184,6 +1196,20 @@ describe(module.id, function () {
         TNSTestNativeCallbacks.apiDescriptionOverride(new ESDescriptionObject());
     });
 
+    // What inheritanceMethodCalls logs for `object`: a plain TNSDerivedInterface's output,
+    // with each overridden method's line replaced by the chain the override logs.
+    function expectedInheritanceMethodCalls(overrides) {
+        TNSTestNativeCallbacks.inheritanceMethodCalls(TNSDerivedInterface.alloc().init());
+        var output = TNSGetOutput();
+        TNSClearOutput();
+        Object.keys(overrides).forEach(function (selector) {
+            var line = 'instance ' + selector + ' called';
+            expect(output.split(line).length).toBe(2);
+            output = output.replace(line, overrides[selector] + line);
+        });
+        return output;
+    }
+
     it('ESClassMultiLevelInheritance', function () {
         class ESLevelA extends TNSDerivedInterface {
             baseMethod() {
@@ -1251,14 +1277,13 @@ describe(module.id, function () {
         expect(b.isKindOfClass(ESMirrorA)).toBe(true);
         expect(b.isKindOfClass(TNSDerivedInterface)).toBe(true);
 
-        // Objective-C dispatch reaches each JS level, and every super call lands one level up
+        // Objective-C dispatch reaches each JS level once, and every super call lands one level up
+        var expected = expectedInheritanceMethodCalls({
+            baseMethod: 'B baseMethod called' + 'A baseMethod called',
+            derivedMethod: 'A derivedMethod called'
+        });
         TNSTestNativeCallbacks.inheritanceMethodCalls(b);
-        var output = TNSGetOutput();
-        expect(output.indexOf('B baseMethod called' +
-            'A baseMethod called' +
-            'instance baseMethod called')).toBe(0);
-        expect(output).toContain('A derivedMethod called' +
-            'instance derivedMethod called');
+        expect(TNSGetOutput()).toBe(expected);
     });
 
     it('ESClassThreeLevelSuperChain', function () {
@@ -1287,10 +1312,11 @@ describe(module.id, function () {
             'instance baseMethod called');
         TNSClearOutput();
 
+        var expected = expectedInheritanceMethodCalls({
+            baseMethod: 'C baseMethod called' + 'A baseMethod called'
+        });
         TNSTestNativeCallbacks.inheritanceMethodCalls(c);
-        expect(TNSGetOutput().indexOf('C baseMethod called' +
-            'A baseMethod called' +
-            'instance baseMethod called')).toBe(0);
+        expect(TNSGetOutput()).toBe(expected);
     });
 
     it('ESClassPlainJsSubclassUnaffected', function () {
@@ -1331,10 +1357,11 @@ describe(module.id, function () {
             'instance baseMethod called');
         TNSClearOutput();
 
+        var expected = expectedInheritanceMethodCalls({
+            baseMethod: 'es baseMethod called' + 'legacy baseMethod called'
+        });
         TNSTestNativeCallbacks.inheritanceMethodCalls(object);
-        expect(TNSGetOutput().indexOf('es baseMethod called' +
-            'legacy baseMethod called' +
-            'instance baseMethod called')).toBe(0);
+        expect(TNSGetOutput()).toBe(expected);
     });
 
     it('NativeClassPlainCallForm', function () {
@@ -1407,6 +1434,42 @@ describe(module.id, function () {
         var object = new ESDecoratedExposed();
         TNSTestNativeCallbacks.inheritanceVoidSelector(object);
         expect(TNSGetOutput()).toBe('voidSelector called');
+    });
+
+    it('NativeClassExposedMethodsAreCopiedWhenDecorated', function () {
+        var signature = { returns: NSObject, params: [NSString, interop.types.int32] };
+        const ESCopiedSignature = NativeClass({
+            ios: { exposedMethods: { 'variadicSelector:x:': signature, gone: undefined } }
+        })(class ESCopiedSignatureObject extends NSObject {
+            ['variadicSelector:x:'](a, b) {
+                TNSLog('variadicSelector:' + a + ' x:' + b + ' called');
+                return a;
+            }
+            gone() {
+            }
+        });
+
+        // The class registers on first use, after these edits
+        signature.returns = interop.types.void;
+        signature.params[0] = interop.types.int32;
+
+        var object = new ESCopiedSignature();
+        expect(TNSTestNativeCallbacks.inheritanceVariadicSelector(object)).toBe('native');
+        expect(TNSGetOutput()).toBe('variadicSelector:native x:9 called');
+        // An undefined entry exposes nothing
+        expect(object.respondsToSelector('gone')).toBe(false);
+    });
+
+    it('NativeClassRejectedOptionsLeaveTheClassUnchanged', function () {
+        class ESRejectedOptionsObject extends NSObject {
+        }
+
+        expect(function () {
+            NativeClass({ name: 'ESRejectedOptionsName', ios: 1 })(ESRejectedOptionsObject);
+        }).toThrowError(TypeError, /`ios` must be an object/);
+        expect(Object.prototype.hasOwnProperty.call(ESRejectedOptionsObject, 'ObjCClassName')).toBe(false);
+        expect(NSStringFromClass(new ESRejectedOptionsObject().class())).toBe('ESRejectedOptionsObject');
+        expect(NSClassFromString('ESRejectedOptionsName')).toBeNull();
     });
 
     it('NativeClassNameOption', function () {
@@ -1534,5 +1597,33 @@ describe(module.id, function () {
 
         initializers[0].call(ESStandardDecorated);
         expect(NSClassFromString('ESStandardDecoratedNamed')).toBe(ESStandardDecorated);
+    });
+
+    it('NativeClassStandardDecoratorOptionsWinOverLaterStatics', function () {
+        var initializers = [];
+        var context = {
+            kind: 'class',
+            name: 'ESStandardProtocols',
+            addInitializer: function (fn) { initializers.push(fn); }
+        };
+
+        class ESStandardProtocols extends NSObject {
+        }
+
+        var object;
+        var warnings = collectWarnings(function () {
+            NativeClass({ eager: true, ios: { protocols: [TNSBaseProtocol1] } })(ESStandardProtocols, context);
+            // A static field is defined after the decorator has run
+            Object.defineProperty(ESStandardProtocols, 'ObjCProtocols', {
+                value: [TNSBaseProtocol2], writable: true, enumerable: true, configurable: true
+            });
+            initializers[0].call(ESStandardProtocols);
+            object = new ESStandardProtocols();
+        });
+
+        expect(object.conformsToProtocol(TNSBaseProtocol1)).toBe(true);
+        expect(object.conformsToProtocol(TNSBaseProtocol2)).toBe(false);
+        expect(warnings.length).toBe(1);
+        expect(warnings[0]).toContain('static ObjCProtocols, which is ignored');
     });
 });

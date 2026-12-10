@@ -21,10 +21,10 @@ const {
 const {
   ArrayIsArray,
   ArrayPrototypeConcat,
-  ObjectAssign,
   ObjectCreate,
   ObjectDefineProperty,
   ObjectFreeze,
+  ObjectKeys,
   TypeError,
 } = primordials;
 
@@ -35,6 +35,17 @@ function defineStatic(target, key, value) {
     configurable: true,
     enumerable: false,
   });
+}
+
+function copySignature(signature) {
+  if (signature === null || typeof signature !== "object") {
+    return signature;
+  }
+  const { returns, params } = signature;
+  return {
+    returns,
+    params: ArrayIsArray(params) ? ArrayPrototypeConcat([], params) : params,
+  };
 }
 
 // The runtime keeps these out of reach of the class body. They take precedence
@@ -61,8 +72,23 @@ function applyIosOptions(ios) {
         "NativeClass: `ios.exposedMethods` must map method names to { returns, params }"
       );
     }
-    // Without a prototype, a "__proto__" entry is copied as an own key.
-    result.exposedMethods = ObjectAssign(ObjectCreate(null), exposedMethods);
+    // Copies down to each signature's params, which the class registers from
+    // on first use; the native types in them are kept as they are. Without a
+    // prototype, a "__proto__" entry stays an own key.
+    const copy = ObjectCreate(null);
+    const selectors = ObjectKeys(exposedMethods);
+    for (let i = 0; i < selectors.length; i++) {
+      const signature = exposedMethods[selectors[i]];
+      if (signature !== undefined) {
+        ObjectDefineProperty(copy, selectors[i], {
+          value: copySignature(signature),
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      }
+    }
+    result.exposedMethods = copy;
   }
   return result;
 }
@@ -80,16 +106,20 @@ function applyNativeClass(target, context, options) {
         "{ ios: { protocols, exposedMethods } }"
     );
   }
+  if (
+    options.name !== undefined &&
+    (typeof options.name !== "string" || options.name === "")
+  ) {
+    throw new TypeError("NativeClass: `name` must be a non-empty string");
+  }
+  const ios = applyIosOptions(options.ios);
+
   if (options.name !== undefined) {
-    if (typeof options.name !== "string" || options.name === "") {
-      throw new TypeError("NativeClass: `name` must be a non-empty string");
-    }
     // Read back, as an own property, when the class registers. Survives
     // minifiers, which mangle the inferred constructor name and with it every
     // name-based native lookup.
     defineStatic(target, "ObjCClassName", options.name);
   }
-  const ios = applyIosOptions(options.ios);
   markNativeClass(target, ios.protocols, ios.exposedMethods);
 
   if (options.eager) {
