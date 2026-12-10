@@ -1,5 +1,18 @@
 declare module "ns:interop/ios" {
   import type { AdoptedPointer, Pointer, Type } from "ns:interop";
+  import type { NativeModules } from "ns:native";
+
+  type InstanceOf<C> = C extends abstract new (...args: any) => infer I ? I : never;
+
+  /**
+   * Foundation's NSData when the program has the `ns:native` iOS module
+   * typings, `any` otherwise. Looked up through NativeModules rather than
+   * named, so a program without them still compiles. Global-only typings
+   * get `any`: a global `declare class` is not visible on `typeof globalThis`.
+   */
+  type NSDataInstance = NativeModules extends { "ns:native/ios/Foundation": { NSData: infer C } }
+    ? InstanceOf<C>
+    : any;
 
   /**
    * Makes `ptr` own the memory it points to, so it is freed when the pointer
@@ -11,7 +24,7 @@ declare module "ns:interop/ios" {
    * An ArrayBuffer over the bytes of `data`, without copying them. The
    * buffer keeps `data` alive for as long as it is reachable.
    */
-  export function bufferFromData(data: NSData & object): ArrayBuffer;
+  export function bufferFromData(data: NSDataInstance): ArrayBuffer;
 
   /** The Objective-C types, frozen. */
   export const types: Readonly<{
@@ -32,8 +45,3 @@ declare module "ns:interop/visionos" {
 declare module "ns:interop/macos" {
   export * from "ns:interop/ios";
 }
-
-// Merges into the class @nativescript/types-ios declares, so `bufferFromData`
-// takes a real NSData there and any object in a program without those types.
-// Declared empty on purpose: a member here would be added to that class.
-interface NSData {}

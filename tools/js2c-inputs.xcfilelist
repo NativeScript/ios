@@ -21,6 +21,7 @@ $(SRCROOT)/NativeScript/runtime/js/ns-inspector.js
 $(SRCROOT)/NativeScript/runtime/js/ns-interop.js
 $(SRCROOT)/NativeScript/runtime/js/ns-interop-ios.js
 $(SRCROOT)/NativeScript/runtime/js/ns-module.js
+$(SRCROOT)/NativeScript/runtime/js/ns-native.js
 $(SRCROOT)/NativeScript/runtime/js/ns-runtime.js
 $(SRCROOT)/NativeScript/runtime/js/ns-url.js
 $(SRCROOT)/NativeScript/runtime/js/ns-util.js

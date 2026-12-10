@@ -22,6 +22,11 @@ static const NSInteger TNSStaticConstant = -42;
 
 void functionThrowsException();
 
+// Declared for the metadata generator but never implemented, so the class is
+// listed in metadata yet absent at runtime.
+@interface TNSClassMissingAtRuntime : NSObject
+@end
+
 @interface TNSApi : NSObject
 
 @property(getter=customGetter, setter=customSetter:) int property;

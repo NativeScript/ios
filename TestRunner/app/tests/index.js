@@ -135,6 +135,7 @@ require("./NsWorkerThreadsTests");
 require("./NsInspectorTests");
 require("./NsUrlTests");
 require("./NsInteropTests");
+require("./NsNativeTests");
 require("./GCFinalizerTests");
 require("./NativeCallbackSelfTests");
 require("./JSAccessorEncodingTests");

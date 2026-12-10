@@ -196,7 +196,8 @@ class Caches {
   robin_hood::unordered_map<BinaryTypeEncodingType,
                             std::unique_ptr<v8::Persistent<v8::Object>>>
       PrimitiveInteropTypes;
-  robin_hood::unordered_map<std::string,
+  // Keyed by entry: two modules can declare different functions of one name.
+  robin_hood::unordered_map<const Meta*,
                             std::unique_ptr<v8::Persistent<v8::Function>>>
       CFunctions;
 

@@ -60,6 +60,13 @@ enum BinaryMetaType : uint8_t {
     Protocol
 };
 
+enum ModuleFlags : uint8_t {
+  IsFramework = 1 << 0,
+  IsSystem = 1 << 1,
+  // The module carries the top-level modules it re-exports.
+  HasReexports = 1 << 2,
+};
+
 enum BinaryFlags : uint16_t {
   // Common
   HasDemangledName = 1 << 8,
@@ -229,6 +236,9 @@ public:
     int8_t _flags;
     MetaFileOffset _name;
     MetaFileOffset _libraries;
+    // Written only with ModuleFlags::HasReexports, so metadata from earlier
+    // generators, which ends the struct at _libraries, still reads.
+    MetaFileOffset _reexports = 0;
 
     virtual MetaFileOffset save(BinaryWriter& writer);
 };

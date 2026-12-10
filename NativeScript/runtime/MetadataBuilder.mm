@@ -37,6 +37,12 @@ struct StructTypeState {
   robin_hood::unordered_map<const StructInfo*, StructTypeEntry> types;
 };
 
+// Per-isolate results of JsCode entries (enums and the like), keyed by the
+// process-wide Meta, so every path that evaluates one shares its object.
+struct JsCodeValueState {
+  robin_hood::unordered_map<const Meta*, std::unique_ptr<Persistent<Value>>> values;
+};
+
 // Swaps a Proxy receiver for the native object at the end of its chain, so the
 // call dispatches as if made on that object directly. On failure a TypeError is
 // thrown and false returned. `allowClass` admits a class constructor target.
@@ -463,6 +469,27 @@ v8::Intercepted MetadataBuilder::GlobalPropertyGetter(Local<v8::Name> property,
   }
 
   Local<Context> context = isolate->GetCurrentContext();
+  Local<Value> result = MetadataBuilder::ResolveMetaValue(context, meta);
+  if (result.IsEmpty()) {
+    return v8::Intercepted::kNo;
+  }
+
+  if (meta->type() == MetaType::JsCode) {
+    // Memoize the evaluated value as a real own property: the interceptor is
+    // registered kNonMasking, so later reads of this global bypass it
+    // entirely.
+    ctx->definingProperty_ = propName;
+    bool memoized =
+        context->Global()->CreateDataProperty(context, property, result).FromMaybe(false);
+    (void)memoized;
+    ctx->definingProperty_.clear();
+  }
+  info.GetReturnValue().Set(result);
+  return v8::Intercepted::kYes;
+}
+
+Local<Value> MetadataBuilder::ResolveMetaValue(Local<Context> context, const Meta* meta) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
 
   if (meta->type() == MetaType::Interface || meta->type() == MetaType::ProtocolType) {
     const BaseClassMeta* classMeta = static_cast<const BaseClassMeta*>(meta);
@@ -470,30 +497,21 @@ v8::Intercepted MetadataBuilder::GlobalPropertyGetter(Local<v8::Name> property,
     KnownUnknownClassPair pair(knownClass);
     MetadataBuilder::GetOrCreateConstructorFunctionTemplate(context, classMeta, pair);
 
-    bool isInterface = meta->type() == MetaType::Interface;
     std::string name = meta->name();
     std::shared_ptr<Caches> cache = Caches::Get(isolate);
-    if (isInterface) {
-      auto it = cache->CtorFuncs.find(name);
-      if (it != cache->CtorFuncs.end()) {
-        Local<v8::Function> func = it->second->Get(isolate);
-        info.GetReturnValue().Set(func);
-      }
-    } else {
-      auto it = cache->ProtocolCtorFuncs.find(name);
-      if (it != cache->ProtocolCtorFuncs.end()) {
-        Local<v8::Function> func = it->second->Get(isolate);
-        info.GetReturnValue().Set(func);
-      }
+    auto& funcs = meta->type() == MetaType::Interface ? cache->CtorFuncs : cache->ProtocolCtorFuncs;
+    auto it = funcs.find(name);
+    if (it == funcs.end()) {
+      return v8::Undefined(isolate);
     }
-  } else if (meta->type() == MetaType::Function) {
+    return it->second->Get(isolate);
+  }
+
+  if (meta->type() == MetaType::Function) {
     auto cache = Caches::Get(isolate);
-    std::string funcName = meta->name();
-    auto it = cache->CFunctions.find(funcName);
+    auto it = cache->CFunctions.find(meta);
     if (it != cache->CFunctions.end()) {
-      Local<v8::Function> func = it->second->Get(isolate);
-      info.GetReturnValue().Set(func);
-      return v8::Intercepted::kYes;
+      return it->second->Get(isolate);
     }
 
     const FunctionMeta* funcMeta = static_cast<const FunctionMeta*>(meta);
@@ -504,12 +522,12 @@ v8::Intercepted MetadataBuilder::GlobalPropertyGetter(Local<v8::Name> property,
     // `typeof fn === "undefined"` works as feature detection.
     if (functionPointer == nullptr) {
       Log(@"Unable to load \"%s\" function", meta->name());
-      return v8::Intercepted::kNo;
+      return Local<Value>();
     }
 
     CacheItem<FunctionMeta>* item =
         new CacheItem<FunctionMeta>(funcMeta, std::string(), functionPointer);
-    Caches::Get(isolate)->registerCacheBoundObject(item);
+    cache->registerCacheBoundObject(item);
     Local<External> ext = External::New(isolate, item, v8::kExternalPointerTypeTagDefault);
     Local<v8::Function> func;
     bool success = v8::Function::New(context, CFunctionCallback, ext).ToLocal(&func);
@@ -520,23 +538,32 @@ v8::Intercepted MetadataBuilder::GlobalPropertyGetter(Local<v8::Name> property,
 
     auto uniquePersistent = std::make_unique<Persistent<v8::Function>>(isolate, func);
     uniquePersistent->SetWrapperClassId(Constants::ClassTypes::DataWrapper);
-    cache->CFunctions.emplace(funcName, std::move(uniquePersistent));
+    cache->CFunctions.emplace(meta, std::move(uniquePersistent));
+    return func;
+  }
 
-    info.GetReturnValue().Set(func);
-  } else if (meta->type() == MetaType::Var) {
+  if (meta->type() == MetaType::Var) {
     void* dataSymbol =
         SymbolLoader::instance().loadDataSymbol(meta->topLevelModule(), meta->name());
     if (!dataSymbol) {
-      return v8::Intercepted::kNo;
+      return Local<Value>();
     }
 
     const VarMeta* varMeta = static_cast<const VarMeta*>(meta);
-
     BaseCall bc((uint8_t*)dataSymbol);
     const TypeEncoding* typeEncoding = varMeta->encoding();
-    Local<Value> result = Interop::GetResult(context, typeEncoding, &bc, true);
-    info.GetReturnValue().Set(result);
-  } else if (meta->type() == MetaType::JsCode) {
+    return Interop::GetResult(context, typeEncoding, &bc, true);
+  }
+
+  if (meta->type() == MetaType::JsCode) {
+    JsCodeValueState* state = Caches::StateFor<JsCodeValueState>(isolate);
+    if (state != nullptr) {
+      auto it = state->values.find(meta);
+      if (it != state->values.end()) {
+        return it->second->Get(isolate);
+      }
+    }
+
     const JsCodeMeta* jsCodeMeta = static_cast<const JsCodeMeta*>(meta);
     std::string jsCode = jsCodeMeta->jsCode();
     Local<Script> script;
@@ -549,23 +576,19 @@ v8::Intercepted MetadataBuilder::GlobalPropertyGetter(Local<v8::Name> property,
     if (!script->Run(context).ToLocal(&result)) {
       tns::Assert(false, isolate);
     }
-    // Memoize the evaluated value as a real own property: the interceptor is
-    // registered kNonMasking, so later reads of this global bypass it (and the
-    // per-access recompilation of the meta's JS snippet) entirely.
-    ctx->definingProperty_ = propName;
-    bool memoized =
-        context->Global()->CreateDataProperty(context, property, result).FromMaybe(false);
-    (void)memoized;
-    ctx->definingProperty_.clear();
-    info.GetReturnValue().Set(result);
-  } else if (meta->type() == MetaType::Struct) {
+    if (state != nullptr) {
+      state->values.emplace(meta, std::make_unique<Persistent<Value>>(isolate, result));
+    }
+    return result;
+  }
+
+  if (meta->type() == MetaType::Struct) {
     const StructMeta* structMeta = static_cast<const StructMeta*>(meta);
     const StructInfo& structInfo = FFICall::GetStructInfo(structMeta);
-    Local<v8::Function> structCtorFunc =
-        MetadataBuilder::GetOrCreateStructCtorFunction(context, structInfo);
-    info.GetReturnValue().Set(structCtorFunc);
+    return MetadataBuilder::GetOrCreateStructCtorFunction(context, structInfo);
   }
-  return v8::Intercepted::kYes;
+
+  return v8::Undefined(isolate);
 }
 
 Local<v8::Function> MetadataBuilder::GetOrCreateStructCtorFunction(Local<Context> context,
@@ -973,8 +996,12 @@ Local<FunctionTemplate> MetadataBuilder::GetOrCreateConstructorFunctionTemplateI
 
   if (meta->type() == MetaType::ProtocolType) {
     const ProtocolMeta* protoMeta = static_cast<const ProtocolMeta*>(meta);
-    tns::SetValue(isolate, ctorFunc,
-                  new ObjCProtocolWrapper(objc_getProtocol(meta->name()), protoMeta));
+    Protocol* protocol = objc_getProtocol(meta->name());
+    if (protocol == nil) {
+      SymbolLoader::instance().ensureModule(meta->topLevelModule());
+      protocol = objc_getProtocol(meta->name());
+    }
+    tns::SetValue(isolate, ctorFunc, new ObjCProtocolWrapper(protocol, protoMeta));
     cache->ProtocolCtorFuncs.emplace(meta->name(), new Persistent<v8::Function>(isolate, ctorFunc));
   } else {
     Class klass = objc_getClass(meta->name());

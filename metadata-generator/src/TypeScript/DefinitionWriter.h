@@ -2,6 +2,8 @@
 
 #include <Meta/TypeFactory.h>
 
+#include <functional>
+#include <map>
 #include <sstream>
 #include <string>
 #include <unordered_set>
@@ -12,11 +14,22 @@
 namespace TypeScript {
 class DefinitionWriter : Meta::MetaVisitor {
  public:
-  DefinitionWriter(std::pair<clang::Module*, std::vector<Meta::Meta*> >& module,
-                   Meta::TypeFactory& typeFactory, std::string docSetPath)
+  typedef std::pair<clang::Module*, std::vector<Meta::Meta*> > ModuleMetas;
+
+  DefinitionWriter(ModuleMetas& module, Meta::TypeFactory& typeFactory,
+                   std::string docSetPath)
       : _module(module), _typeFactory(typeFactory), _docSet(docSetPath) {}
 
   std::string write();
+
+  // The `ns:native/ios/<Module>` declarations of every module, by file name:
+  // `ns!<Module>.d.ts` declares the module (and the members its categories
+  // add to other modules' classes), `global!<Module>.d.ts` aliases its
+  // declarations as globals. `index.d.ts` references every module file;
+  // `globals.d.ts` references index.d.ts and every alias file.
+  static std::map<std::string, std::string> writeModules(
+      std::vector<ModuleMetas>& modules, Meta::TypeFactory& typeFactory,
+      const std::string& docSetPath);
 
   static bool applyManualChanges;
 
@@ -47,11 +60,59 @@ class DefinitionWriter : Meta::MetaVisitor {
   using CompoundMemberMap =
       std::map<std::string, std::pair<Meta::BaseClassMeta*, Member*> >;
 
+  struct ModuleSet;
+  struct ModuleScope;
+
+  // One member line of a class body, in the order the class declares it.
+  struct ClassMember {
+    enum Kind { Instance, StaticMethod, StaticProperty, Pinned };
+    Kind kind;
+    // The declaring method or property; null for the iterator signature.
+    Meta::Meta* member;
+    // The class or protocol `member` is collected from.
+    Meta::BaseClassMeta* owner;
+    bool leadingNewline;
+    // The line without indentation, or empty when nothing is written.
+    std::function<std::string()> render;
+    std::function<std::string()> comment;
+  };
+
+  DefinitionWriter(ModuleMetas& module, Meta::TypeFactory& typeFactory,
+                   std::string docSetPath, ModuleSet* moduleSet)
+      : _module(module),
+        _typeFactory(typeFactory),
+        _docSet(docSetPath),
+        _moduleSet(moduleSet) {}
+
+  void forEachClassMember(
+      Meta::InterfaceMeta* meta,
+      const std::function<void(const ClassMember&)>& callback);
+  void writeModuleClassMember(
+      Meta::InterfaceMeta* meta, const std::string& typeParameters,
+      const std::unordered_map<Meta::ProtocolMeta*, std::string>& homes,
+      const ClassMember& member);
+  const std::unordered_map<std::string, std::string>& declaredMembers(
+      Meta::InterfaceMeta* meta);
+  static std::string memberName(const ClassMember& member);
+  bool inheritsIdentically(Meta::InterfaceMeta* meta, const std::string& name,
+                           const std::string& declaration);
+
   void writeMembers(const std::vector<Meta::RecordField>& fields,
                     std::vector<TSComment> fieldsComments);
-  void writeProperty(Meta::PropertyMeta* meta, Meta::BaseClassMeta* owner,
-                     Meta::InterfaceMeta* target,
-                     CompoundMemberMap<Meta::PropertyMeta> compoundProperties);
+  std::string propertyLine(
+      Meta::PropertyMeta* meta, Meta::BaseClassMeta* owner,
+      Meta::InterfaceMeta* target,
+      const CompoundMemberMap<Meta::PropertyMeta>& compoundProperties);
+  static std::string writeModuleFile(const std::string& moduleName,
+                                     ModuleSet& moduleSet);
+  static std::string writeGlobalShim(
+      ModuleMetas& module, std::unordered_set<std::string>& writtenValues,
+      std::unordered_set<std::string>& writtenTypes);
+  static std::string commentReference(const Meta::Meta& meta);
+  static std::string globalName(const Meta::Meta& meta);
+  static const char* declareKeyword();
+  static const char* exportKeyword();
+  static bool renamesForGlobalScope();
 
   static void getInheritedMembersRecursive(
       Meta::InterfaceMeta* interface,
@@ -98,10 +159,14 @@ class DefinitionWriter : Meta::MetaVisitor {
 
   static bool hasClosedGenerics(const Meta::Type& type);
 
-  std::pair<clang::Module*, std::vector<Meta::Meta*> >& _module;
+  ModuleMetas& _module;
   Meta::TypeFactory& _typeFactory;
   DocSetManager _docSet;
   std::unordered_set<std::string> _importedModules;
   std::ostringstream _buffer;
+  ModuleSet* _moduleSet = nullptr;
+
+  // The `declare module` block being written; null for global output.
+  static ModuleScope* _scope;
 };
 }  // namespace TypeScript

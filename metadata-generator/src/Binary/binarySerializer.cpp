@@ -56,17 +56,8 @@ void binary::BinarySerializer::serializeBase(::Meta::Meta* meta, binary::Meta& b
         flags |= BinaryFlags::IsIosAppExtensionAvailable;
 
     // module
-    clang::Module* topLevelModule = meta->module->getTopLevelModule();
-    std::string topLevelModuleName = topLevelModule->getFullModuleName();
-    MetaFileOffset moduleOffset = this->file->getFromTopLevelModulesTable(topLevelModuleName);
-    if (moduleOffset != 0)
-        binaryMetaStruct._topLevelModule = moduleOffset;
-    else {
-        binary::ModuleMeta moduleMeta{};
-        serializeModule(topLevelModule, moduleMeta);
-        binaryMetaStruct._topLevelModule = moduleMeta.save(this->heapWriter);
-        this->file->registerInTopLevelModulesTable(topLevelModuleName, binaryMetaStruct._topLevelModule);
-    }
+    binaryMetaStruct._topLevelModule =
+        this->topLevelModuleRecord(meta->module->getTopLevelModule());
 
     // introduced in
     binaryMetaStruct._introduced = convertVersion(meta->introducedIn);
@@ -218,6 +209,28 @@ void binary::BinarySerializer::serializeContainer(std::vector<std::pair<clang::M
     this->finish(container);
 }
 
+void binary::BinarySerializer::serializeModules(
+    const std::vector<clang::Module*>& topLevelModules) {
+  for (clang::Module* module : topLevelModules) {
+    this->topLevelModuleRecord(module);
+  }
+}
+
+binary::MetaFileOffset binary::BinarySerializer::topLevelModuleRecord(
+    clang::Module* topLevelModule) {
+  std::string topLevelModuleName = topLevelModule->getFullModuleName();
+  MetaFileOffset moduleOffset =
+      this->file->getFromTopLevelModulesTable(topLevelModuleName);
+  if (moduleOffset != 0) {
+    return moduleOffset;
+  }
+  binary::ModuleMeta moduleMeta{};
+  serializeModule(topLevelModule, moduleMeta);
+  moduleOffset = moduleMeta.save(this->heapWriter);
+  this->file->registerInTopLevelModulesTable(topLevelModuleName, moduleOffset);
+  return moduleOffset;
+}
+
 static llvm::ErrorOr<llvm::SmallString<128>> getFrameworkLib(clang::Module* framework, const std::string& library) {
     using namespace llvm;
     using namespace llvm::sys;
@@ -312,19 +325,19 @@ void binary::BinarySerializer::serializeModule(clang::Module* module, binary::Mo
         // Sometimes the framework binary is missing in the SDK but exists on the device.
         // System frameworks are always shared, so there's no need to check them anyways.
         if (module->IsSystem) {
-            flags |= 1;
+          flags |= binary::ModuleFlags::IsFramework;
         } else {
             llvm::ErrorOr<bool> isStatic = isStaticFramework(module);
             assert(isStatic.getError().value() == 0);
 
             bool isDynamic = isStatic.getError().value() == 0 && !isStatic.get();
             if (isDynamic) {
-                flags |= 1;
+              flags |= binary::ModuleFlags::IsFramework;
             }
         }
     }
     if (module->IsSystem) {
-        flags |= 2;
+      flags |= binary::ModuleFlags::IsSystem;
     }
     binaryModule._flags |= flags;
     binaryModule._name = this->heapWriter.push_string(module->getFullModuleName());
@@ -337,6 +350,15 @@ void binary::BinarySerializer::serializeModule(clang::Module* module, binary::Mo
         librariesOffsets.push_back(libMeta.save(this->heapWriter));
     }
     binaryModule._libraries = this->heapWriter.push_binaryArray(librariesOffsets);
+
+    std::vector<MetaFileOffset> reexportOffsets;
+    for (const std::string& name :
+         ::Meta::Utils::getReexportedTopLevelModules(module)) {
+      reexportOffsets.push_back(this->heapWriter.push_string(name));
+    }
+    binaryModule._reexports =
+        this->heapWriter.push_binaryArray(reexportOffsets);
+    binaryModule._flags |= binary::ModuleFlags::HasReexports;
 }
 
 void binary::BinarySerializer::serializeLibrary(clang::Module::LinkLibrary* library, binary::LibraryMeta& binaryLib)
