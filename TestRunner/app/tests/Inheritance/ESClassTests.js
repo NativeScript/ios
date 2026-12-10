@@ -1460,6 +1460,32 @@ describe(module.id, function () {
         expect(object.respondsToSelector('gone')).toBe(false);
     });
 
+    it('NativeClassExposedObjectParamsArriveAsJsValues', function () {
+        var received = [];
+        const ESExposedParams = NativeClass({
+            ios: { exposedMethods: { 'take:': { returns: interop.types.void, params: [NSObject] } } }
+        })(class ESExposedParamsObject extends NSObject {
+            ['take:'](value) {
+                received.push(value);
+            }
+        });
+
+        var object = new ESExposedParams();
+        var date = new Date(1700000000000);
+        var plain = NSObject.new();
+        ['text', 7, true, date, null, plain].forEach(function (value) {
+            object.performSelectorWithObject('take:', value);
+        });
+
+        expect(received[0]).toBe('text');
+        expect(received[1]).toBe(7);
+        expect(received[2]).toBe(true);
+        expect(received[3] instanceof Date).toBe(true);
+        expect(received[3].getTime()).toBe(date.getTime());
+        expect(received[4]).toBeNull();
+        expect(received[5]).toBe(plain);
+    });
+
     it('NativeClassRejectedOptionsLeaveTheClassUnchanged', function () {
         class ESRejectedOptionsObject extends NSObject {
         }
