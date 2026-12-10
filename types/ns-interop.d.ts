@@ -154,4 +154,186 @@ declare module "ns:interop" {
     float: Type<number>;
     double: Type<number>;
   }>;
+
+  /**
+   * The symbols keying the runtime's entries in the options object a native
+   * class's constructor receives (NativeScript/rfcs#56). A namespace rather
+   * than an object type so that `options[initializer.native]` narrows
+   * {@link Args}.
+   */
+  export namespace initializer {
+    /**
+     * Picks the native initializer: an object of its tokens, e.g.
+     * `{ frame }` for `initWithFrame:`. Without it the base class's plain
+     * `init` runs.
+     */
+    const args: unique symbol;
+    /**
+     * Present, holding a {@link NativeInit}, when native code started the
+     * construction (`alloc().init…`, a storyboard, cell reuse, decoding)
+     * rather than `new`.
+     */
+    const native: unique symbol;
+  }
+
+  // Not exported, so no object literal can pass for a NativeInit.
+  const nativeInitBrand: unique symbol;
+
+  /**
+   * What the runtime passes under `[initializer.native]`. Frozen; only the
+   * runtime creates one. Each platform's typings add the field naming the
+   * native call (`selector` on iOS); it is optional in the types because
+   * several platforms' typings can be in one program, and the runtime always
+   * sets its own.
+   */
+  export interface NativeInit {
+    readonly [nativeInitBrand]: true;
+    /**
+     * The native call's arguments, converted to JS. Empty when the object
+     * reached JS already initialized and its constructor runs on that first
+     * use.
+     */
+    readonly args: readonly unknown[];
+  }
+
+  /**
+   * The parameter of a native class's constructor. `T` is the class's own
+   * options and `I` the initializer tokens it accepts. When native code
+   * created the object, `T`'s keys are absent: the object carries only the
+   * runtime's entries, so the constructor must check `[initializer.native]`
+   * before reading them.
+   *
+   * ```ts
+   * class Cell extends UITableViewCell {
+   *   constructor(options: Args<{ owner: Owner }, UITableViewCell.Initializers>) {
+   *     super(options);
+   *     if (!options[initializer.native]) this.owner = options.owner;
+   *   }
+   * }
+   * ```
+   */
+  export type Args<T extends object = {}, I = object> =
+    | (T & {
+        readonly [initializer.args]?: I;
+        readonly [initializer.native]?: undefined;
+      })
+    | {
+        readonly [initializer.args]?: I;
+        readonly [initializer.native]: NativeInit;
+      };
+
+  /**
+   * Platform options of {@link NativeClass}, one key per platform. Each
+   * platform's typings add their key, so a program only sees the options of
+   * the platforms it includes.
+   */
+  export interface NativeClassPlatformOptions {}
+
+  export interface NativeClassOptions extends NativeClassPlatformOptions {
+    /**
+     * A stable identity for the class's definition site, assigned by build
+     * tooling rather than written by hand, e.g. `"<module path>#<ClassName>"`.
+     * Unique per definition and identical across rebuilds and reloads of the
+     * same source.
+     *
+     * Reserved: the runtime checks that it is a string and does nothing else
+     * with it yet. It is meant to let the runtime recognize a class it has
+     * already registered, across isolates and hot reloads, and reuse that
+     * native class instead of registering a new one. A hint: a runtime may
+     * ignore it, and a class without one keeps working.
+     */
+    id?: string;
+    /**
+     * The native class name: the Objective-C class name on iOS, the Java
+     * fully qualified class name on Android (what `@JavaProxy` set). Set it
+     * when native code looks the class up by name (storyboards,
+     * `NSClassFromString`, manifest entries) or when the build minifies class
+     * names. Without it the runtime derives a name from the JS class name.
+     */
+    name?: string;
+    /**
+     * Registers the native class when the class is defined rather than on
+     * first use, for classes native code only finds by name (storyboards,
+     * `NSClassFromString`).
+     */
+    eager?: boolean;
+  }
+
+  /**
+   * The options object native code passes when it starts the construction.
+   * Every native subclass's constructor must accept it, which is how
+   * {@link NativeClass} rejects a constructor that takes anything but nothing
+   * or one options object. A class that declares no constructor keeps its
+   * base's typed overloads, which no decorator type can change.
+   */
+  export type NativeBornOptions = {
+    readonly [initializer.native]: NativeInit;
+    readonly [initializer.args]?: never;
+  };
+
+  /**
+   * The instance members a class's platform options require it to implement,
+   * one key per platform as in {@link NativeClassPlatformOptions}: each
+   * platform's typings add their key, computing the members from the options
+   * `O`. On iOS these are the methods `ios.exposedMethods` declares.
+   */
+  export interface NativeClassMembers<O> {}
+
+  /** The instance members options `O` require, across every included platform. */
+  export type NativeClassInstance<O> = {
+    [K in keyof NativeClassMembers<O>]: (members: NativeClassMembers<O>[K]) => void;
+  }[keyof NativeClassMembers<O>] extends (members: infer I) => void
+    ? I
+    : unknown;
+
+  /**
+   * Decorates a class whose instances have the members `I`, which its
+   * {@link NativeClass} options require.
+   */
+  export type NativeClassDecorator<I = unknown> = <
+    C extends abstract new (options: NativeBornOptions) => I,
+  >(
+    target: C,
+    context?: ClassDecoratorContext<C>
+  ) => C;
+
+  /**
+   * Marks a class extending a native class. Works as a standard or legacy
+   * (`experimentalDecorators`) decorator and as a plain call:
+   * `@NativeClass`, `@NativeClass({ ... })`, `NativeClass(class extends NSObject {})`.
+   *
+   * Required on every class that extends a native class, so the class is
+   * known when it is defined: tooling finds native subclasses by it. The
+   * runtime still registers an undecorated one, with a warning naming it.
+   */
+  export function NativeClass<C extends abstract new (options: NativeBornOptions) => any>(
+    target: C,
+    context?: ClassDecoratorContext<C>
+  ): C;
+  // The mapped type rejects unknown top-level keys, which a generic `O`
+  // otherwise lets through without an excess property check. `prototype`
+  // keeps a class the first overload rejected from passing as options through
+  // its static `name`.
+  export function NativeClass<const O extends NativeClassOptions = {}>(
+    options?: O & {
+      readonly [K in Exclude<keyof O, keyof NativeClassOptions>]: never;
+    } & { readonly prototype?: never }
+  ): NativeClassDecorator<NativeClassInstance<O>>;
+
+  // Only what is marked `export` above is exported.
+  export {};
 }
+
+// The same function as the module's, also reachable as a global. Overloads,
+// so they merge with other global declarations of NativeClass.
+declare function NativeClass<
+  C extends abstract new (options: import("ns:interop").NativeBornOptions) => any,
+>(
+  target: C,
+  context?: ClassDecoratorContext<C>
+): C;
+declare function NativeClass<const O extends import("ns:interop").NativeClassOptions = {}>(
+  options?: O & {
+    readonly [K in Exclude<keyof O, keyof import("ns:interop").NativeClassOptions>]: never;
+  } & { readonly prototype?: never }
+): import("ns:interop").NativeClassDecorator<import("ns:interop").NativeClassInstance<O>>;
