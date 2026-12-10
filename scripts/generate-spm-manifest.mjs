@@ -1,24 +1,19 @@
 #!/usr/bin/env node
 // Generate ios-spm/Package.swift for a release.
 //
-// A binaryTarget whose Release asset was never uploaded breaks resolution for
-// every consumer of that version (SwiftPM eagerly downloads every binaryTarget
-// in a resolved manifest). Here, the visionOS product/targets are emitted only
-// when the visionOS checksums are provided.
-//
 // Checksums come from the KEY=sha256 env files produced by
 // build_spm_artifacts.sh (one file per platform), passed individually via
-// --checksums and/or collected from a directory via --checksums-dir. The iOS
-// checksums are always required. The visionOS checksums are additionally
-// required when the release channel is anything but "next" (--channel), or
-// when --strict is passed — so a real release can never silently ship an
-// iOS-only manifest.
+// --checksums and/or collected from a directory via --checksums-dir. Every
+// release builds iOS and visionOS, so every checksum is required: a missing one
+// means a Release asset that was never uploaded, and SwiftPM eagerly downloads
+// every binaryTarget in a resolved manifest, so that would break resolution for
+// every consumer of the version.
 import fs from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
 const USAGE = `Usage: node scripts/generate-spm-manifest.mjs --package <Package.swift> --version <version>
-         (--checksums <file> ... | --checksums-dir <dir>) [--channel <tag>] [--strict]
+         (--checksums <file> ... | --checksums-dir <dir>)
 
   --package        path to the ios-spm Package.swift to (over)write
   --version        release version the manifest pins (nsVersion + asset URLs)
@@ -26,9 +21,6 @@ const USAGE = `Usage: node scripts/generate-spm-manifest.mjs --package <Package.
                    (repeatable)
   --checksums-dir  directory to scan for checksums-*.env files (e.g. the merged
                    spm-artifacts download)
-  --channel        npm dist-tag of this release; any channel other than "next"
-                   requires the full checksum set (implies --strict)
-  --strict         require the visionOS checksums regardless of channel
   -h, --help       show this help`;
 
 let values;
@@ -39,8 +31,6 @@ try {
       version: { type: "string" },
       checksums: { type: "string", multiple: true, default: [] },
       "checksums-dir": { type: "string" },
-      channel: { type: "string" },
-      strict: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
     },
   }));
@@ -58,7 +48,6 @@ const opts = {
   package: values.package,
   version: values.version,
   checksums: [...values.checksums],
-  strict: values.strict || (values.channel !== undefined && values.channel !== "next"),
 };
 
 const checksumsDir = values["checksums-dir"];
@@ -89,18 +78,16 @@ if (!VERSION_RE.test(opts.version)) {
   process.exit(1);
 }
 
-const IOS_KEYS = [
+const REQUIRED_KEYS = [
   "NS_CHECKSUM_NATIVESCRIPT_IOS",
   "NS_CHECKSUM_TKLIVESYNC_IOS",
   "NS_CHECKSUM_LEAKPROBE_IOS",
   "NS_CHECKSUM_DEFAULTMETADATA_IOS",
-];
-const VISION_KEYS = [
   "NS_CHECKSUM_NATIVESCRIPT_VISIONOS",
   "NS_CHECKSUM_TKLIVESYNC_VISIONOS",
   "NS_CHECKSUM_LEAKPROBE_VISIONOS",
 ];
-const KNOWN_KEYS = new Set([...IOS_KEYS, ...VISION_KEYS]);
+const KNOWN_KEYS = new Set(REQUIRED_KEYS);
 
 // A binaryTarget checksum must be a 64-char lowercase hex SHA-256. Reject
 // anything else now (empty/truncated/uppercase) so we can't emit a manifest
@@ -131,62 +118,20 @@ for (const file of opts.checksums) {
   }
 }
 
-const missingIos = IOS_KEYS.filter((k) => !(k in checksums));
-if (missingIos.length) {
-  console.error(`ERROR: missing iOS checksums: ${missingIos.join(", ")}`);
+const missing = REQUIRED_KEYS.filter((k) => !(k in checksums));
+if (missing.length) {
+  console.error(`ERROR: missing checksums: ${missing.join(", ")}`);
   process.exit(1);
 }
-
-const presentVision = VISION_KEYS.filter((k) => k in checksums);
-if (presentVision.length !== 0 && presentVision.length !== VISION_KEYS.length) {
-  const missing = VISION_KEYS.filter((k) => !(k in checksums));
-  console.error(
-    `ERROR: partial visionOS checksums — have ${presentVision.join(", ")} but missing ${missing.join(", ")}`
-  );
-  process.exit(1);
-}
-const includeVision = presentVision.length === VISION_KEYS.length;
-if (opts.strict && !includeVision) {
-  console.error(
-    "ERROR: this channel requires the visionOS checksums (a non-next release must ship the full manifest)"
-  );
-  process.exit(1);
-}
-
-// XROS_DEPLOYMENT_TARGET of the frameworks; .v2 needs tools-version 6.0.
-const visionPlatform = includeVision ? `\n        .visionOS("2.0"),` : "";
-const visionProduct = includeVision
-  ? `\n        // visionOS family (xros + xrsimulator)
-        .library(name: "NativeScriptVisionOS", targets: ["NativeScriptVisionOS", "TKLiveSyncVisionOS", "NativeScriptLeakProbeVisionOS"]),`
-  : "";
-const visionTargets = includeVision
-  ? `
-        .binaryTarget(
-            name: "NativeScriptVisionOS",
-            url: "\\(releaseBase)/NativeScript.visionos.xcframework.zip",
-            checksum: "${checksums.NS_CHECKSUM_NATIVESCRIPT_VISIONOS}"
-        ),
-        .binaryTarget(
-            name: "TKLiveSyncVisionOS",
-            url: "\\(releaseBase)/TKLiveSync.visionos.xcframework.zip",
-            checksum: "${checksums.NS_CHECKSUM_TKLIVESYNC_VISIONOS}"
-        ),
-        .binaryTarget(
-            name: "NativeScriptLeakProbeVisionOS",
-            url: "\\(releaseBase)/NativeScriptLeakProbe.visionos.xcframework.zip",
-            checksum: "${checksums.NS_CHECKSUM_LEAKPROBE_VISIONOS}"
-        ),`
-  : "";
 
 const manifest = `// swift-tools-version: 5.10
 // The swift-tools-version declares the minimum version of Swift required to build this package.
 //
 // GENERATED FILE — DO NOT EDIT BY HAND.
 // Emitted per release by scripts/generate-spm-manifest.mjs in
-// github.com/NativeScript/ios. The target set mirrors the assets the release
-// publishes: the rolling "next" channel builds iOS only, so its manifests omit
-// the visionOS product/targets (SwiftPM eagerly downloads every binaryTarget
-// in a resolved manifest, and a target without an uploaded asset would break
+// github.com/NativeScript/ios. Every target points at an asset of the
+// release's GitHub Release (SwiftPM eagerly downloads every binaryTarget in a
+// resolved manifest, so a target without an uploaded asset would break
 // resolution for every consumer of that version).
 //
 // Copyright OpenJS Foundation and other contributors, https://openjsf.org
@@ -218,7 +163,9 @@ let package = Package(
     name: "NativeScriptSDK",
     platforms: [
         .iOS(.v15),
-        .macCatalyst(.v15),${visionPlatform}
+        .macCatalyst(.v15),
+        // XROS_DEPLOYMENT_TARGET of the frameworks; .v2 needs tools-version 6.0.
+        .visionOS("2.0"),
     ],
     products: [
         // iOS family (iphoneos + iphonesimulator + Mac Catalyst). Apps built by
@@ -226,7 +173,9 @@ let package = Package(
         .library(name: "NativeScript", targets: ["NativeScript", "TKLiveSync", "NativeScriptLeakProbe"]),
         // For embedding NativeScript into an existing app: also bundles default
         // iOS SDK metadata, used when the host provides none of its own.
-        .library(name: "NativeScriptSDK", targets: ["NativeScript", "TKLiveSync", "NativeScriptLeakProbe", "NativeScriptDefaultMetadata"]),${visionProduct}
+        .library(name: "NativeScriptSDK", targets: ["NativeScript", "TKLiveSync", "NativeScriptLeakProbe", "NativeScriptDefaultMetadata"]),
+        // visionOS family (xros + xrsimulator)
+        .library(name: "NativeScriptVisionOS", targets: ["NativeScriptVisionOS", "TKLiveSyncVisionOS", "NativeScriptLeakProbeVisionOS"]),
     ],
     dependencies: [],
     targets: [
@@ -249,7 +198,22 @@ let package = Package(
             name: "NativeScriptDefaultMetadata",
             url: "\\(releaseBase)/NativeScriptDefaultMetadata.xcframework.zip",
             checksum: "${checksums.NS_CHECKSUM_DEFAULTMETADATA_IOS}"
-        ),${visionTargets}
+        ),
+        .binaryTarget(
+            name: "NativeScriptVisionOS",
+            url: "\\(releaseBase)/NativeScript.visionos.xcframework.zip",
+            checksum: "${checksums.NS_CHECKSUM_NATIVESCRIPT_VISIONOS}"
+        ),
+        .binaryTarget(
+            name: "TKLiveSyncVisionOS",
+            url: "\\(releaseBase)/TKLiveSync.visionos.xcframework.zip",
+            checksum: "${checksums.NS_CHECKSUM_TKLIVESYNC_VISIONOS}"
+        ),
+        .binaryTarget(
+            name: "NativeScriptLeakProbeVisionOS",
+            url: "\\(releaseBase)/NativeScriptLeakProbe.visionos.xcframework.zip",
+            checksum: "${checksums.NS_CHECKSUM_LEAKPROBE_VISIONOS}"
+        ),
     ]
 )
 `;
@@ -258,4 +222,3 @@ fs.writeFileSync(opts.package, manifest);
 
 console.log(`Generated ${opts.package}`);
 console.log(`  version: ${opts.version}`);
-console.log(`  targets: iOS${includeVision ? " + visionOS" : " only (no visionOS checksums provided)"}`);
