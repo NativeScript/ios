@@ -152,20 +152,23 @@ void ResolveMembership(Namespace& ns) {
 
 // The metadata entry `name` stands for in `ns`, or null when the namespace
 // doesn't export it. One name can be declared by several modules; the
-// namespace's own declaration wins over a re-exported one.
-const Meta* FindMeta(const Namespace& ns, const std::string& name) {
+// namespace's own declaration wins over a re-exported one. Entries the
+// running OS version lacks count only when `includeUnavailable` is set.
+const Meta* FindMeta(const Namespace& ns, const std::string& name,
+                     bool includeUnavailable = false) {
   if (ns.own == nullptr) {
     return nullptr;
   }
   const GlobalTable<GlobalTableType::ByJsName>* table = MetaFile::instance()->globalTableJs();
-  const Meta* meta = table->findMetaWhere(name.c_str(), [&ns](const Meta* candidate) {
-    return candidate->isAvailable() && candidate->topLevelModule() == ns.own;
+  const Meta* meta = table->findMetaWhere(name.c_str(), [&](const Meta* candidate) {
+    return (includeUnavailable || candidate->isAvailable()) &&
+           candidate->topLevelModule() == ns.own;
   });
   if (meta != nullptr) {
     return meta;
   }
-  return table->findMetaWhere(name.c_str(), [&ns](const Meta* candidate) {
-    return candidate->isAvailable() &&
+  return table->findMetaWhere(name.c_str(), [&](const Meta* candidate) {
+    return (includeUnavailable || candidate->isAvailable()) &&
            (ns.anyModule || ns.members.count(candidate->topLevelModule()) > 0);
   });
 }
@@ -183,8 +186,14 @@ std::string AbsentMessage(const Namespace& ns, const std::string& name, bool mis
            "' is in this app's metadata but missing at runtime (a newer OS, or a library the "
            "app doesn't link)";
   }
-  if (name.find('\0') == std::string::npos && ArgConverter::GetMeta(name) != nullptr) {
-    return "'" + name + "' is not exported by '" + ns.specifier + "'";
+  // Metadata lookups compare C strings.
+  if (name.find('\0') == std::string::npos) {
+    if (FindMeta(ns, name, /*includeUnavailable*/ true) != nullptr) {
+      return "'" + name + "' from '" + ns.specifier + "' is not available on this OS version";
+    }
+    if (ArgConverter::GetMeta(name) != nullptr) {
+      return "'" + name + "' is not exported by '" + ns.specifier + "'";
+    }
   }
   return "'" + name + "' from '" + ns.specifier +
          "' is not in this app's metadata (excluded, or unavailable on this target)";

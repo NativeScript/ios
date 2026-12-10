@@ -247,6 +247,9 @@ describe("ns:native", function () {
                 nsNative.resolve(FIXTURES + "/TNSClassMissingAtRuntime");
             }).toThrowError(/TNSClassMissingAtRuntime.*missing at runtime/);
             expect(function () {
+                nsNative.resolve(FIXTURES + "/TNSInterfaceNeverAvailable");
+            }).toThrowError(/TNSInterfaceNeverAvailable.*not available on this OS version/);
+            expect(function () {
                 nsNative.resolve("ns:native/ios/Foundation/UIView");
             }).toThrowError(/'UIView' is not exported by 'ns:native\/ios\/Foundation'/);
             expect(function () {
