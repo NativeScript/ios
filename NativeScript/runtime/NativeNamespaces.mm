@@ -183,7 +183,7 @@ std::string AbsentMessage(const Namespace& ns, const std::string& name, bool mis
            "' is in this app's metadata but missing at runtime (a newer OS, or a library the "
            "app doesn't link)";
   }
-  if (ArgConverter::GetMeta(name) != nullptr) {
+  if (name.find('\0') == std::string::npos && ArgConverter::GetMeta(name) != nullptr) {
     return "'" + name + "' is not exported by '" + ns.specifier + "'";
   }
   return "'" + name + "' from '" + ns.specifier +

@@ -169,6 +169,9 @@ describe("ns:native", function () {
         expect(ns["TNSApi\0suffix"]).toBeUndefined();
         expect("TNSApi\0suffix" in ns).toBe(false);
         expect(nsNative.tryResolve(FIXTURES + "/TNSApi\0suffix")).toBeUndefined();
+        expect(function () {
+            nsNative.resolve(FIXTURES + "/TNSApi\0suffix");
+        }).toThrowError(/not in this app's metadata/);
         expect(nsNative.resolve(FIXTURES + "/TNSApi")).toBe(TNSApi);
     });
 
