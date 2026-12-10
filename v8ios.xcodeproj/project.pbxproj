@@ -28,6 +28,9 @@
 		3CAE20122F900002002ACC81 /* Messaging.h in Headers */ = {isa = PBXBuildFile; fileRef = 3CAE20022F900002002ACC81 /* Messaging.h */; };
 		3CAE30112F900003002ACC81 /* ExternalMemory.mm in Sources */ = {isa = PBXBuildFile; fileRef = 3CAE30012F900003002ACC81 /* ExternalMemory.mm */; };
 		3CAE30122F900003002ACC81 /* ExternalMemory.h in Headers */ = {isa = PBXBuildFile; fileRef = 3CAE30022F900003002ACC81 /* ExternalMemory.h */; };
+		3CAE70112F900007002ACC81 /* HeapGrowth.mm in Sources */ = {isa = PBXBuildFile; fileRef = 3CAE70012F900007002ACC81 /* HeapGrowth.mm */; };
+		3CAE70122F900007002ACC81 /* HeapGrowth.h in Headers */ = {isa = PBXBuildFile; fileRef = 3CAE70022F900007002ACC81 /* HeapGrowth.h */; };
+		3CAE70132F900007002ACC81 /* HeapGrowthPolicy.h in Headers */ = {isa = PBXBuildFile; fileRef = 3CAE70032F900007002ACC81 /* HeapGrowthPolicy.h */; };
 		3CAE10142F900001002ACC81 /* Base64.h in Headers */ = {isa = PBXBuildFile; fileRef = 3CAE10042F900001002ACC81 /* Base64.h */; };
 		3CAE10152F900001002ACC81 /* LazyGlobals.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 3CAE10052F900001002ACC81 /* LazyGlobals.cpp */; };
 		3CAE10162F900001002ACC81 /* LazyGlobals.h in Headers */ = {isa = PBXBuildFile; fileRef = 3CAE10062F900001002ACC81 /* LazyGlobals.h */; };
@@ -127,6 +130,7 @@
 		C293751A229FC1600075CB16 /* TNSMethodCalls.m in Sources */ = {isa = PBXBuildFile; fileRef = C29374F2229FC1600075CB16 /* TNSMethodCalls.m */; };
 		C293751B229FC1600075CB16 /* TNSTestNativeCallbacks.m in Sources */ = {isa = PBXBuildFile; fileRef = C29374F4229FC1600075CB16 /* TNSTestNativeCallbacks.m */; };
 		C293751C229FC1600075CB16 /* TNSFunctions.m in Sources */ = {isa = PBXBuildFile; fileRef = C29374F6229FC1600075CB16 /* TNSFunctions.m */; };
+		3CAE70312F900007002ACC81 /* TNSHeapGrowth.mm in Sources */ = {isa = PBXBuildFile; fileRef = 3CAE70212F900007002ACC81 /* TNSHeapGrowth.mm */; };
 		C293751D229FC1600075CB16 /* TNSTestCommon.m in Sources */ = {isa = PBXBuildFile; fileRef = C29374F8229FC1600075CB16 /* TNSTestCommon.m */; };
 		C293751E229FC1600075CB16 /* TNSDeclarationConflicts.m in Sources */ = {isa = PBXBuildFile; fileRef = C29374FB229FC1600075CB16 /* TNSDeclarationConflicts.m */; };
 		C293751F229FC1600075CB16 /* TNSBridgedTypes.m in Sources */ = {isa = PBXBuildFile; fileRef = C29374FE229FC1600075CB16 /* TNSBridgedTypes.m */; };
@@ -563,6 +567,9 @@
 		3CAE20022F900002002ACC81 /* Messaging.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.h; path = Messaging.h; sourceTree = "<group>"; };
 		3CAE30012F900003002ACC81 /* ExternalMemory.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = ExternalMemory.mm; sourceTree = "<group>"; };
 		3CAE30022F900003002ACC81 /* ExternalMemory.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ExternalMemory.h; sourceTree = "<group>"; };
+		3CAE70012F900007002ACC81 /* HeapGrowth.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = HeapGrowth.mm; sourceTree = "<group>"; };
+		3CAE70022F900007002ACC81 /* HeapGrowth.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = HeapGrowth.h; sourceTree = "<group>"; };
+		3CAE70032F900007002ACC81 /* HeapGrowthPolicy.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = HeapGrowthPolicy.h; sourceTree = "<group>"; };
 		3CAE10042F900001002ACC81 /* Base64.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.h; path = Base64.h; sourceTree = "<group>"; };
 		3CAE10052F900001002ACC81 /* LazyGlobals.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = LazyGlobals.cpp; sourceTree = "<group>"; };
 		3CAE10062F900001002ACC81 /* LazyGlobals.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.h; path = LazyGlobals.h; sourceTree = "<group>"; };
@@ -674,6 +681,7 @@
 		C29374F4229FC1600075CB16 /* TNSTestNativeCallbacks.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = TNSTestNativeCallbacks.m; sourceTree = "<group>"; };
 		C29374F6229FC1600075CB16 /* TNSFunctions.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = TNSFunctions.m; sourceTree = "<group>"; };
 		C29374F7229FC1600075CB16 /* TNSFunctions.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = TNSFunctions.h; sourceTree = "<group>"; };
+		3CAE70212F900007002ACC81 /* TNSHeapGrowth.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = TNSHeapGrowth.mm; sourceTree = "<group>"; };
 		C29374F8229FC1600075CB16 /* TNSTestCommon.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = TNSTestCommon.m; sourceTree = "<group>"; };
 		C29374F9229FC1600075CB16 /* TestFixtures.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = TestFixtures.h; sourceTree = "<group>"; };
 		C29374FB229FC1600075CB16 /* TNSDeclarationConflicts.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = TNSDeclarationConflicts.m; sourceTree = "<group>"; };
@@ -1375,6 +1383,7 @@
 			children = (
 				C29374F6229FC1600075CB16 /* TNSFunctions.m */,
 				C29374F7229FC1600075CB16 /* TNSFunctions.h */,
+				3CAE70212F900007002ACC81 /* TNSHeapGrowth.mm */,
 			);
 			path = Functions;
 			sourceTree = "<group>";
@@ -1768,6 +1777,9 @@
 				3CAE20022F900002002ACC81 /* Messaging.h */,
 				3CAE30012F900003002ACC81 /* ExternalMemory.mm */,
 				3CAE30022F900003002ACC81 /* ExternalMemory.h */,
+				3CAE70012F900007002ACC81 /* HeapGrowth.mm */,
+				3CAE70022F900007002ACC81 /* HeapGrowth.h */,
+				3CAE70032F900007002ACC81 /* HeapGrowthPolicy.h */,
 				3CAE10042F900001002ACC81 /* Base64.h */,
 				3CAE10052F900001002ACC81 /* LazyGlobals.cpp */,
 				3CAE10062F900001002ACC81 /* LazyGlobals.h */,
@@ -1945,6 +1957,8 @@
 				3CAE10142F900001002ACC81 /* Base64.h in Headers */,
 				3CAE20122F900002002ACC81 /* Messaging.h in Headers */,
 				3CAE30122F900003002ACC81 /* ExternalMemory.h in Headers */,
+				3CAE70122F900007002ACC81 /* HeapGrowth.h in Headers */,
+				3CAE70132F900007002ACC81 /* HeapGrowthPolicy.h in Headers */,
 				3CAE10162F900001002ACC81 /* LazyGlobals.h in Headers */,
 				3CFCA0042E5A0001002ACC81 /* AnimationFrame.hpp in Headers */,
 				C2C8EE7222CE323C001F8CEC /* ConcurrentMap.h in Headers */,
@@ -2636,6 +2650,7 @@
 				C2937523229FC1600075CB16 /* TNSReturnsUnmanaged.m in Sources */,
 				C2937517229FC1600075CB16 /* TNSInheritance.m in Sources */,
 				C293751C229FC1600075CB16 /* TNSFunctions.m in Sources */,
+				3CAE70312F900007002ACC81 /* TNSHeapGrowth.mm in Sources */,
 				C2937529229FC1600075CB16 /* TNSPrimitivePointers.m in Sources */,
 				C2937527229FC1600075CB16 /* TNSPrimitives.m in Sources */,
 				C2937521229FC1600075CB16 /* TNSApi.m in Sources */,
@@ -2713,6 +2728,7 @@
 				3CAE10132F900001002ACC81 /* Base64.cpp in Sources */,
 				3CAE20112F900002002ACC81 /* Messaging.cpp in Sources */,
 				3CAE30112F900003002ACC81 /* ExternalMemory.mm in Sources */,
+				3CAE70112F900007002ACC81 /* HeapGrowth.mm in Sources */,
 				3CAE10152F900001002ACC81 /* LazyGlobals.cpp in Sources */,
 				3CFCA0032E5A0001002ACC81 /* AnimationFrame.mm in Sources */,
 				C298C027233C9AEA000DDF54 /* TSHelpers.cpp in Sources */,

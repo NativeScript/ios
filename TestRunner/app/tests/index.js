@@ -149,6 +149,7 @@ require("./BlockCacheRaceTests");
 require("./WorkerConcurrentStartupTests");
 require("./WorkerOptionsTests");
 require("./WorkerResourceLimitsTests");
+require("./HeapGrowthTests");
 require("./MessagingTests");
 require("./DeclarationConflicts");
 //
