@@ -39,6 +39,10 @@ declare module "ns:interop/ios" {
 }
 
 declare module "ns:interop" {
+  import type { NativeModules } from "ns:native";
+
+  type InstanceOf<C> = C extends abstract new (...args: any) => infer I ? I : never;
+
   export interface NativeInit {
     /**
      * The initializer Objective-C called, or `null` when the object reached
@@ -62,13 +66,17 @@ declare module "ns:interop" {
        * key is both the selector and the name of the method implementing it,
        * and the decorated class must implement it with the declared types: an
        * `interop.types` entry stands for its value type, a class or protocol
-       * for its instances.
+       * for its instances. A key whose value is `undefined` exposes nothing.
        */
       exposedMethods?: {
-        readonly [selector: string]: {
-          readonly returns: Type<any> | NativeTypeReference;
-          readonly params?: readonly (Type<any> | NativeTypeReference)[];
-        };
+        // `undefined` admits the `key?: undefined` TypeScript adds to each
+        // branch of a union of object literals.
+        readonly [selector: string]:
+          | {
+              readonly returns: Type<any> | NativeTypeReference;
+              readonly params?: readonly (Type<any> | NativeTypeReference)[];
+            }
+          | undefined;
       };
     };
   }
@@ -80,29 +88,107 @@ declare module "ns:interop" {
   type NativeTypeReference = { readonly prototype: unknown };
 
   export interface NativeClassMembers<O> {
-    ios: O extends { readonly ios?: { readonly exposedMethods?: infer M } }
-      ? ExposedMethods<M>
-      : unknown;
+    ios: ExposedMembers<O>;
   }
+
+  /**
+   * The methods `ios.exposedMethods` declares, for every value options typed
+   * as a union (a conditional expression) can hold: each branch adds its
+   * methods, and a branch without any removes none.
+   */
+  type ExposedMembers<O> = (
+    O extends { readonly ios?: infer Ios }
+      ? Ios extends { readonly exposedMethods?: infer M }
+        ? M extends unknown
+          ? (members: ExposedMethods<M>) => void
+          : never
+        : (members: unknown) => void
+      : (members: unknown) => void
+  ) extends (members: infer I) => void
+    ? I
+    : unknown;
 
   /**
    * The methods an `ios.exposedMethods` object declares. Only literal keys
    * are required: options typed as the broad `NativeClassOptions` name none.
    */
   type ExposedMethods<M> = {
-    [Selector in keyof M as string extends Selector ? never : Selector]: (
-      ...args: M[Selector] extends { readonly params: infer P extends readonly unknown[] }
-        ? { -readonly [I in keyof P]: ExposedValue<P[I]> }
-        : []
-    ) => M[Selector] extends { readonly returns: infer R } ? ExposedValue<R, null> : void;
+    [Selector in keyof M as string extends Selector
+      ? never
+      : M[Selector] extends undefined
+        ? never
+        : Selector]: (
+      ...args: ExposedParams<NonNullable<M[Selector]>>
+    ) => NonNullable<M[Selector]> extends { readonly returns: infer R } ? ExposedReturn<R> : void;
   };
 
+  type ExposedParams<S> = S extends { readonly params?: infer P }
+    ? NonNullable<P> extends infer L extends readonly unknown[]
+      ? { -readonly [I in keyof L]: ExposedParam<L[I]> }
+      : []
+    : [];
+
+  type IsAny<T> = 0 extends 1 & T ? true : false;
+
+  type FoundationInstance<K extends string> = NativeModules extends {
+    "ns:native/ios/Foundation": infer F;
+  }
+    ? K extends keyof F
+      ? InstanceOf<F[K]>
+      : any
+    : any;
+  type NSObjectInstance = NativeModules extends {
+    "ns:native/ios/ObjectiveC": { NSObject: infer C };
+  }
+    ? InstanceOf<C>
+    : any;
+
   /**
-   * The JS value of a native type: an `interop.types` entry, a class or a
-   * protocol. `Type` is tested first: as a callable, it has a `prototype`.
+   * What a JS implementation receives for a parameter of native type `T`: an
+   * `interop.types` entry's value type, or for a class or protocol its
+   * instances or `null`. Objects of some Foundation classes arrive as JS
+   * values instead: NSString as a string, NSNumber (but NSDecimalNumber) as a
+   * number or boolean, NSDate as a Date. A class descriptor of that family
+   * takes those, and `NSObject` all of them. Without the `ns:native`
+   * Foundation typings an object parameter is `any`. `Type` is tested before
+   * `prototype`: as a callable, it has one.
    */
-  type ExposedValue<T, Nil = never> =
-    T extends Type<infer V> ? V : T extends { prototype: infer Instance } ? Instance | Nil : any;
+  type ExposedParam<T> =
+    IsAny<T> extends true
+      ? any
+      : T extends Type<infer V>
+        ? V
+        : T extends { prototype: infer I }
+          ? IsAny<FoundationInstance<"NSString">> extends true
+            ? any
+            : ExposedObjectParam<I> | null
+          : any;
+
+  type ExposedObjectParam<I> = [I] extends [FoundationInstance<"NSString">]
+    ? string
+    : [I] extends [FoundationInstance<"NSDate">]
+      ? Date
+      : [I] extends [FoundationInstance<"NSDecimalNumber">]
+        ? I
+        : [I] extends [FoundationInstance<"NSNumber">]
+          ? I | number | boolean
+          : [I, NSObjectInstance] extends [NSObjectInstance, I]
+            ? I | string | number | boolean | Date
+            : I;
+
+  /**
+   * What a JS implementation may return for native type `T`: an
+   * `interop.types` entry's value type, or for a class or protocol its
+   * instances, `null`, or a string where an NSString fits.
+   */
+  type ExposedReturn<T> =
+    IsAny<T> extends true
+      ? any
+      : T extends Type<infer V>
+        ? V
+        : T extends { prototype: infer I }
+          ? I | null | (FoundationInstance<"NSString"> extends I ? string : never)
+          : any;
 
   // Only what is marked `export` above is exported.
   export {};

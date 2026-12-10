@@ -903,7 +903,11 @@ runs for every instance, including the ones native code creates, and takes
 one options object (NativeScript/rfcs#56):
 
 - `[initializer.args]` picks the native initializer by its tokens, e.g.
-  `{ frame }` for `initWithFrame:`. Without it the plain `init` runs.
+  `{ frame }` for `initWithFrame:`. Without it, `new` runs the plain `init`.
+  When native code started the construction, the runtime prefills the tokens
+  of the initializer it called, if it takes any, and options passed on
+  without other tokens run that initializer. An object native code created
+  already initialized runs none.
 - `[initializer.native]` is present when native code started the
   construction. It holds a frozen object: `args`, the native call's
   arguments, plus the platform's name for the call (on iOS `selector`, the
@@ -930,7 +934,16 @@ initializer tokens its callers may pass. Without `I` they may pass none, and
 the options still go on to the base constructor. A class whose callers choose
 the initializer, or that reads the tokens the runtime fills in when native
 code created the object, declares the base's: `Args<{ owner: Owner },
-UITableViewCell.Initializers>`.
+UITableViewCell.Initializers>`. The `[initializer.native]` check narrows
+`Args` only under `strictNullChecks`; without it, check for one of the class's
+own keys (`"owner" in options`).
+
+Without `[initializer.args]`, `super(options)` throws when the string keys of
+`options` are exactly the tokens of one of the base's initializers (`{ frame }`
+on a `UIView` subclass), rather than run `init` with them ignored. A class
+whose own options would match passes `super` an object without them once
+`[initializer.native]` is ruled out: `const { frame, ...rest } = options;
+super(rest);`.
 
 `NativeClass` works as a standard or legacy (`experimentalDecorators`)
 decorator and as a plain call (`NativeClass(class extends NSObject {})`),
@@ -943,15 +956,19 @@ takes anything but nothing or one options object, though not a class that
 declares no constructor and so keeps its base's. They also reject a class
 missing a member its platform options require, or implementing it with other
 types: on iOS, each method `ios.exposedMethods` declares, typed from its
-`returns` and `params` (an `interop.types` entry stands for its value type, a
-class or protocol for its instances, and an object return may be `null`).
-Each platform's typings add the members they require to
-`NativeClassMembers<O>`.
+`returns` and `params`, as the values the bridge converts. An `interop.types`
+entry stands for its value type. A class or protocol stands for its instances
+or `null`, except that NSString objects reach JS as strings, NSNumber (but
+NSDecimalNumber) as numbers or booleans and NSDate as `Date`: a parameter of
+those classes takes the JS value, and an `NSObject` parameter any of them. An
+object return may also be a string where an NSString fits. Options typed as a
+union require the methods of every branch. Each platform's typings add the
+members they require to `NativeClassMembers<O>`.
 
 | option | description |
 |---|---|
-| `name` | The native class name: the Objective-C class name on iOS, the Java fully qualified class name on Android, where it takes over from `@JavaProxy`. Set it when native code looks the class up by name (storyboards, `NSClassFromString`, manifest entries) or when the build minifies class names. Without it the runtime derives a name from the JS class name (on iOS, made unique). |
-| `eager` | Registers the class when it is defined rather than on first use, for classes native code only finds by name (storyboards, `NSClassFromString`). |
+| `name` | The native class name: the Objective-C class name on iOS, the Java fully qualified class name on Android, where it takes over from `@JavaProxy`. Set it when native code looks the class up by name (storyboards, `NSClassFromString`, manifest entries) or when the build minifies class names. Without it the runtime derives a name from the JS class name. On iOS either name can be registered with a suffix: a name already taken gets a numeric one (`MyView1`), and a class defined in a worker gets the worker's (`MyView_2`). Lookup by the unsuffixed name does not find such a class. |
+| `eager` | Registers the class when it is defined rather than on first use, for classes native code only finds by name (storyboards, `NSClassFromString`). On iOS a worker ignores it: its class names are suffixed, so it registers on first use. |
 | `id` | Reserved for tooling; see below. |
 | `ios` | `{ protocols, exposedMethods }`: the protocols the class adopts, and methods to expose to Objective-C with explicit types. iOS-only: other runtimes ignore the key. |
 
@@ -965,7 +982,10 @@ a `TypeError` naming the `ios` key.
 deprecated. A class that declares one of them, in its body or through the legacy
 `@ObjCClass` and `@ObjCMethod` decorators, gets a warning when it registers.
 When it also sets the matching option, the option wins and the static is
-ignored. A subclass inherits what its ES bases declare either way.
+ignored. A subclass inherits what its ES bases declare either way. The statics
+are read when the class registers, so a class that reaches native code in a
+static block registers without the statics defined after that block; the
+options do not have this problem.
 
 `id` is a stable identity for the class's definition site, meant to be
 assigned by build tooling rather than written by hand, e.g.

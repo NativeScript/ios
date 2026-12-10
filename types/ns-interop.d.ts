@@ -164,8 +164,11 @@ declare module "ns:interop" {
   export namespace initializer {
     /**
      * Picks the native initializer: an object of its tokens, e.g.
-     * `{ frame }` for `initWithFrame:`. Without it the base class's plain
-     * `init` runs.
+     * `{ frame }` for `initWithFrame:`. Without it, `new` runs the base
+     * class's plain `init`. When native code started the construction, the
+     * runtime prefills the tokens of the initializer it called, if it takes
+     * any, and options passed on without other tokens run that initializer.
+     * An object native code created already initialized runs none.
      */
     const args: unique symbol;
     /**
@@ -206,7 +209,15 @@ declare module "ns:interop" {
    *
    * When native code created the object, `T`'s keys are absent: the object
    * carries only the runtime's entries, so the constructor must check
-   * `[initializer.native]` before reading them.
+   * `[initializer.native]` before reading them. That check narrows `Args`
+   * only under `strictNullChecks`; without it, check for one of `T`'s keys
+   * (`"owner" in options`).
+   *
+   * Without `[initializer.args]`, `super(options)` throws when the string
+   * keys of `options` are exactly the tokens of one of the base's
+   * initializers (`{ frame }` on a UIView subclass), rather than run `init`
+   * with them ignored. A class whose own options would match passes `super`
+   * an object without them.
    *
    * ```ts
    * class Cell extends UITableViewCell {
@@ -254,22 +265,31 @@ declare module "ns:interop" {
      * when native code looks the class up by name (storyboards,
      * `NSClassFromString`, manifest entries) or when the build minifies class
      * names. Without it the runtime derives a name from the JS class name.
+     * Either name can be registered with a suffix (on iOS, when the name is
+     * taken or the class is defined in a worker), which lookup by the
+     * unsuffixed name does not find.
      */
     name?: string;
     /**
      * Registers the native class when the class is defined rather than on
      * first use, for classes native code only finds by name (storyboards,
-     * `NSClassFromString`).
+     * `NSClassFromString`). An iOS worker ignores it, as its class names are
+     * suffixed.
      */
     eager?: boolean;
   }
 
   /**
-   * The options object native code passes when it starts the construction.
-   * Every native subclass's constructor must accept it, which is how
-   * {@link NativeClass} rejects a constructor that takes anything but nothing
-   * or one options object. A class that declares no constructor keeps its
-   * base's typed overloads, which no decorator type can change.
+   * What every native subclass's constructor must accept, since native code
+   * can start the construction. {@link NativeClass} rejects by it a
+   * constructor that takes anything but nothing or one options object; a
+   * class that declares no constructor keeps its base's typed overloads,
+   * which no decorator type can change.
+   *
+   * Not the whole object the runtime passes: `[initializer.args]` can hold
+   * the tokens of the initializer native code called, and is typed `never`
+   * here so that a constructor taking `Args<T, I>` matches for every `I`.
+   * Read them through `Args<T, I>`.
    */
   export type NativeBornOptions = {
     readonly [initializer.native]: NativeInit;
