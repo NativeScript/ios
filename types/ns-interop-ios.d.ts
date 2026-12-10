@@ -66,7 +66,9 @@ declare module "ns:interop" {
        * key is both the selector and the name of the method implementing it,
        * and the decorated class must implement it with the declared types: an
        * `interop.types` entry stands for its value type, a class or protocol
-       * for its instances. A key whose value is `undefined` exposes nothing.
+       * for its instances or `null`, with NSString, NSNumber and NSDate
+       * parameters taking the JS values the bridge converts them to. A key
+       * whose value is `undefined` exposes nothing.
        */
       exposedMethods?: {
         // `undefined` admits the `key?: undefined` TypeScript adds to each
