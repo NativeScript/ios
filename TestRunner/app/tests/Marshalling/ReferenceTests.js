@@ -561,6 +561,20 @@ describe(module.id, function () {
         expect(array.objectAtIndex(3).class()).toBe(NSObject);
     });
 
+    it("NSArrayWithObjectsFromPointer", function () {
+        var handle = interop.alloc(2 * interop.sizeof(interop.types.id));
+        var reference = new interop.Reference(interop.types.id, handle);
+        var first = NSObject.new();
+        var second = NSObject.new();
+        reference[0] = first;
+        reference[1] = second;
+
+        var array = NSArray.arrayWithObjectsCount(handle, 2);
+        expect(array.count).toBe(2);
+        expect(array.objectAtIndex(0)).toBe(first);
+        expect(array.objectAtIndex(1)).toBe(second);
+    });
+
     it("SmallArrayBuffer", function () {
         var view = new Int32Array([1, 2, 3, 4, 5, 0]);
         functionWithIntIncompleteArray(view);

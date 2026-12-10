@@ -840,7 +840,10 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
     bool isArrayBuffer = false;
     void* data = tns::TryGetBufferFromArrayBuffer(arg, isArrayBuffer);
     if (!isArrayBuffer) {
-      data = Reference::GetWrappedPointer(context, arg, typeEncoding);
+      BaseDataWrapper* wrapper = tns::GetValue(isolate, arg);
+      data = wrapper != nullptr && wrapper->Type() == WrapperType::Pointer
+                 ? static_cast<PointerWrapper*>(wrapper)->Data()
+                 : Reference::GetWrappedPointer(context, arg, typeEncoding);
     }
     Interop::SetValue(dest, data);
   } else if (typeEncoding->type == BinaryTypeEncodingType::ConstantArrayEncoding) {
