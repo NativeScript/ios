@@ -924,6 +924,14 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
       return;
     }
 
+    if (ClassBuilder::MayBeESClass(obj)) {
+      Class ensured = ClassBuilder::EnsureExtendedClass(context, obj.As<v8::Function>());
+      if (ensured != nil) {
+        Interop::SetValue(dest, ensured);
+        return;
+      }
+    }
+
     bool isNSArray = false;
     if (typeEncoding->type == BinaryTypeEncodingType::InterfaceDeclarationReference) {
       std::string name = typeEncoding->details.interfaceDeclarationReference.name.valuePtr();

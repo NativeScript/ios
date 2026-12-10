@@ -598,6 +598,23 @@ describe(module.id, function () {
         expect(object.isKindOfClass(NSObject)).toBe(true);
     });
 
+    it('ESClassPassedAsIdArgument', function () {
+        class ESIdArgObject extends NSObject {
+        }
+
+        // An `id` parameter gets the class too, the same native object every time
+        var array = NSMutableArray.new();
+        array.addObject(ESIdArgObject);
+        expect(NSClassFromString('ESIdArgObject')).toBe(ESIdArgObject);
+        expect(array.containsObject(ESIdArgObject)).toBe(true);
+        expect(array.indexOfObject(ESIdArgObject)).toBe(0);
+
+        // A function outside a native hierarchy still goes over as an object
+        var plain = function () { };
+        array.addObject(plain);
+        expect(array.count).toBe(2);
+    });
+
     it('ESClassStaticCallThroughProxy', function () {
         class ESProxiedStaticObject extends TNSDerivedInterface {
         }
