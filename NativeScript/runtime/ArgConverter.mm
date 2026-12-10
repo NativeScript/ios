@@ -1616,8 +1616,8 @@ static std::string FormatTokens(const std::vector<std::string>& tokens) {
 
 namespace {
 
-// The initializers a class implements, indexed by their constructor tokens sorted and
-// ':'-joined, so matching super(...) options never rescans metadata.
+// The initializers a class implements, indexed by SortedTokensKey of their constructor
+// tokens, so matching super(...) options never rescans metadata.
 struct InitializerTokenTable {
   struct Entry {
     const MethodMeta* meta;
@@ -1631,12 +1631,15 @@ struct InitializerTokenTablesState {
   robin_hood::unordered_map<Class, std::unique_ptr<InitializerTokenTable>> tables;
 };
 
+// Length-prefixed: JS keys may contain any character, so no separator alone keeps
+// { 'a:b': x } from colliding with { a, b }.
 std::string SortedTokensKey(std::vector<std::string> tokens) {
   std::sort(tokens.begin(), tokens.end());
   std::string key;
   for (const std::string& token : tokens) {
-    key += token;
+    key += std::to_string(token.size());
     key += ':';
+    key += token;
   }
   return key;
 }

@@ -159,6 +159,17 @@ describe(module.id, function () {
             new ESUnknownTokensObject();
         }).toThrowError(/No initializer of ESUnknownTokensObject takes \{ primitve \}/);
 
+        // Tokens are matched as separate keys, whatever characters a key holds
+        class ESJoinedTokensObject extends TNSCInterface {
+            constructor() {
+                super({ [interop.initializer.args]: { 'andInt:int': 5 } });
+            }
+        }
+
+        expect(function () {
+            new ESJoinedTokensObject();
+        }).toThrowError(/No initializer of ESJoinedTokensObject takes \{ andInt:int \}/);
+
         class ESForgedNativeObject extends TNSCInterface {
             constructor() {
                 super({ [interop.initializer.native]: { selector: 'init', args: [] } });
