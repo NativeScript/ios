@@ -13,7 +13,8 @@
 // Every channel, "next" included, builds ios and visionos: an app that targets
 // iOS and visionOS needs @nativescript/ios and @nativescript/visionos at the
 // same version, built from the same commit. tvos builds only for real releases
-// (npm tag other than "next"). Each entry carries `target` (package identity,
+// (npm tag other than "next"), unless a workflow_dispatch sets include_tvos
+// (--include-tvos true). Each entry carries `target` (package identity,
 // @nativescript/<target>) and `script` (the npm build script; note the vision
 // script is build-vision).
 //
@@ -25,18 +26,21 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 
-const USAGE = `Usage: node scripts/resolve-release.mjs [--version <version>]
+const USAGE = `Usage: node scripts/resolve-release.mjs [--version <version>] [--include-tvos <true|false>]
 
-  --version   release version to cut (leading "v" allowed); empty or omitted
-              resolves from GITHUB_REF (v* tag) or falls back to a rolling
-              "next" prerelease
-  -h, --help  show this help`;
+  --version       release version to cut (leading "v" allowed); empty or
+                  omitted resolves from GITHUB_REF (v* tag) or falls back to a
+                  rolling "next" prerelease
+  --include-tvos  "true" adds the tvos target on the "next" channel as well;
+                  empty or "false" leaves it to real releases
+  -h, --help      show this help`;
 
 let values;
 try {
   ({ values } = parseArgs({
     options: {
       version: { type: "string", default: "" },
+      "include-tvos": { type: "string", default: "" },
       help: { type: "boolean", short: "h", default: false },
     },
   }));
@@ -57,6 +61,12 @@ const runScript = (script, args = []) =>
     .trim();
 
 const inputVersion = values.version.trim();
+const includeTvosInput = values["include-tvos"].trim();
+if (!["", "true", "false"].includes(includeTvosInput)) {
+  console.error(`ERROR: --include-tvos must be "true" or "false", got "${includeTvosInput}"`);
+  process.exit(1);
+}
+const includeTvos = includeTvosInput === "true";
 const ref = process.env.GITHUB_REF || "";
 
 let version;
@@ -83,7 +93,7 @@ const targets = [
   { target: "ios", script: "build-ios" },
   { target: "visionos", script: "build-vision" },
 ];
-if (tag !== "next") {
+if (tag !== "next" || includeTvos) {
   targets.push({ target: "tvos", script: "build-tvos" });
 }
 const matrix = JSON.stringify({ include: targets });

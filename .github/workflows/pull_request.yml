@@ -46,13 +46,15 @@ jobs:
       - uses: ./.github/actions/setup-build-env
         with:
           ccache: "true"
-      - name: Template and SwiftPM manifest checks
+      - name: Template, SwiftPM manifest and release matrix checks
         # tvOS is not built on PRs (like visionOS), but its template must stay
-        # the iOS template plus the tvOS settings, and the ios-spm manifest
-        # generator must still accept every platform's checksums.
+        # the iOS template plus the tvOS settings, the ios-spm manifest
+        # generator must still accept every platform's checksums, and the
+        # release matrix must add tvOS only where intended.
         run: |
           python3 tests/tvos/template.py
           python3 tests/spm/manifest.py
+          python3 tests/release/resolve.py
       - name: Get Current Version
         run: |
           echo NPM_VERSION=$(node -e "console.log(require('./package.json').version);") >> $GITHUB_ENV

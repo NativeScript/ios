@@ -10,6 +10,11 @@ on:
         description: "Release version to cut, e.g. 9.1.0 (creates tag v<version> and publishes 'latest'). Leave empty for a manual 'next' build."
         required: false
         default: ""
+      include_tvos:
+        description: "Also build and publish @nativescript/tvos when the version resolves to the 'next' dist-tag (real releases always include it)."
+        type: boolean
+        required: false
+        default: false
 
 env:
   NPM_TAG: "next"
@@ -65,9 +70,10 @@ jobs:
       - name: Compute version and tag
         id: out
         env:
-          # env indirection keeps the dispatch input out of shell interpolation
+          # env indirection keeps the dispatch inputs out of shell interpolation
           INPUT_VERSION: ${{ inputs.version }}
-        run: node ./scripts/resolve-release.mjs --version "$INPUT_VERSION"
+          INPUT_INCLUDE_TVOS: ${{ github.event_name == 'workflow_dispatch' && inputs.include_tvos }}
+        run: node ./scripts/resolve-release.mjs --version "$INPUT_VERSION" --include-tvos "$INPUT_INCLUDE_TVOS"
 
   build:
     name: Build ${{ matrix.target }}
@@ -89,9 +95,9 @@ jobs:
     strategy:
       fail-fast: false
       # Computed in `setup`: ios and visionos on every channel, tvos only for
-      # real releases (never "next"). Each entry carries `target` (package
-      # identity, @nativescript/<target>) and `script` (the npm build script;
-      # note the vision script is build-vision).
+      # real releases or a dispatch with include_tvos. Each entry carries
+      # `target` (package identity, @nativescript/<target>) and `script` (the
+      # npm build script; note the vision script is build-vision).
       # The tvos leg installs the pinned V8 release's tvOS slices
       # (download_v8.sh --tvos), so V8_RELEASE must point at a
       # v8-buildscripts release that ships them.
