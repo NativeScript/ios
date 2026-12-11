@@ -1048,6 +1048,8 @@ describe(module.id, function () {
             .toThrowError(TypeError, /exposed method "update:" of class "ESInvalidExposedObject" has an invalid `params\[0\]`/);
         expect(registering({ 'update:': { returns: interop.types.void, params: interop.types.id } }))
             .toThrowError(TypeError, /has an invalid `params`: expected an array/);
+        expect(registering({ 'update:': { returns: interop.types.void } }))
+            .toThrowError(TypeError, /exposed method "update:" of class "ESInvalidExposedObject" lists 0 `params` for a selector with 1 colon:/);
         expect(NSClassFromString('ESInvalidExposedObject')).toBeNull();
 
         class ESInvalidStaticExposedObject extends NSObject {

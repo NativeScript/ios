@@ -574,11 +574,21 @@ static bool ValidateIosClassOptions(Local<Context> context, const std::string& c
     if (!TryGetTypeEncodingType(isolate, returns, &type)) {
       throw TypeErrorException(isolate, method + " has an invalid `returns`" + typeExpected);
     }
-    if (params->IsNullOrUndefined()) {
-      continue;
-    }
-    if (!params->IsArray()) {
+    if (!params->IsNullOrUndefined() && !params->IsArray()) {
       throw TypeErrorException(isolate, method + " has an invalid `params`: expected an array.");
+    }
+    // More params than colons is allowed: target-action selectors such as "tap" take the sender.
+    std::string selector = tns::ToString(isolate, name);
+    size_t colons = std::count(selector.begin(), selector.end(), ':');
+    uint32_t paramCount = params->IsArray() ? params.As<v8::Array>()->Length() : 0;
+    if (paramCount < colons) {
+      throw TypeErrorException(isolate,
+                               method + " lists " + std::to_string(paramCount) +
+                                   " `params` for a selector with " + std::to_string(colons) +
+                                   (colons == 1 ? " colon" : " colons") + ": give one per colon.");
+    }
+    if (paramCount == 0) {
+      continue;
     }
     Local<v8::Array> paramsArray = params.As<v8::Array>();
     for (uint32_t p = 0; p < paramsArray->Length(); p++) {
