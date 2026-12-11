@@ -1534,6 +1534,9 @@ void MetadataBuilder::AllocCallback(const FunctionCallbackInfo<Value>& info) {
 
   try {
     Local<Object> thiz = info.This();
+    if (!ResolveProxyReceiver(isolate, thiz, "call native method", "alloc", true)) {
+      return;
+    }
     Local<Context> context = isolate->GetCurrentContext();
     Class klass = nil;
 
@@ -1756,7 +1759,11 @@ bool MetadataBuilder::RunNativeSetter(Isolate* isolate, NativeSetter* setter,
 // `JSClass.someStaticProperty`). `klass` comes in as the fallback. False when
 // registering the receiver's class threw to JS.
 static bool ResolveStaticReceiverClass(Local<Context> context, Local<Object> receiver,
-                                       Class& klass) {
+                                       const char* action, const char* memberName, Class& klass) {
+  if (receiver->IsProxy() &&
+      !ResolveProxyReceiver(v8::Isolate::GetCurrent(), receiver, action, memberName, true)) {
+    return false;
+  }
   if (!ClassBuilder::MayBeESClass(receiver)) {
     return true;
   }
@@ -1793,7 +1800,8 @@ void MetadataBuilder::PropertyNameGetterCallback(const FunctionCallbackInfo<Valu
   V8EmptyValueArgs args;
   Local<Context> context = isolate->GetCurrentContext();
   Class klass = item->ResolveClass();
-  if (!ResolveStaticReceiverClass(context, info.This(), klass)) {
+  if (!ResolveStaticReceiverClass(context, info.This(), "read native property",
+                                  item->meta_->jsName(), klass)) {
     return;
   }
   Local<Value> result = MetadataBuilder::InvokeMethod(context, item->meta_->getter(),
@@ -1818,7 +1826,8 @@ void MetadataBuilder::PropertyNameSetterCallback(const FunctionCallbackInfo<Valu
   V8SimpleValueArgs args(value);
   Local<Context> context = isolate->GetCurrentContext();
   Class klass = item->ResolveClass();
-  if (!ResolveStaticReceiverClass(context, info.This(), klass)) {
+  if (!ResolveStaticReceiverClass(context, info.This(), "set native property",
+                                  item->meta_->jsName(), klass)) {
     return;
   }
   MetadataBuilder::InvokeMethod(context, item->meta_->setter(), Local<Object>(), args, klass,

@@ -863,6 +863,42 @@ describe(module.id, function () {
         }).toThrowError(TypeError, /Proxy whose target is not a native object/);
     });
 
+    it('ESClassAllocAndStaticPropertyThroughProxy', function () {
+        class ESProxiedAllocObject extends TNSDerivedInterface {
+        }
+        var object = new Proxy(ESProxiedAllocObject, {}).alloc().init();
+        expect(object instanceof ESProxiedAllocObject).toBe(true);
+        expect(NSStringFromClass(object.class())).toBe('ESProxiedAllocObject');
+
+        // The base and the subclass log the same text, so the registration tells them apart
+        class ESProxiedGetterObject extends TNSDerivedInterface {
+        }
+        UNUSED(new Proxy(ESProxiedGetterObject, {}).baseProperty);
+        expect(NSClassFromString('ESProxiedGetterObject')).toBe(ESProxiedGetterObject);
+
+        class ESProxiedSetterObject extends TNSDerivedInterface {
+        }
+        new Proxy(ESProxiedSetterObject, {}).baseProperty = 1;
+        expect(NSClassFromString('ESProxiedSetterObject')).toBe(ESProxiedSetterObject);
+
+        var revocable = Proxy.revocable(TNSDerivedInterface, {});
+        revocable.revoke();
+        expect(function () {
+            TNSDerivedInterface.alloc.call(revocable.proxy);
+        }).toThrowError(TypeError, /alloc' on a revoked Proxy/);
+        var owner = TNSDerivedInterface;
+        while (!Object.prototype.hasOwnProperty.call(owner, 'baseProperty')) {
+            owner = Object.getPrototypeOf(owner);
+        }
+        var accessor = Object.getOwnPropertyDescriptor(owner, 'baseProperty');
+        expect(function () {
+            accessor.get.call(revocable.proxy);
+        }).toThrowError(TypeError, /baseProperty' on a revoked Proxy/);
+        expect(function () {
+            accessor.set.call(revocable.proxy, 1);
+        }).toThrowError(TypeError, /baseProperty' on a revoked Proxy/);
+    });
+
     function collectWarnings(body) {
         var warnings = [];
         var previousWarn = console.warn;
