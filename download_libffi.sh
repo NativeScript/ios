@@ -73,6 +73,8 @@ VARIANTS=(
     "x64-catalyst:x86_64-maccatalyst"
     "arm64-xrdevice:arm64-xros"
     "arm64-xrsimulator:arm64-xrsimulator"
+    "arm64-tvdevice:arm64-appletvos"
+    "arm64-tvsimulator:arm64-appletvsimulator"
 )
 # The generated headers depend only on the architecture.
 HEADER_SOURCES=(

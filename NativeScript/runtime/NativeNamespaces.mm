@@ -24,7 +24,7 @@ constexpr std::string_view kPrefix = "ns:native/";
 // The Apple family is one metadata universe: every spelling resolves against
 // the running target's metadata.
 constexpr std::string_view kPlatform = "ios";
-constexpr std::string_view kPlatformAliases[] = {"ios", "visionos", "macos"};
+constexpr std::string_view kPlatformAliases[] = {"ios", "visionos", "tvos", "macos"};
 constexpr std::string_view kSharedPlatform = "shared";
 
 enum class NamespaceKind {

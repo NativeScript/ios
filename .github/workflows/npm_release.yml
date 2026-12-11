@@ -10,6 +10,11 @@ on:
         description: "Release version to cut, e.g. 9.1.0 (creates tag v<version> and publishes 'latest'). Leave empty for a manual 'next' build."
         required: false
         default: ""
+      include_tvos:
+        description: "Also build and publish @nativescript/tvos when the version resolves to the 'next' dist-tag (real releases always include it)."
+        type: boolean
+        required: false
+        default: false
 
 env:
   NPM_TAG: "next"
@@ -26,7 +31,9 @@ permissions:
 # (github.com/NativeScript/ios-spm) at them via binaryTarget(url:checksum:). The
 # slim npm package only carries the Xcode project template + metadata generator.
 #
-# Flow: setup → build (ios, visionos) → test → github-release (assets) →
+# Flow: setup → build (ios, visionos; + tvos on real releases or with
+#       include_tvos) → test →
+#       github-release (assets) →
 #       spm-update (generate manifest + tag ios-spm) → publish (npm) → verify-spm
 #
 # The release half (github-release, spm-update, publish, verify-spm) is gated on
@@ -42,6 +49,7 @@ jobs:
       npm_version: ${{ steps.out.outputs.NPM_VERSION }}
       npm_tag: ${{ steps.out.outputs.NPM_TAG }}
       build_matrix: ${{ steps.out.outputs.BUILD_MATRIX }}
+      include_tvos: ${{ steps.out.outputs.INCLUDE_TVOS }}
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
@@ -64,9 +72,10 @@ jobs:
       - name: Compute version and tag
         id: out
         env:
-          # env indirection keeps the dispatch input out of shell interpolation
+          # env indirection keeps the dispatch inputs out of shell interpolation
           INPUT_VERSION: ${{ inputs.version }}
-        run: node ./scripts/resolve-release.mjs --version "$INPUT_VERSION"
+          INPUT_INCLUDE_TVOS: ${{ github.event_name == 'workflow_dispatch' && inputs.include_tvos }}
+        run: node ./scripts/resolve-release.mjs --version "$INPUT_VERSION" --include-tvos "$INPUT_INCLUDE_TVOS"
 
   build:
     name: Build ${{ matrix.target }}
@@ -82,9 +91,15 @@ jobs:
       cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     strategy:
       fail-fast: false
-      # Computed in `setup`: ios and visionos on every channel. Each entry
-      # carries `target` (package identity, @nativescript/<target>) and `script`
-      # (the npm build script; note the vision script is build-vision).
+      # Computed in `setup`: ios and visionos on every channel, tvos only for
+      # real releases or a dispatch with include_tvos. A failed leg, tvos
+      # included, fails this job and so blocks every release job. Each entry
+      # carries `target` (package identity, @nativescript/<target>) and
+      # `script` (the npm build script; note the vision script is
+      # build-vision).
+      # The tvos leg installs the pinned V8 release's tvOS slices
+      # (download_v8.sh --tvos), so V8_RELEASE must point at a
+      # v8-buildscripts release that ships them.
       matrix: ${{ fromJSON(needs.setup.outputs.build_matrix) }}
     env:
       NPM_VERSION: ${{ needs.setup.outputs.npm_version }}
@@ -372,12 +387,16 @@ jobs:
         # The generator emits the WHOLE manifest and fails unless both
         # checksums-ios.env and checksums-visionos.env are present (SwiftPM
         # eagerly downloads every binaryTarget in a resolved manifest, so an
-        # unshipped asset 404s for every consumer).
+        # unshipped asset 404s for every consumer). When tvos is in the build
+        # matrix, checksums-tvos.env is required as well.
+        env:
+          INCLUDE_TVOS: ${{ needs.setup.outputs.include_tvos }}
         run: |
           node ios/scripts/generate-spm-manifest.mjs \
             --package ios-spm/Package.swift \
             --version "$NPM_VERSION" \
-            --checksums-dir spm-artifacts
+            --checksums-dir spm-artifacts \
+            --require-tvos "$INCLUDE_TVOS"
       - name: Commit and tag ios-spm
         working-directory: ios-spm
         env:
@@ -410,9 +429,14 @@ jobs:
       contents: read
       id-token: write
     strategy:
-      fail-fast: false
       # Same targets as the build matrix (computed in `setup`). The unused
-      # `script` key on each entry is harmless here.
+      # `script` key on each entry is harmless here. With tvos in the matrix
+      # it is the first entry, and the legs run one at a time in matrix order
+      # with fail-fast, so a failed tvos publish cancels ios and visionos
+      # before they publish. Without tvos, ios and visionos publish in
+      # parallel and independently.
+      fail-fast: ${{ needs.setup.outputs.include_tvos == 'true' }}
+      max-parallel: ${{ needs.setup.outputs.include_tvos == 'true' && 1 || 2 }}
       matrix: ${{ fromJSON(needs.setup.outputs.build_matrix) }}
     env:
       NPM_VERSION: ${{ needs.setup.outputs.npm_version }}
@@ -438,8 +462,11 @@ jobs:
           test "$(npm --version)" = "11.5.1"
           test "$(npx --version)" = "11.5.1"
       - name: Resolve package name
-        run: |
-          if [ "${{ matrix.target }}" = "ios" ]; then echo "PKG=ios" >> $GITHUB_ENV; else echo "PKG=visionos" >> $GITHUB_ENV; fi
+        # matrix.target is the package suffix: @nativescript/<target>
+        env:
+          # env indirection keeps matrix values out of shell interpolation
+          TARGET: ${{ matrix.target }}
+        run: echo "PKG=$TARGET" >> $GITHUB_ENV
       - name: Publish package (OIDC trusted publishing)
         if: ${{ vars.USE_NPM_TOKEN != 'true' }}
         run: |
@@ -464,7 +491,8 @@ jobs:
   #
   # One probe for every channel, against the REAL released manifest, so
   # resolving ios-spm at the released tag exercises exactly the artifact set a
-  # consumer's xcodebuild will download: iOS and visionOS.
+  # consumer's xcodebuild will download: iOS and visionOS, plus tvOS when it
+  # was in the build matrix.
   verify-spm:
     name: Verify SPM resolution
     runs-on: macos-15

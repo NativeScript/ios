@@ -32,6 +32,7 @@ BUILD_CATALYST=$(to_bool ${BUILD_CATALYST:=true})
 BUILD_IPHONE=$(to_bool ${BUILD_IPHONE:=true})
 BUILD_SIMULATOR=$(to_bool ${BUILD_SIMULATOR:=true})
 BUILD_VISION=$(to_bool ${BUILD_VISION:=true})
+BUILD_TVOS=$(to_bool ${BUILD_TVOS:=false})
 VERBOSE=$(to_bool ${VERBOSE:=false})
 
 for arg in $@; do
@@ -44,6 +45,8 @@ for arg in $@; do
     --no-iphone|--no-device) BUILD_IPHONE=false ;;
     --xr|--vision) BUILD_VISION=true ;;
     --no-xr|--no-vision) BUILD_VISION=false ;;
+    --tv|--tvos) BUILD_TVOS=true ;;
+    --no-tv|--no-tvos) BUILD_TVOS=false ;;
     --verbose|-v) VERBOSE=true ;;
     *) ;;
   esac
@@ -129,6 +132,15 @@ if $BUILD_VISION; then
   archive xrsimulator "generic/platform=visionOS Simulator" "$SLICE" \
           EXCLUDED_ARCHS="i386 x86_64" VALID_ARCHS=arm64
   ARCHIVES+=(xros xrsimulator)
+fi
+
+if $BUILD_TVOS; then
+  SLICE=$(runtime_slice tvos "")
+  archive appletvos "generic/platform=tvOS" "$SLICE" EXCLUDED_ARCHS="i386 x86_64" VALID_ARCHS=arm64
+  SLICE=$(runtime_slice tvos simulator)
+  archive appletvsimulator "generic/platform=tvOS Simulator" "$SLICE" \
+          EXCLUDED_ARCHS="i386 x86_64" VALID_ARCHS=arm64
+  ARCHIVES+=(appletvos appletvsimulator)
 fi
 
 XCFRAMEWORKS=()

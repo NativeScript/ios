@@ -68,11 +68,11 @@ elif effective_platform_name == "-watchsimulator":
 elif effective_platform_name == "-appletvos":
     docset_platform = "tvOS"
     default_deployment_target_flag_name = "-mappletvos-version-min"
-    default_deployment_target_clang_env_name = "APPLETVOS_DEPLOYMENT_TARGET"
+    default_deployment_target_clang_env_name = "TVOS_DEPLOYMENT_TARGET"
 elif effective_platform_name == "-appletvsimulator":
     docset_platform = "tvOS"
     default_deployment_target_flag_name = "-mappletvsimulator-version-min"
-    default_deployment_target_clang_env_name = "APPLETVOS_DEPLOYMENT_TARGET"
+    default_deployment_target_clang_env_name = "TVOS_DEPLOYMENT_TARGET"
 elif effective_platform_name == "-iphoneos":
     default_deployment_target_flag_name = "-miphoneos-version-min"
 

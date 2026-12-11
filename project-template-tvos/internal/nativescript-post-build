@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -e
+
+pushd "$SRCROOT/internal"
+./remove-stale-debug-frameworks.sh
+./strip-dynamic-framework-architectures.sh
+popd

@@ -1,7 +1,7 @@
 {
   "name": "@nativescript/ios",
   "description": "NativeScript Runtime for iOS",
-  "version": "9.1.1",
+  "version": "9.2.0",
   "keywords": [
     "NativeScript",
     "iOS",
@@ -27,6 +27,7 @@
     "open-xcode": "./tools/update-xcode-env.sh && open v8ios.xcodeproj",
     "build-ios": "node prepare-target ios && ./build_all_ios.sh",
     "build-vision": "node prepare-target visionos && ./build_all_vision.sh",
+    "build-tvos": "node prepare-target tvos && ./build_all_tvos.sh",
     "setup-ci": "./build_metadata_generator.sh",
     "changelog": "node ./scripts/changelog.mjs --write CHANGELOG.md",
     "version": "npm run changelog && git add CHANGELOG.md"

@@ -4,10 +4,12 @@
 // Checksums come from the KEY=sha256 env files produced by
 // build_spm_artifacts.sh (one file per platform), passed individually via
 // --checksums and/or collected from a directory via --checksums-dir. Every
-// release builds iOS and visionOS, so every checksum is required: a missing one
-// means a Release asset that was never uploaded, and SwiftPM eagerly downloads
-// every binaryTarget in a resolved manifest, so that would break resolution for
-// every consumer of the version.
+// release builds iOS and visionOS, so their checksums are required: a missing
+// one means a Release asset that was never uploaded, and SwiftPM eagerly
+// downloads every binaryTarget in a resolved manifest, so that would break
+// resolution for every consumer of the version. tvOS is not built on every
+// channel, so its product and targets are emitted only when all of the tvOS
+// checksums are present; --require-tvos true makes them required as well.
 import fs from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
@@ -21,6 +23,8 @@ const USAGE = `Usage: node scripts/generate-spm-manifest.mjs --package <Package.
                    (repeatable)
   --checksums-dir  directory to scan for checksums-*.env files (e.g. the merged
                    spm-artifacts download)
+  --require-tvos   "true" fails unless every tvOS checksum is present; empty or
+                   "false" emits tvOS only when they all are
   -h, --help       show this help`;
 
 let values;
@@ -31,6 +35,7 @@ try {
       version: { type: "string" },
       checksums: { type: "string", multiple: true, default: [] },
       "checksums-dir": { type: "string" },
+      "require-tvos": { type: "string", default: "" },
       help: { type: "boolean", short: "h", default: false },
     },
   }));
@@ -49,6 +54,13 @@ const opts = {
   version: values.version,
   checksums: [...values.checksums],
 };
+
+const requireTvosInput = values["require-tvos"].trim();
+if (!["", "true", "false"].includes(requireTvosInput)) {
+  console.error(`ERROR: --require-tvos must be "true" or "false", got "${requireTvosInput}"`);
+  process.exit(1);
+}
+const requireTvos = requireTvosInput === "true";
 
 const checksumsDir = values["checksums-dir"];
 if (checksumsDir) {
@@ -87,7 +99,12 @@ const REQUIRED_KEYS = [
   "NS_CHECKSUM_TKLIVESYNC_VISIONOS",
   "NS_CHECKSUM_LEAKPROBE_VISIONOS",
 ];
-const KNOWN_KEYS = new Set(REQUIRED_KEYS);
+const TVOS_KEYS = [
+  "NS_CHECKSUM_NATIVESCRIPT_TVOS",
+  "NS_CHECKSUM_TKLIVESYNC_TVOS",
+  "NS_CHECKSUM_LEAKPROBE_TVOS",
+];
+const KNOWN_KEYS = new Set([...REQUIRED_KEYS, ...TVOS_KEYS]);
 
 // A binaryTarget checksum must be a 64-char lowercase hex SHA-256. Reject
 // anything else now (empty/truncated/uppercase) so we can't emit a manifest
@@ -123,6 +140,47 @@ if (missing.length) {
   console.error(`ERROR: missing checksums: ${missing.join(", ")}`);
   process.exit(1);
 }
+
+const presentTvos = TVOS_KEYS.filter((k) => k in checksums);
+if (presentTvos.length && presentTvos.length !== TVOS_KEYS.length) {
+  const missingTvos = TVOS_KEYS.filter((k) => !(k in checksums));
+  console.error(`ERROR: partial tvOS checksums, missing: ${missingTvos.join(", ")}`);
+  process.exit(1);
+}
+const includeTvos = presentTvos.length === TVOS_KEYS.length;
+if (requireTvos && !includeTvos) {
+  console.error(`ERROR: tvOS is in the release but its checksums are missing: ${TVOS_KEYS.join(", ")}`);
+  process.exit(1);
+}
+
+const tvosPlatform = includeTvos
+  ? `
+        // TVOS_DEPLOYMENT_TARGET of the frameworks.
+        .tvOS(.v15),`
+  : "";
+const tvosProduct = includeTvos
+  ? `
+        // tvOS family (appletvos + appletvsimulator)
+        .library(name: "NativeScriptTvOS", targets: ["NativeScriptTvOS", "TKLiveSyncTvOS", "NativeScriptLeakProbeTvOS"]),`
+  : "";
+const tvosTargets = includeTvos
+  ? `
+        .binaryTarget(
+            name: "NativeScriptTvOS",
+            url: "\\(releaseBase)/NativeScript.tvos.xcframework.zip",
+            checksum: "${checksums.NS_CHECKSUM_NATIVESCRIPT_TVOS}"
+        ),
+        .binaryTarget(
+            name: "TKLiveSyncTvOS",
+            url: "\\(releaseBase)/TKLiveSync.tvos.xcframework.zip",
+            checksum: "${checksums.NS_CHECKSUM_TKLIVESYNC_TVOS}"
+        ),
+        .binaryTarget(
+            name: "NativeScriptLeakProbeTvOS",
+            url: "\\(releaseBase)/NativeScriptLeakProbe.tvos.xcframework.zip",
+            checksum: "${checksums.NS_CHECKSUM_LEAKPROBE_TVOS}"
+        ),`
+  : "";
 
 const manifest = `// swift-tools-version: 5.10
 // The swift-tools-version declares the minimum version of Swift required to build this package.
@@ -165,7 +223,7 @@ let package = Package(
         .iOS(.v15),
         .macCatalyst(.v15),
         // XROS_DEPLOYMENT_TARGET of the frameworks; .v2 needs tools-version 6.0.
-        .visionOS("2.0"),
+        .visionOS("2.0"),${tvosPlatform}
     ],
     products: [
         // iOS family (iphoneos + iphonesimulator + Mac Catalyst). Apps built by
@@ -175,7 +233,7 @@ let package = Package(
         // iOS SDK metadata, used when the host provides none of its own.
         .library(name: "NativeScriptSDK", targets: ["NativeScript", "TKLiveSync", "NativeScriptLeakProbe", "NativeScriptDefaultMetadata"]),
         // visionOS family (xros + xrsimulator)
-        .library(name: "NativeScriptVisionOS", targets: ["NativeScriptVisionOS", "TKLiveSyncVisionOS", "NativeScriptLeakProbeVisionOS"]),
+        .library(name: "NativeScriptVisionOS", targets: ["NativeScriptVisionOS", "TKLiveSyncVisionOS", "NativeScriptLeakProbeVisionOS"]),${tvosProduct}
     ],
     dependencies: [],
     targets: [
@@ -213,7 +271,7 @@ let package = Package(
             name: "NativeScriptLeakProbeVisionOS",
             url: "\\(releaseBase)/NativeScriptLeakProbe.visionos.xcframework.zip",
             checksum: "${checksums.NS_CHECKSUM_LEAKPROBE_VISIONOS}"
-        ),
+        ),${tvosTargets}
     ]
 )
 `;
@@ -222,3 +280,4 @@ fs.writeFileSync(opts.package, manifest);
 
 console.log(`Generated ${opts.package}`);
 console.log(`  version: ${opts.version}`);
+console.log(`  targets: iOS + visionOS${includeTvos ? " + tvOS" : " (no tvOS checksums provided)"}`);

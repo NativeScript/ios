@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Resolve the release identity for the npm_release workflow's `setup` job and
-// write it to $GITHUB_OUTPUT: NPM_VERSION, NPM_TAG, BUILD_MATRIX.
+// write it to $GITHUB_OUTPUT: NPM_VERSION, NPM_TAG, BUILD_MATRIX, INCLUDE_TVOS.
 //
 // Trigger shapes:
 //   * workflow_dispatch with a version  -> that version (leading "v" allowed);
@@ -10,11 +10,13 @@
 //   * push to main / dispatch w/o input -> rolling "next" prerelease
 //     (get-next-version.js)
 //
-// Every channel, "next" included, builds both targets: an app that targets
+// Every channel, "next" included, builds ios and visionos: an app that targets
 // iOS and visionOS needs @nativescript/ios and @nativescript/visionos at the
-// same version, built from the same commit. Each entry carries `target`
-// (package identity, @nativescript/<target>) and `script` (the npm build
-// script; note the vision script is build-vision).
+// same version, built from the same commit. tvos builds only for real releases
+// (npm tag other than "next"), unless a workflow_dispatch sets include_tvos
+// (--include-tvos true). Each entry carries `target` (package identity,
+// @nativescript/<target>) and `script` (the npm build script; note the vision
+// script is build-vision).
 //
 // GITHUB_REF and GITHUB_OUTPUT are read from the environment (GitHub's
 // contract); the workflow_dispatch version input is a real argument.
@@ -24,18 +26,21 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 
-const USAGE = `Usage: node scripts/resolve-release.mjs [--version <version>]
+const USAGE = `Usage: node scripts/resolve-release.mjs [--version <version>] [--include-tvos <true|false>]
 
-  --version   release version to cut (leading "v" allowed); empty or omitted
-              resolves from GITHUB_REF (v* tag) or falls back to a rolling
-              "next" prerelease
-  -h, --help  show this help`;
+  --version       release version to cut (leading "v" allowed); empty or
+                  omitted resolves from GITHUB_REF (v* tag) or falls back to a
+                  rolling "next" prerelease
+  --include-tvos  "true" adds the tvos target on the "next" channel as well;
+                  empty or "false" leaves it to real releases
+  -h, --help      show this help`;
 
 let values;
 try {
   ({ values } = parseArgs({
     options: {
       version: { type: "string", default: "" },
+      "include-tvos": { type: "string", default: "" },
       help: { type: "boolean", short: "h", default: false },
     },
   }));
@@ -56,6 +61,12 @@ const runScript = (script, args = []) =>
     .trim();
 
 const inputVersion = values.version.trim();
+const includeTvosInput = values["include-tvos"].trim();
+if (!["", "true", "false"].includes(includeTvosInput)) {
+  console.error(`ERROR: --include-tvos must be "true" or "false", got "${includeTvosInput}"`);
+  process.exit(1);
+}
+const includeTvos = includeTvosInput === "true";
 const ref = process.env.GITHUB_REF || "";
 
 let version;
@@ -78,7 +89,11 @@ if (inputVersion) {
 
 const tag = runScript("get-npm-tag.js", ["--version", version]);
 
+const withTvos = tag !== "next" || includeTvos;
+// tvos must stay first: the publish job runs the legs one at a time in matrix
+// order when tvos is present, so a failed tvos publish stops the others.
 const targets = [
+  ...(withTvos ? [{ target: "tvos", script: "build-tvos" }] : []),
   { target: "ios", script: "build-ios" },
   { target: "visionos", script: "build-vision" },
 ];
@@ -87,7 +102,7 @@ const matrix = JSON.stringify({ include: targets });
 if (process.env.GITHUB_OUTPUT) {
   fs.appendFileSync(
     process.env.GITHUB_OUTPUT,
-    `NPM_VERSION=${version}\nNPM_TAG=${tag}\nBUILD_MATRIX=${matrix}\n`
+    `NPM_VERSION=${version}\nNPM_TAG=${tag}\nBUILD_MATRIX=${matrix}\nINCLUDE_TVOS=${withTvos}\n`
   );
 }
 console.log(`Resolved ${version} (tag: ${tag}); build targets: ${matrix}`);

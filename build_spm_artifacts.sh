@@ -6,7 +6,7 @@
 # Output goes to dist/artifacts/:
 #   <name>.zip                and a combined checksums.env (KEY=sha256 lines)
 #
-# Usage: ./build_spm_artifacts.sh [ios|visionos]   (default: ios)
+# Usage: ./build_spm_artifacts.sh [ios|visionos|tvos]   (default: ios)
 #
 # These artifacts are uploaded to the GitHub Release and referenced by
 # github.com/NativeScript/ios-spm (see scripts/generate-spm-manifest.mjs).
@@ -35,8 +35,17 @@ case "$TARGET" in
     TK_KEY="NS_CHECKSUM_TKLIVESYNC_VISIONOS"
     LP_KEY="NS_CHECKSUM_LEAKPROBE_VISIONOS"
     ;;
+  tvos|tv)
+    TARGET="tvos"
+    NS_ZIP="NativeScript.tvos.xcframework.zip"
+    TK_ZIP="TKLiveSync.tvos.xcframework.zip"
+    LP_ZIP="NativeScriptLeakProbe.tvos.xcframework.zip"
+    NS_KEY="NS_CHECKSUM_NATIVESCRIPT_TVOS"
+    TK_KEY="NS_CHECKSUM_TKLIVESYNC_TVOS"
+    LP_KEY="NS_CHECKSUM_LEAKPROBE_TVOS"
+    ;;
   *)
-    echo "Unknown target '$TARGET' (expected ios or visionos)" >&2
+    echo "Unknown target '$TARGET' (expected ios, visionos or tvos)" >&2
     exit 1
     ;;
 esac
@@ -82,8 +91,8 @@ if [ "$TARGET" = "ios" ]; then
   DM_SUM="$(compute_checksum "$OUT/$DM_ZIP")"
 fi
 
-# Per-target filename so the iOS and visionOS env files don't collide when the
-# release/stamp jobs merge both platforms' artifacts into one directory.
+# Per-target filename so the per-platform env files don't collide when the
+# release/stamp jobs merge every platform's artifacts into one directory.
 CHECKSUMS="$OUT/checksums-$TARGET.env"
 {
   echo "${NS_KEY}=${NS_SUM}"

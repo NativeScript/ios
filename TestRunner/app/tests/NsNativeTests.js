@@ -25,6 +25,7 @@ describe("ns:native", function () {
         var ns = nsNative.namespace(FIXTURES);
         expect(nsNative.namespace(FIXTURES)).toBe(ns);
         expect(nsNative.namespace("ns:native/visionos/TestFixtures")).toBe(ns);
+        expect(nsNative.namespace("ns:native/tvos/TestFixtures")).toBe(ns);
         expect(nsNative.namespace("ns:native/macos/TestFixtures")).toBe(ns);
         expect(nsNative.namespace("ns:native/ios/Foundation")).not.toBe(ns);
         expect(require(FIXTURES)).toBe(ns);

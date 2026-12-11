@@ -12,7 +12,7 @@ declare module "ns:native" {
   interface NativeModules {}
 
   /** Platform segments the runtime reads as `ios`. */
-  type IosPlatformAlias = "visionos" | "macos";
+  type IosPlatformAlias = "visionos" | "tvos" | "macos";
 
   // Not `Readonly<NativeModules[M]>`: mapping a namespace creates a type per
   // export of it.
