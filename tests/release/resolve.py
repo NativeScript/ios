@@ -14,7 +14,8 @@ PACKAGE_VERSION = json.loads((ROOT / 'package.json').read_text())['version']
 
 def resolve(ref, *args):
     with tempfile.NamedTemporaryFile('r', suffix='.env') as out:
-        env = {k: v for k, v in os.environ.items() if not k.startswith('GITHUB_')}
+        # Pull request CI exports NPM_TAG=pr and NPM_VERSION, which the version scripts read.
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('GITHUB_', 'NPM_')) and k != 'LAST_TAGGED_VERSION'}
         env.update(GITHUB_REF=ref, GITHUB_OUTPUT=out.name)
         result = subprocess.run(['node', RESOLVER, *args], env=env, capture_output=True, text=True)
         if result.returncode:
