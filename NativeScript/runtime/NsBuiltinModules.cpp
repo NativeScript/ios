@@ -91,6 +91,7 @@ struct Alias {
 constexpr Alias kAliases[] = {
     {"ns:interop/macos", "ns:interop/ios"},
     {"ns:interop/visionos", "ns:interop/ios"},
+    {"ns:interop/tvos", "ns:interop/ios"},
 };
 
 std::string Canonicalize(const std::string& specifier) {

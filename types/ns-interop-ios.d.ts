@@ -42,6 +42,10 @@ declare module "ns:interop/visionos" {
   export * from "ns:interop/ios";
 }
 
+declare module "ns:interop/tvos" {
+  export * from "ns:interop/ios";
+}
+
 declare module "ns:interop/macos" {
   export * from "ns:interop/ios";
 }

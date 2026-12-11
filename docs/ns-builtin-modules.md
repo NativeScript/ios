@@ -900,10 +900,11 @@ write `import type * as interop from "ns:interop"` and keep referring to
 ### `ns:interop/ios`
 
 The Apple-only interop helpers and the Objective-C types. **iOS-only**: the
-module exists only on the Apple runtimes. `ns:interop/visionos` and
-`ns:interop/macos` are aliases resolving to the very same module — one exports
-object for `require()`, one module and namespace object for `import` — so code
-can name the platform it targets without the runtime keeping three copies.
+module exists only on the Apple runtimes. `ns:interop/visionos`,
+`ns:interop/tvos` and `ns:interop/macos` are aliases resolving to the very same
+module — one exports object for `require()`, one module and namespace object for
+`import` — so code can name the platform it targets without the runtime keeping
+four copies.
 
 | export | description |
 |---|---|
@@ -969,7 +970,7 @@ ns:native/shared/<library>                a cross-platform library, against this
 ```
 
 - On iOS a namespace is a clang module (`Foundation`, `UIKit`, the app's own
-  modules). `ios`, `visionos` and `macos` all name the running target's
+  modules). `ios`, `visionos`, `tvos` and `macos` all name the running target's
   metadata, so `ns:native/visionos/UIKit` is the same namespace object as
   `ns:native/ios/UIKit`.
 - Any other platform segment (`android`, `windows`, ...) is well formed: its
@@ -1025,7 +1026,7 @@ exports, so unlowered code fails to link.
 `types/ns-native.d.ts` declares `ns:native` with an empty `NativeModules`
 interface; generated declarations add one entry per namespace, which types
 `namespace()`, `resolve()` and `tryResolve()` for literal specifiers. Those
-functions type `visionos` and `macos` specifiers as their `ios` entry; the
+functions type `visionos`, `tvos` and `macos` specifiers as their `ios` entry; the
 generated `ns:native/ios/<Module>` declarations have no alias modules.
 
 *Platform note (iOS):* the generator records each module's re-exports in the
@@ -1707,8 +1708,8 @@ resolvers read the same table differently:
   internal-only specifier fails exactly as a name absent from the table does.
   Thirteen rows are public today: `ns:inspector`, `ns:interop`, `ns:interop/ios`, `ns:module`,
   `ns:native`, `ns:runtime`, `ns:url`, `ns:util`, `ns:worker_threads`, `node:module`,
-  `node:url`, `node:util`, `node:worker_threads`. `ns:interop/visionos` and
-  `ns:interop/macos` are aliases, canonicalized to `ns:interop/ios` before any
+  `node:url`, `node:util`, `node:worker_threads`. `ns:interop/visionos`,
+  `ns:interop/tvos` and `ns:interop/macos` are aliases, canonicalized to `ns:interop/ios` before any
   lookup, so they have no row of their own.
 - The **internal require** builtins receive (previous section) is the only
   thing that can name an internal-only row. Six rows are marked that way:

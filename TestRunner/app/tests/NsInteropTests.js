@@ -69,6 +69,7 @@ describe("ns:interop/ios", function () {
     it("is the module behind every Apple spelling", function () {
         expect(require("ns:interop/ios")).toBe(nsInteropIos);
         expect(require("ns:interop/visionos")).toBe(nsInteropIos);
+        expect(require("ns:interop/tvos")).toBe(nsInteropIos);
         expect(require("ns:interop/macos")).toBe(nsInteropIos);
     });
 
