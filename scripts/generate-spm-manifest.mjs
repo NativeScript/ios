@@ -7,9 +7,9 @@
 // release builds iOS and visionOS, so their checksums are required: a missing
 // one means a Release asset that was never uploaded, and SwiftPM eagerly
 // downloads every binaryTarget in a resolved manifest, so that would break
-// resolution for every consumer of the version. tvOS is built only for real
-// releases, and a failed tvOS build does not hold one back, so the tvOS product
-// and targets are emitted only when all of the tvOS checksums are present.
+// resolution for every consumer of the version. tvOS is not built on every
+// channel, so its product and targets are emitted only when all of the tvOS
+// checksums are present; --require-tvos true makes them required as well.
 import fs from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
@@ -23,6 +23,8 @@ const USAGE = `Usage: node scripts/generate-spm-manifest.mjs --package <Package.
                    (repeatable)
   --checksums-dir  directory to scan for checksums-*.env files (e.g. the merged
                    spm-artifacts download)
+  --require-tvos   "true" fails unless every tvOS checksum is present; empty or
+                   "false" emits tvOS only when they all are
   -h, --help       show this help`;
 
 let values;
@@ -33,6 +35,7 @@ try {
       version: { type: "string" },
       checksums: { type: "string", multiple: true, default: [] },
       "checksums-dir": { type: "string" },
+      "require-tvos": { type: "string", default: "" },
       help: { type: "boolean", short: "h", default: false },
     },
   }));
@@ -51,6 +54,13 @@ const opts = {
   version: values.version,
   checksums: [...values.checksums],
 };
+
+const requireTvosInput = values["require-tvos"].trim();
+if (!["", "true", "false"].includes(requireTvosInput)) {
+  console.error(`ERROR: --require-tvos must be "true" or "false", got "${requireTvosInput}"`);
+  process.exit(1);
+}
+const requireTvos = requireTvosInput === "true";
 
 const checksumsDir = values["checksums-dir"];
 if (checksumsDir) {
@@ -138,6 +148,10 @@ if (presentTvos.length && presentTvos.length !== TVOS_KEYS.length) {
   process.exit(1);
 }
 const includeTvos = presentTvos.length === TVOS_KEYS.length;
+if (requireTvos && !includeTvos) {
+  console.error(`ERROR: tvOS is in the release but its checksums are missing: ${TVOS_KEYS.join(", ")}`);
+  process.exit(1);
+}
 
 const tvosPlatform = includeTvos
   ? `

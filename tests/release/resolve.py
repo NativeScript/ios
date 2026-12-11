@@ -30,6 +30,7 @@ class Resolve(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(values['NPM_TAG'], tag)
         self.assertEqual(values['targets'], targets)
+        self.assertEqual(values['INCLUDE_TVOS'], 'true' if 'tvos' in targets else 'false')
         return values
 
     def test_push_to_main_is_next_without_tvos(self):
@@ -37,7 +38,7 @@ class Resolve(unittest.TestCase):
         self.assertIn('-next.', values['NPM_VERSION'])
 
     def test_version_tag_is_latest_with_tvos(self):
-        values = self.check(f'refs/tags/v{PACKAGE_VERSION}', ['--include-tvos', 'false'], 'latest', ['ios', 'visionos', 'tvos'])
+        values = self.check(f'refs/tags/v{PACKAGE_VERSION}', ['--include-tvos', 'false'], 'latest', ['tvos', 'ios', 'visionos'])
         self.assertEqual(values['NPM_VERSION'], PACKAGE_VERSION)
 
     def test_dispatch_next_version_leaves_out_tvos(self):
@@ -45,12 +46,12 @@ class Resolve(unittest.TestCase):
         self.assertEqual(values['NPM_VERSION'], '9.2.0-next.0')
 
     def test_dispatch_next_version_with_include_tvos(self):
-        values = self.check('refs/heads/feat/x', ['--version', 'v9.2.0-next.0', '--include-tvos', 'true'], 'next', ['ios', 'visionos', 'tvos'])
+        values = self.check('refs/heads/feat/x', ['--version', 'v9.2.0-next.0', '--include-tvos', 'true'], 'next', ['tvos', 'ios', 'visionos'])
         self.assertEqual(values['NPM_VERSION'], '9.2.0-next.0')
 
     def test_dispatch_release_version_includes_tvos(self):
-        self.check('refs/heads/main', ['--version', '9.2.0', '--include-tvos', 'false'], 'latest', ['ios', 'visionos', 'tvos'])
-        self.check('refs/heads/main', ['--version', '9.2.0-rc.0'], 'rc', ['ios', 'visionos', 'tvos'])
+        self.check('refs/heads/main', ['--version', '9.2.0', '--include-tvos', 'false'], 'latest', ['tvos', 'ios', 'visionos'])
+        self.check('refs/heads/main', ['--version', '9.2.0-rc.0'], 'rc', ['tvos', 'ios', 'visionos'])
 
     def test_invalid_include_tvos_is_rejected(self):
         result, _ = resolve('refs/heads/main', '--version', '9.2.0-next.0', '--include-tvos', 'yes')

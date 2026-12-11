@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Resolve the release identity for the npm_release workflow's `setup` job and
-// write it to $GITHUB_OUTPUT: NPM_VERSION, NPM_TAG, BUILD_MATRIX.
+// write it to $GITHUB_OUTPUT: NPM_VERSION, NPM_TAG, BUILD_MATRIX, INCLUDE_TVOS.
 //
 // Trigger shapes:
 //   * workflow_dispatch with a version  -> that version (leading "v" allowed);
@@ -89,19 +89,20 @@ if (inputVersion) {
 
 const tag = runScript("get-npm-tag.js", ["--version", version]);
 
+const withTvos = tag !== "next" || includeTvos;
+// tvos must stay first: the publish job runs the legs one at a time in matrix
+// order when tvos is present, so a failed tvos publish stops the others.
 const targets = [
+  ...(withTvos ? [{ target: "tvos", script: "build-tvos" }] : []),
   { target: "ios", script: "build-ios" },
   { target: "visionos", script: "build-vision" },
 ];
-if (tag !== "next" || includeTvos) {
-  targets.push({ target: "tvos", script: "build-tvos" });
-}
 const matrix = JSON.stringify({ include: targets });
 
 if (process.env.GITHUB_OUTPUT) {
   fs.appendFileSync(
     process.env.GITHUB_OUTPUT,
-    `NPM_VERSION=${version}\nNPM_TAG=${tag}\nBUILD_MATRIX=${matrix}\n`
+    `NPM_VERSION=${version}\nNPM_TAG=${tag}\nBUILD_MATRIX=${matrix}\nINCLUDE_TVOS=${withTvos}\n`
   );
 }
 console.log(`Resolved ${version} (tag: ${tag}); build targets: ${matrix}`);

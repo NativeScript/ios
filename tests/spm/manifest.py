@@ -45,7 +45,7 @@ def checksum(key):
 
 
 class Manifest(unittest.TestCase):
-    def generate(self, platforms, keys=None):
+    def generate(self, platforms, keys=None, extra=()):
         with tempfile.TemporaryDirectory() as tmp:
             checksums = Path(tmp) / 'spm-artifacts'
             checksums.mkdir()
@@ -54,7 +54,7 @@ class Manifest(unittest.TestCase):
                 (checksums / f'checksums-{platform}.env').write_text('\n'.join(lines) + '\n')
             manifest = Path(tmp) / 'Package.swift'
             result = subprocess.run(
-                ['node', GENERATOR, '--package', manifest, '--version', '9.9.9', '--checksums-dir', checksums],
+                ['node', GENERATOR, '--package', manifest, '--version', '9.9.9', '--checksums-dir', checksums, *extra],
                 capture_output=True, text=True)
             return result, manifest.read_text() if manifest.exists() else ''
 
@@ -78,6 +78,28 @@ class Manifest(unittest.TestCase):
         self.assertNotIn('tvOS', manifest)
         self.assertNotIn('.tvos.', manifest)
         self.dump_package(manifest)
+
+    def test_required_tvos_is_emitted(self):
+        result, manifest = self.generate(['ios', 'visionos', 'tvos'], extra=['--require-tvos', 'true'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for fragment in TVOS_FRAGMENTS:
+            self.assertIn(fragment, manifest)
+
+    def test_required_tvos_missing_is_rejected(self):
+        result, manifest = self.generate(['ios', 'visionos'], extra=['--require-tvos', 'true'])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('NS_CHECKSUM_NATIVESCRIPT_TVOS', result.stderr)
+        self.assertEqual(manifest, '')
+
+    def test_require_tvos_false_allows_missing_tvos(self):
+        result, manifest = self.generate(['ios', 'visionos'], extra=['--require-tvos', 'false'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('tvOS', manifest)
+
+    def test_invalid_require_tvos_is_rejected(self):
+        result, _ = self.generate(['ios', 'visionos', 'tvos'], extra=['--require-tvos', 'yes'])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('--require-tvos', result.stderr)
 
     def test_missing_ios_or_visionos_is_rejected(self):
         for platform, key in (('ios', 'NS_CHECKSUM_DEFAULTMETADATA_IOS'), ('visionos', 'NS_CHECKSUM_LEAKPROBE_VISIONOS')):
