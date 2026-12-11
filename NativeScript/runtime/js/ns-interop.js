@@ -20,7 +20,6 @@ const {
 } = binding;
 const {
   ArrayIsArray,
-  ArrayPrototypeConcat,
   ObjectCreate,
   ObjectDefineProperty,
   ObjectFreeze,
@@ -37,6 +36,16 @@ function defineStatic(target, key, value) {
   });
 }
 
+// By index: concat would spread or nest the array depending on its
+// Symbol.isConcatSpreadable.
+function copyArray(array) {
+  const copy = [];
+  for (let i = 0; i < array.length; i++) {
+    copy[i] = array[i];
+  }
+  return copy;
+}
+
 function copySignature(signature) {
   if (signature === null || typeof signature !== "object") {
     return signature;
@@ -44,7 +53,7 @@ function copySignature(signature) {
   const { returns, params } = signature;
   return {
     returns,
-    params: ArrayIsArray(params) ? ArrayPrototypeConcat([], params) : params,
+    params: ArrayIsArray(params) ? copyArray(params) : params,
   };
 }
 
@@ -64,7 +73,7 @@ function applyIosOptions(ios) {
       throw new TypeError("NativeClass: `ios.protocols` must be an array of protocols");
     }
     // Copies: editing the caller's objects afterwards does not change the class.
-    result.protocols = ArrayPrototypeConcat([], protocols);
+    result.protocols = copyArray(protocols);
   }
   if (exposedMethods !== undefined && exposedMethods !== null) {
     if (typeof exposedMethods !== "object" || ArrayIsArray(exposedMethods)) {

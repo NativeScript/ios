@@ -668,6 +668,7 @@ describe(module.id, function () {
         var constructedAgain = owner.objectAtIndex(0);
         var adoptedAgain = owner.objectAtIndex(1);
         expect(constructedAgain).not.toBe(constructed);
+        expect(adoptedAgain).not.toBe(adopted);
         expect(constructedAgain instanceof ESConstructedOnce).toBe(true);
         expect(adoptedAgain instanceof ESAdoptedOnce).toBe(true);
         expect(runs).toBe(2);
@@ -1460,6 +1461,29 @@ describe(module.id, function () {
         expect(TNSGetOutput()).toBe('variadicSelector:native x:9 called');
         // An undefined entry exposes nothing
         expect(object.respondsToSelector('gone')).toBe(false);
+    });
+
+    it('NativeClassCopiesNonSpreadableOptionArrays', function () {
+        var params = [NSString, interop.types.int32];
+        params[Symbol.isConcatSpreadable] = false;
+        var protocols = [TNSBaseProtocol1];
+        protocols[Symbol.isConcatSpreadable] = false;
+        const ESNonSpreadable = NativeClass({
+            ios: {
+                protocols: protocols,
+                exposedMethods: { 'variadicSelector:x:': { returns: NSObject, params: params } }
+            }
+        })(class ESNonSpreadableObject extends NSObject {
+            ['variadicSelector:x:'](a, b) {
+                TNSLog('variadicSelector:' + a + ' x:' + b + ' called');
+                return a;
+            }
+        });
+
+        var object = new ESNonSpreadable();
+        expect(object.conformsToProtocol(TNSBaseProtocol1)).toBe(true);
+        expect(TNSTestNativeCallbacks.inheritanceVariadicSelector(object)).toBe('native');
+        expect(TNSGetOutput()).toBe('variadicSelector:native x:9 called');
     });
 
     it('NativeClassExposedObjectParamsArriveAsJsValues', function () {
