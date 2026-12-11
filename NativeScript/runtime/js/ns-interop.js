@@ -127,9 +127,11 @@ function applyNativeClass(target, context, options) {
     // whose protocols/exposedMethods come from `static` fields would be
     // registered without them. addInitializer defers to after the class is
     // fully defined. Legacy decorators and plain calls already run late.
+    // `target`, not the initializer's `this`: an outer decorator may have
+    // replaced the class with an undecorated subclass.
     if (context && typeof context.addInitializer === "function") {
       context.addInitializer(function () {
-        registerNativeClass(this);
+        registerNativeClass(target);
       });
     } else {
       registerNativeClass(target);

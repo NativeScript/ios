@@ -1627,6 +1627,30 @@ describe(module.id, function () {
         expect(NSClassFromString('ESStandardDecoratedNamed')).toBe(ESStandardDecorated);
     });
 
+    it('NativeClassStandardDecoratorEagerRegistersTheDecoratedClass', function () {
+        var initializers = [];
+        var context = {
+            kind: 'class',
+            name: 'ESStandardReplaced',
+            addInitializer: function (fn) { initializers.push(fn); }
+        };
+
+        class ESStandardReplaced extends NSObject {
+        }
+        NativeClass({ eager: true })(ESStandardReplaced, context);
+        // An outer decorator returned a subclass, which becomes the initializers' `this`
+        class ESStandardReplacement extends ESStandardReplaced {
+        }
+
+        var warnings = collectWarnings(function () {
+            initializers[0].call(ESStandardReplacement);
+        });
+
+        expect(NSClassFromString('ESStandardReplaced')).toBe(ESStandardReplaced);
+        expect(NSClassFromString('ESStandardReplacement')).toBeNull();
+        expect(warnings.filter(function (w) { return w.indexOf('not decorated') !== -1; })).toEqual([]);
+    });
+
     it('NativeClassStandardDecoratorOptionsWinOverLaterStatics', function () {
         var initializers = [];
         var context = {

@@ -945,6 +945,11 @@ whose own options would match passes `super` an object without them once
 `[initializer.native]` is ruled out: `const { frame, ...rest } = options;
 super(rest);`.
 
+While native code constructs an instance, the first construction of that class
+to reach `super()` without native code's options takes native code's instance,
+so a constructor that creates another instance of its own class does so after
+`super()`.
+
 `NativeClass` works as a standard or legacy (`experimentalDecorators`)
 decorator and as a plain call (`NativeClass(class extends NSObject {})`),
 bare or with options (`@NativeClass({ ... })`). Every native subclass must
