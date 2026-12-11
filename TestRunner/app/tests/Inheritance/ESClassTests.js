@@ -1227,6 +1227,40 @@ describe(module.id, function () {
         expect(ESLateIterableLeaf.conformsToProtocol(NSFastEnumeration)).toBe(true);
     });
 
+    it('ESClassNativeEnumerationIteratesTheEnumeratedInstance', function () {
+        class ESStatefulIterable extends NSObject {
+            items = [];
+            *[Symbol.iterator]() {
+                yield* this.items;
+            }
+        }
+        class ESStatefulIterableLeaf extends ESStatefulIterable {
+        }
+        const own = new ESStatefulIterable();
+        own.items = ['x', 'y'];
+        TNSIterableConsumer.consumeIterable(own);
+        expect(TNSGetOutput()).toBe('xy');
+        TNSClearOutput();
+
+        const inherited = new ESStatefulIterableLeaf();
+        inherited.items = ['z'];
+        TNSIterableConsumer.consumeIterable(inherited);
+        expect(TNSGetOutput()).toBe('z');
+        TNSClearOutput();
+
+        class ESLateStatefulBase extends NSObject {
+            label = 'late';
+        }
+        new ESLateStatefulBase();
+        ESLateStatefulBase.prototype[Symbol.iterator] = function* () {
+            yield this.label;
+        };
+        class ESLateStatefulLeaf extends ESLateStatefulBase {
+        }
+        TNSIterableConsumer.consumeIterable(new ESLateStatefulLeaf());
+        expect(TNSGetOutput()).toBe('late');
+    });
+
     it('ESClassInstallsTheExposedSignatureItValidated', function () {
         var reads = 0;
         var paramReads = 0;
