@@ -139,11 +139,21 @@ class ClassBuilder {
   static void SwizzleRetainRelease(v8::Isolate* isolate, Class extendedClass);
   static void InstallInitializerHooks(v8::Isolate* isolate,
                                       Class extendedClass);
-  static void ExposeDynamicMethods(v8::Local<v8::Context> context,
-                                   Class extendedClass,
-                                   v8::Local<v8::Value> exposedMethods,
-                                   v8::Local<v8::Value> exposedProtocols,
-                                   v8::Local<v8::Object> implementationObject);
+  // `implementations`: ResolveExposedImplementations' result, read before the
+  // class was published; resolved here when empty.
+  static void ExposeDynamicMethods(
+      v8::Local<v8::Context> context, Class extendedClass,
+      v8::Local<v8::Value> exposedMethods,
+      v8::Local<v8::Value> exposedProtocols,
+      v8::Local<v8::Object> implementationObject,
+      v8::Local<v8::Object> implementations = v8::Local<v8::Object>());
+  // The JS functions ExposeDynamicMethods installs for the exposed selectors
+  // and the iterator of a class extending `superclass`. Reads run JS (getters
+  // on the prototype); empty when one threw.
+  static v8::MaybeLocal<v8::Object> ResolveExposedImplementations(
+      v8::Local<v8::Context> context, Class superclass,
+      v8::Local<v8::Value> exposedMethods,
+      v8::Local<v8::Object> implementationObject);
   static void ExposeDynamicMembers(v8::Local<v8::Context> context,
                                    Class extendedClass,
                                    v8::Local<v8::Object> implementationObject,

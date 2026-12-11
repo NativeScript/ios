@@ -1155,6 +1155,44 @@ describe(module.id, function () {
         expect(paramReads).toBe(1);
     });
 
+    it('ESClassFailedImplementationReadIsCatchable', function () {
+        var fail = true;
+        const ESThrowingImplementation = NativeClass({
+            ios: { exposedMethods: { voidSelector: { returns: interop.types.void } } }
+        })(class ESThrowingImplementationObject extends NSObject {
+            get voidSelector() {
+                if (fail) {
+                    throw new Error('implementation read failed');
+                }
+                return function () {
+                    TNSLog('voidSelector called');
+                };
+            }
+        });
+        class ESThrowingIteratorObject extends NSObject {
+            get [Symbol.iterator]() {
+                throw new Error('iterator read failed');
+            }
+        }
+        NativeClass(ESThrowingIteratorObject);
+
+        expect(function () {
+            new ESThrowingImplementation();
+        }).toThrowError(/implementation read failed/);
+        expect(NSClassFromString('ESThrowingImplementationObject')).toBeNull();
+        expect(function () {
+            new ESThrowingIteratorObject();
+        }).toThrowError(/iterator read failed/);
+        expect(NSClassFromString('ESThrowingIteratorObject')).toBeNull();
+
+        // Nothing was registered, so a later use claims the name
+        fail = false;
+        var object = new ESThrowingImplementation();
+        expect(NSStringFromClass(object.class())).toBe('ESThrowingImplementationObject');
+        TNSTestNativeCallbacks.inheritanceVoidSelector(object);
+        expect(TNSGetOutput()).toBe('voidSelector called');
+    });
+
     it('ESClassExposedMethodNamedProto', function () {
         const ESProtoOption = NativeClass({
             ios: { exposedMethods: { ['__proto__']: { returns: interop.types.void } } }

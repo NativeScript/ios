@@ -1271,6 +1271,7 @@ Class ClassBuilder::EnsureExtendedClass(Local<Context> context, Local<v8::Functi
   std::string className;
   Local<Object> exposedMethods;
   Local<Object> exposedProtocols;
+  Local<Object> implementations;
   {
     TryCatch tc(isolate);
     Local<Value> prototypeValue;
@@ -1310,7 +1311,10 @@ Class ClassBuilder::EnsureExtendedClass(Local<Context> context, Local<v8::Functi
              true, warnings)
              .ToLocal(&exposedProtocols) ||
         !ValidateIosClassOptions(context, nameForMessage, exposedMethods,
-                                 exposedProtocols.As<v8::Array>())) {
+                                 exposedProtocols.As<v8::Array>()) ||
+        !ClassBuilder::ResolveExposedImplementations(context, baseClass, exposedMethods,
+                                                     implementationObject)
+             .ToLocal(&implementations)) {
       throw NativeScriptException(isolate, tc, "Cannot register class " + nameForMessage);
     }
     if (!explicitName.IsEmpty() && explicitName->IsString()) {
@@ -1334,7 +1338,7 @@ Class ClassBuilder::EnsureExtendedClass(Local<Context> context, Local<v8::Functi
   }
 
   ClassBuilder::ExposeDynamicMethods(context, extendedClass, exposedMethods, exposedProtocols,
-                                     implementationObject);
+                                     implementationObject, implementations);
 
   tns::SetValue(isolate, ctorFunc, new ObjCClassWrapper(extendedClass, true, true));
 
@@ -1957,10 +1961,88 @@ BinaryTypeEncodingType ClassBuilder::GetTypeEncodingType(Isolate* isolate, Local
   return type;
 }
 
+MaybeLocal<Object> ClassBuilder::ResolveExposedImplementations(Local<Context> context,
+                                                               Class superclass,
+                                                               Local<Value> exposedMethods,
+                                                               Local<Object> implementationObject) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  // Without a prototype, a "__proto__" selector stays an own key and reads run no JS.
+  Local<Object> result = Object::New(isolate, v8::Null(isolate), nullptr, nullptr, 0);
+  bool inheritsJsClass = class_conformsToProtocol(superclass, @protocol(TNSDerivedClass));
+
+  if (!exposedMethods.IsEmpty() && exposedMethods->IsObject()) {
+    Local<v8::Array> names;
+    if (!exposedMethods.As<Object>()->GetOwnPropertyNames(context).ToLocal(&names)) {
+      return MaybeLocal<Object>();
+    }
+    for (uint32_t i = 0; i < names->Length(); i++) {
+      Local<Value> name;
+      if (!names->Get(context, i).ToLocal(&name)) {
+        return MaybeLocal<Object>();
+      }
+      if (!name->IsName()) {
+        continue;
+      }
+      Local<v8::Name> key = name.As<v8::Name>();
+      bool own = !inheritsJsClass;
+      if (!own && !implementationObject->HasOwnProperty(context, key).To(&own)) {
+        return MaybeLocal<Object>();
+      }
+      // A subclass of a JS-defined class installs a selector it only inherits in JS when no
+      // superclass implements it, and only a JS function: a native prototype's method would
+      // call back into this selector.
+      if (!own && class_respondsToSelector(
+                      superclass, sel_registerName(tns::ToString(isolate, name).c_str()))) {
+        continue;
+      }
+      Local<Value> method;
+      if (!implementationObject->Get(context, key).ToLocal(&method)) {
+        return MaybeLocal<Object>();
+      }
+      if (!own && (!method->IsFunction() ||
+                   method.As<v8::Function>()->ScriptId() == UnboundScript::kNoScriptId)) {
+        continue;
+      }
+      result->CreateDataProperty(context, key, method).FromMaybe(false);
+    }
+  }
+
+  // An inherited iterator only when no superclass enumerates natively: NSArray's prototype
+  // iterator, or a JS superclass's, already backs that enumeration.
+  Local<v8::Symbol> iterator = Symbol::GetIterator(isolate);
+  bool ownsIterator = false;
+  if (!implementationObject->HasOwnProperty(context, iterator).To(&ownsIterator)) {
+    return MaybeLocal<Object>();
+  }
+  bool inheritsEnumeration =
+      class_respondsToSelector(superclass, @selector(countByEnumeratingWithState:objects:count:));
+  if (ownsIterator || !inheritsEnumeration) {
+    Local<Value> method;
+    if (!implementationObject->Get(context, iterator).ToLocal(&method)) {
+      return MaybeLocal<Object>();
+    }
+    result->CreateDataProperty(context, iterator, method).FromMaybe(false);
+  }
+  return result;
+}
+
 void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedClass,
                                         Local<Value> exposedMethods, Local<Value> exposedProtocols,
-                                        Local<Object> implementationObject) {
+                                        Local<Object> implementationObject,
+                                        Local<Object> implementations) {
   Isolate* isolate = v8::Isolate::GetCurrent();
+  // A read that threw stays pending for the caller.
+  if (implementations.IsEmpty() &&
+      !ResolveExposedImplementations(context, class_getSuperclass(extendedClass), exposedMethods,
+                                     implementationObject)
+           .ToLocal(&implementations)) {
+    return;
+  }
+  auto resolvedImplementation = [&](Local<v8::Name> key, Local<Value>& method) {
+    bool found = false;
+    return implementations->HasOwnProperty(context, key).To(&found) && found &&
+           implementations->Get(context, key).ToLocal(&method);
+  };
   // The methods native code calls: exposed ones, and those implementing a
   // native class's or protocol's method.
   std::vector<std::string> nativeCalled;
@@ -2029,16 +2111,8 @@ void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedCl
       }
 
       Local<Value> method;
-      if (isOwnMember(methodName.As<v8::Name>())) {
-        success = implementationObject->Get(context, methodName).ToLocal(&method);
-        tns::Assert(success, isolate);
-      } else {
-        std::string inheritedName = tns::ToString(isolate, methodName);
-        method = inheritedImplementation(methodName.As<v8::Name>(),
-                                         sel_registerName(inheritedName.c_str()));
-        if (method.IsEmpty()) {
-          continue;
-        }
+      if (!resolvedImplementation(methodName.As<v8::Name>(), method)) {
+        continue;
       }
 
       Local<Value> methodSignature;
@@ -2147,17 +2221,10 @@ void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedCl
 
   Local<v8::Array> propertyNames;
 
-  // An inherited iterator only when no superclass enumerates natively: NSArray's
-  // prototype iterator, or a JS superclass's, already backs that enumeration.
   Local<Value> symbolIterator;
   bool ownsIterator =
       implementationObject->HasOwnProperty(context, Symbol::GetIterator(isolate)).FromMaybe(false);
-  bool inheritsEnumeration = class_respondsToSelector(
-      class_getSuperclass(extendedClass), @selector(countByEnumeratingWithState:objects:count:));
-  bool success =
-      (!ownsIterator && inheritsEnumeration) ||
-      implementationObject->Get(context, Symbol::GetIterator(isolate)).ToLocal(&symbolIterator);
-  tns::Assert(success, isolate);
+  resolvedImplementation(Symbol::GetIterator(isolate), symbolIterator);
 
   if (!symbolIterator.IsEmpty() && symbolIterator->IsFunction() &&
       isOwnMember(Symbol::GetIterator(isolate))) {
