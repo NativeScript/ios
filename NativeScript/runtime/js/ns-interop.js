@@ -30,13 +30,29 @@ const {
 // The native callback counts its arguments in a uint8_t.
 const kMaxExposedParams = 255;
 
+// Coerced once: an array Proxy can answer `length` with any value, on every
+// read.
+function lengthOf(array) {
+  const length = +array.length;
+  if (!(length > 0)) {
+    return 0;
+  }
+  return length >= 0xffffffff ? 0xffffffff : length - (length % 1);
+}
+
 // By index: concat would spread or nest the array depending on its
-// Symbol.isConcatSpreadable. The length is read once, so a getter that appends
-// does not extend the copy.
+// Symbol.isConcatSpreadable. Defined, not assigned, so an Array.prototype index
+// setter cannot intercept an element.
 function copyArray(array, length) {
   const copy = [];
   for (let i = 0; i < length; i++) {
-    copy[i] = array[i];
+    ObjectDefineProperty(copy, i, {
+      __proto__: null,
+      value: array[i],
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   }
   return copy;
 }
@@ -49,7 +65,7 @@ function copySignature(selector, signature) {
   if (!ArrayIsArray(params)) {
     return { returns, params };
   }
-  const length = params.length;
+  const length = lengthOf(params);
   if (length > kMaxExposedParams) {
     throw new TypeError(
       `NativeClass: exposed method "${selector}" lists ${length} \`params\`; ` +
@@ -75,7 +91,7 @@ function applyIosOptions(ios) {
       throw new TypeError("NativeClass: `ios.protocols` must be an array of protocols");
     }
     // Copies: editing the caller's objects afterwards does not change the class.
-    result.protocols = copyArray(protocols, protocols.length);
+    result.protocols = copyArray(protocols, lengthOf(protocols));
   }
   if (exposedMethods !== undefined && exposedMethods !== null) {
     if (typeof exposedMethods !== "object" || ArrayIsArray(exposedMethods)) {
@@ -92,6 +108,7 @@ function applyIosOptions(ios) {
       const signature = exposedMethods[selectors[i]];
       if (signature !== undefined) {
         ObjectDefineProperty(copy, selectors[i], {
+          __proto__: null,
           value: copySignature(selectors[i], signature),
           writable: true,
           enumerable: true,

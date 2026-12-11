@@ -209,7 +209,7 @@ describe(module.id, function () {
 
         expect(function () {
             new ESForgedNativeObject();
-        }).toThrowError(/belongs to the construction Objective-C started/);
+        }).toThrowError(TypeError, /belongs to the construction Objective-C started/);
         expect(TNSGetOutput()).toBe('');
     });
 
@@ -1890,6 +1890,40 @@ describe(module.id, function () {
 
         initializers[0].call(ESStandardDecorated);
         expect(NSClassFromString('ESStandardDecoratedNamed')).toBe(ESStandardDecorated);
+    });
+
+    it('NativeClassEagerRequiresANativeBase', function () {
+        expect(function () {
+            NativeClass({ eager: true })(class ESEagerPlain {});
+        }).toThrowError(TypeError, /class "ESEagerPlain" does not extend an Objective-C class/);
+    });
+
+    it('NativeClassCopiesOptionArraysPastTamperedIntrinsics', function () {
+        var seen = [];
+        Object.defineProperty(Array.prototype, 0, {
+            set: function (value) { seen.push(value); },
+            configurable: true
+        });
+        var lengthReads = 0;
+        var protocols = new Proxy([TNSBaseProtocol1], {
+            get: function (target, key) {
+                if (key === 'length') {
+                    lengthReads++;
+                    return { valueOf: function () { return lengthReads === 1 ? 1 : 5; } };
+                }
+                return target[key];
+            }
+        });
+        var ESTampered;
+        try {
+            ESTampered = NativeClass({ ios: { protocols: protocols } })(
+                class ESTamperedIntrinsicsObject extends NSObject {});
+        } finally {
+            delete Array.prototype[0];
+        }
+        expect(seen).toEqual([]);
+        expect(lengthReads).toBe(1);
+        expect(new ESTampered().conformsToProtocol(TNSBaseProtocol1)).toBe(true);
     });
 
     it('NativeClassStandardDecoratorEagerRegistersTheDecoratedClass', function () {
