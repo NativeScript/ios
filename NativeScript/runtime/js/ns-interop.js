@@ -27,15 +27,6 @@ const {
   TypeError,
 } = primordials;
 
-function defineStatic(target, key, value) {
-  ObjectDefineProperty(target, key, {
-    value,
-    writable: true,
-    configurable: true,
-    enumerable: false,
-  });
-}
-
 // By index: concat would spread or nest the array depending on its
 // Symbol.isConcatSpreadable.
 function copyArray(array) {
@@ -123,13 +114,9 @@ function applyNativeClass(target, context, options) {
   }
   const ios = applyIosOptions(options.ios);
 
-  if (options.name !== undefined) {
-    // Read back, as an own property, when the class registers. Survives
-    // minifiers, which mangle the inferred constructor name and with it every
-    // name-based native lookup.
-    defineStatic(target, "ObjCClassName", options.name);
-  }
-  markNativeClass(target, ios.protocols, ios.exposedMethods);
+  // The name survives minifiers, which mangle the inferred constructor name
+  // and with it every name-based native lookup.
+  markNativeClass(target, ios.protocols, ios.exposedMethods, options.name);
 
   if (options.eager) {
     // Standard decorators run before static field initializers, so a class

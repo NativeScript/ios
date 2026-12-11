@@ -416,6 +416,11 @@ static Local<v8::Private> NativeClassExposedMethods(Isolate* isolate) {
   return v8::Private::ForApi(isolate, tns::ToV8String(isolate, "tns::NativeClassExposedMethods"));
 }
 
+// NativeClass({ name }). Own only: a subclass does not register under its base's name.
+static Local<v8::Private> NativeClassName(Isolate* isolate) {
+  return v8::Private::ForApi(isolate, tns::ToV8String(isolate, "tns::NativeClassName"));
+}
+
 static void WarnToConsole(Local<Context> context, const std::string& message) {
   Isolate* isolate = v8::Isolate::GetCurrent();
   TryCatch tc(isolate);
@@ -1210,6 +1215,9 @@ void ClassBuilder::RegisterNativeClassFunction(Local<Context> context, Local<Obj
         if (info.Length() > 2 && info[2]->IsObject()) {
           target->SetPrivate(context, NativeClassExposedMethods(isolate), info[2]).FromMaybe(false);
         }
+        if (info.Length() > 3 && info[3]->IsString()) {
+          target->SetPrivate(context, NativeClassName(isolate), info[3]).FromMaybe(false);
+        }
       }).ToLocalChecked();
 
   bool success =
@@ -1291,15 +1299,8 @@ Class ClassBuilder::EnsureExtendedClass(Local<Context> context, Local<v8::Functi
                                 tns::ToString(isolate, ctorFunc->GetName()));
     WarnIfNotDecorated(context, ctorFunc, warnings);
 
-    // An explicit name survives minification, which mangles the inferred ctor
-    // name and with it any name-based native lookup.
-    // Own property only: an inherited ObjCClassName would make a subclass try to
-    // register under its base's name.
-    Local<v8::Name> classNameKey = tns::ToV8String(isolate, "ObjCClassName");
-    bool hasOwnName = false;
     Local<Value> explicitName;
-    if (!ctorFunc->HasOwnProperty(context, classNameKey.As<v8::String>()).To(&hasOwnName) ||
-        (hasOwnName && !ctorFunc->Get(context, classNameKey).ToLocal(&explicitName)) ||
+    if (!ctorFunc->GetPrivate(context, NativeClassName(isolate)).ToLocal(&explicitName) ||
         !CollectIosClassOption(context, ctorFunc,
                                {NativeClassExposedMethods(isolate), "ObjCExposedMethods",
                                 "exposedMethods", "exposed methods", "{ ... }"},

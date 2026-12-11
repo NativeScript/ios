@@ -1646,7 +1646,6 @@ describe(module.id, function () {
         expect(function () {
             NativeClass({ name: 'ESRejectedOptionsName', ios: 1 })(ESRejectedOptionsObject);
         }).toThrowError(TypeError, /`ios` must be an object/);
-        expect(Object.prototype.hasOwnProperty.call(ESRejectedOptionsObject, 'ObjCClassName')).toBe(false);
         expect(NSStringFromClass(new ESRejectedOptionsObject().class())).toBe('ESRejectedOptionsObject');
         expect(NSClassFromString('ESRejectedOptionsName')).toBeNull();
     });
@@ -1800,6 +1799,27 @@ describe(module.id, function () {
         expect(NSClassFromString('ESStandardReplaced')).toBe(ESStandardReplaced);
         expect(NSClassFromString('ESStandardReplacement')).toBeNull();
         expect(warnings.filter(function (w) { return w.indexOf('not decorated') !== -1; })).toEqual([]);
+    });
+
+    it('NativeClassStandardDecoratorNameWinsOverALaterStatic', function () {
+        var initializers = [];
+        var context = {
+            kind: 'class',
+            name: 'ESStandardNamedField',
+            addInitializer: function (fn) { initializers.push(fn); }
+        };
+
+        class ESStandardNamedField extends NSObject {
+        }
+        NativeClass({ name: 'ESStandardRequestedName', eager: true })(ESStandardNamedField, context);
+        // A static field is defined after the decorator has run
+        Object.defineProperty(ESStandardNamedField, 'ObjCClassName', {
+            value: 'ESStandardFieldName', writable: true, enumerable: true, configurable: true
+        });
+        initializers[0].call(ESStandardNamedField);
+
+        expect(NSClassFromString('ESStandardRequestedName')).toBe(ESStandardNamedField);
+        expect(NSClassFromString('ESStandardFieldName')).toBeNull();
     });
 
     it('NativeClassStandardDecoratorOptionsWinOverLaterStatics', function () {
