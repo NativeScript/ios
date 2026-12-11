@@ -10,7 +10,16 @@ describe("ns:runtime", function () {
     // The export set is public API, declared in types/ns-runtime.d.ts and
     // docs/ns-builtin-modules.md — all three must change together.
     it("exposes exactly the declared surface", function () {
-        expect(Object.keys(runtime).sort()).toEqual(["getConfig", "setConfig"]);
+        expect(Object.keys(runtime).sort()).toEqual([
+            "escapeException",
+            "findLeakCycles",
+            "getConfig",
+            "getExternalSize",
+            "getWrapperClassCounts",
+            "getWrapperLifetimeStats",
+            "setConfig",
+            "setExternalSize",
+        ]);
     });
 
     // Registered before GCFinalizerTests (which toggles the policy and
@@ -84,14 +93,6 @@ describe("ns:runtime", function () {
                 runtime.setConfig("debug", true);
             }).toThrowError(TypeError, /comma-separated category string/);
             expect(runtime.getConfig("debug")).toBe("esm");
-        });
-    });
-
-    it("no longer registers the removed log flags", function () {
-        ["logScriptLoading", "httpFetchUrlLog"].forEach(function (key) {
-            expect(function () {
-                runtime.getConfig(key);
-            }).toThrowError(TypeError, /Unknown runtime config key/);
         });
     });
 

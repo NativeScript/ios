@@ -32,7 +32,9 @@ private:
 
     void serializeLibrary(clang::Module::LinkLibrary* library, binary::LibraryMeta& binaryLib);
 
-public:
+    MetaFileOffset topLevelModuleRecord(clang::Module* topLevelModule);
+
+   public:
     BinarySerializer(MetaFile* file)
         : heapWriter(file->heap_writer())
         , typeEncodingSerializer(heapWriter)
@@ -41,6 +43,9 @@ public:
     }
 
     void serializeContainer(std::vector<std::pair<clang::Module*, std::vector< ::Meta::Meta*> > >& container);
+
+    // Records for top-level modules no serialized declaration belongs to.
+    void serializeModules(const std::vector<clang::Module*>& topLevelModules);
 
     void start(std::vector<std::pair<clang::Module*, std::vector< ::Meta::Meta*> > >& container);
 

@@ -26,8 +26,14 @@ git submodule update --init
 # (set V8_SKIP_DOWNLOAD=1 to keep a local V8 build instead)
 ./download_v8.sh
 
+# Fetch the prebuilt libffi libraries and headers for the release pinned in LIBFFI_RELEASE
+./download_libffi.sh
+
 sudo gem install xcodeproj
 sudo gem install cocoapods
+
+# Install the npm dev dependencies (the TestRunner app bundles jasmine-core from node_modules)
+npm install
 
 # Record this shell's node in .xcode.env.local and open the runtime in Xcode
 # (Xcode build phases don't see your shell's PATH — see "Node.js in Xcode builds")
@@ -48,9 +54,17 @@ Runtime initialization took 55ms
 
 If all tests pass, everything is good! At this point you can make changes to the runtime, add breakpoints and step through with the debugger. In the next section we'll see how to attach the runtime to an existing NativeScript application allowing us to debug runtime issues in actual apps.
 
+## Running the suite from the command line
+
+`./run_tests.sh` builds TestRunner, runs the suite on a simulator and leaves the results in `build/tests/<simulator udid>`. `./run_tests.sh --help` lists every option; the common ones:
+
+- `--temp-sim` runs on a throwaway simulator that is deleted afterwards; `--keep-sim` creates (once) and reuses a simulator named after the checkout.
+- `-a` / `--asan` runs under AddressSanitizer.
+- `--wrapper-lifetime <mode>[:<scope>]` runs the suite under a wrapper lifetime mode (`resurrecting`, `rooted` or `canary`; scope `extended` or `all`, default `extended`), e.g. `./run_tests.sh --temp-sim --wrapper-lifetime canary:all`. It sets `"wrapperLifetime"` in the built app's `package.json` only; `TestRunner/app/package.json` is left untouched. From `xcodebuild`, pass the build setting `NS_TEST_WRAPPER_LIFETIME=<mode>:<scope>` instead.
+
 ## Node.js in Xcode builds
 
-Building the `NativeScript` target generates the runtime JS builtins with `tools/js2c.mjs`, which needs Node.js. Xcode runs build phases with a minimal `PATH` and never reads your shell profile, so a node managed by nvm/fnm/volta/asdf is invisible to it. The build phase instead sources two files from the repo root:
+Building the `NativeScript` target generates the runtime JS builtins with `tools/js2c.mjs`, and building the `TestRunner` target copies jasmine-core from `node_modules` into the test app with `tools/stage-test-runner-deps.mjs`; both need Node.js. Xcode runs build phases with a minimal `PATH` and never reads your shell profile, so a node managed by nvm/fnm/volta/asdf is invisible to it. The build phase instead sources two files from the repo root:
 
 - `.xcode.env` — committed defaults (`NODE_BINARY=$(command -v node)`, enough for Homebrew installs and `xcodebuild` runs from a terminal)
 - `.xcode.env.local` — gitignored per-machine overrides, sourced last so it wins
@@ -82,7 +96,7 @@ The runtime's builtins build phase needs node even when the project builds insid
 
 <img width="941" alt="Screenshot 2020-09-09 at 18 46 18" src="https://user-images.githubusercontent.com/879060/92628228-c294c000-f2cc-11ea-8822-58df689d3cd3.png">
 
-Remove the `NativeScript.xcframework` and `TKLiveSync.xcframework` from the General tab, as we will no longer be using the framework from node_modules and instead will use the source directly:
+Remove the `NativeScript.xcframework`, `TKLiveSync.xcframework` and `NativeScriptLeakProbe.xcframework` from the General tab, as we will no longer be using the framework from node_modules and instead will use the source directly:
 
 <img width="693" alt="Screenshot 2020-09-09 at 18 47 23" src="https://user-images.githubusercontent.com/879060/92628311-e6f09c80-f2cc-11ea-8977-201517badc3b.png">
 
@@ -90,7 +104,7 @@ Hitting Run in Xcode should start the app in the simulator, and we can now add b
 
 ## Only required when running on a physical device
 
-Add the `Nativescript.framework` and `TKLiveSync.framework` from the v8ios workspace:
+Add the `Nativescript.framework`, `TKLiveSync.framework` and `NativeScriptLeakProbe.framework` from the v8ios workspace:
 
 <img width="402" alt="Screen Shot 2021-04-12 at 11 49 10 AM" src="https://user-images.githubusercontent.com/2379994/114423589-51c8c580-9b85-11eb-9d30-eb1cbf73454a.png">
 
@@ -102,7 +116,7 @@ If you encounter vague errors like this when building your app with the runtime 
 /path/to/ios/NativeScript/inspector/src/base/atomicops.h:311:11: No matching function for call to 'Relaxed_Load'
 ```
 
-This is most likely related to `Build Active Architecture Only` setting in Xcode for various targets (your app and the included v8ios runtime). You should check to make sure your app `Build Settings` and the v8ios targets `NativeScript` and `TKLiveSync` Build Settings are set to YES for both Debug and Release. See this reference:
+This is most likely related to `Build Active Architecture Only` setting in Xcode for various targets (your app and the included v8ios runtime). You should check to make sure your app `Build Settings` and the v8ios targets `NativeScript`, `TKLiveSync` and `NativeScriptLeakProbe` Build Settings are set to YES for both Debug and Release. See this reference:
 https://github.com/QuickBlox/quickblox-ios-sdk/issues/993#issuecomment-379656716
 
 
@@ -116,7 +130,7 @@ Supported architectures:
  - arm64
 
 iOS deployment target:
- - 9.0
+ - 15.0
 
 The `--jitless` mode in which V8 is running is explained in the following [document](https://docs.google.com/document/d/1YYU17VqFMBeSJ8whCqXknOGXtXDVDLulchsTkmi0YdI/edit#heading=h.mz26kq2dsu6k)
 
@@ -140,18 +154,34 @@ release assets — which it has to, because the full matrix cannot be produced o
 any single machine: the 32-bit Android ABIs need an ia32-capable host and the
 Apple variants need macOS.
 
+# Updating libffi
+
+libffi is installed the same way. `./download_libffi.sh` installs the libraries
+and the per-architecture `ffi.h`/`ffitarget.h` from the release pinned in
+`LIBFFI_RELEASE`, after checking them against the release's checksums.
+`build_nativescript.sh` calls it for you.
+
+```
+./download_libffi.sh                              # install the pinned release
+./download_libffi.sh --release <tag>              # install a different one
+./download_libffi.sh --from-dir <buildscripts>/dist   # install a local build
+```
+
+The releases come from
+[NativeScript/libffi-buildscripts](https://github.com/NativeScript/libffi-buildscripts),
+which builds upstream's release tarball for every Apple variant. To move to a
+new libffi version, cut a release there and update `LIBFFI_RELEASE`.
+
 
 # Building a Distribution Package
 
-1. (Optional) Bump the version in package.json
+1. (Optional) Bump the version in package.json. The runtime reads it from there at build time.
 
-2. Run: `npm run update-version` (*This will update the runtime headers with version info*)
-
-3. Build & pack: `npm run build-ios`
+2. Build & pack: `npm run build-ios`
 
 This will create `dist/nativescript-ios-{version}.tgz`.
 
-The runtime's NativeScript / TKLiveSync xcframeworks are consumed via SwiftPM, and the
+The runtime's NativeScript / TKLiveSync / NativeScriptLeakProbe xcframeworks are consumed via SwiftPM, and the
 package can be built in two modes (`--spm-mode`, see `./build_npm_ios.sh --help`):
 
 - **`embedded` (default)** — a self-contained package: the freshly built xcframeworks are
@@ -164,6 +194,22 @@ package can be built in two modes (`--spm-mode`, see `./build_npm_ios.sh --help`
   workflow uploads the xcframework zips as GitHub Release assets and tags ios-spm to match,
   so a remote-mode package only resolves for versions that shipped through
   `.github/workflows/npm_release.yml` — don't use this mode for local builds.
+
+ios-spm exposes two iOS products:
+
+- **`NativeScript`** — the runtime, TKLiveSync and NativeScriptLeakProbe (`ns:runtime`'s leak
+  diagnostics). {N} CLI apps use this product and link the metadata generated for them into
+  their own executable; their templates embed TKLiveSync and NativeScriptLeakProbe in debug
+  builds only (`NS_DEBUG_FRAMEWORKS`).
+- **`NativeScriptSDK`** — additionally links `NativeScriptDefaultMetadata`, a separate
+  framework carrying a default snapshot of iOS SDK metadata, for apps that embed NativeScript
+  without generating metadata of their own. Built by `./build_default_metadata.sh` (iOS
+  family only; there is no visionOS build).
+
+At startup the runtime uses `Config.MetadataPtr` if set, otherwise a `__DATA,__TNSMetadata`
+section linked into the host executable, otherwise `NativeScriptDefaultMetadata.framework` if
+it is embedded next to `NativeScript.framework`, and fails to start if none is found. The
+embedded local package only serves CLI apps, so it does not include the default metadata.
 
 # Local Development & Linking
 

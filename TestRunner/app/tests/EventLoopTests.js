@@ -1,3 +1,5 @@
+const { raisesGlobalErrors } = require("../Infrastructure/Jasmine/globalErrorSpy");
+
 // A timer source foreign to the runtime's event loop: a CFRunLoopTimer on the
 // same runloop, outside the ordered timer lane. The global setTimeout is the
 // runtime's own timers, so tests probing interleaving with non-runtime work
@@ -163,6 +165,133 @@ describe("event loop ordered macrotasks", function () {
             done();
         }, 30);
     });
+
+    // CF clamps a past fire date to now, so re-arming the lane for a matured
+    // token lands it behind every overdue foreign timer. Each case makes ns20
+    // and nstimer25 overdue together and disturbs the ordered lane in a
+    // different way.
+    function expectDueOrderAfterBusyWait(order, expected, afterBusyWait, done) {
+        __ns__setTimeout(() => order.push("ns20"), 20);
+        foreignSetTimeout(() => order.push("nstimer25"), 25);
+        __ns__setTimeout(() => order.push("ns30"), 30);
+        const start = Date.now();
+        while (Date.now() - start < 45) { }
+        if (afterBusyWait) {
+            afterBusyWait();
+        }
+        foreignSetTimeout(() => {
+            expect(order).toEqual(expected);
+            done();
+        }, 30);
+    }
+
+    it("keeps due-time order with foreign timers when a timer is scheduled after they matured", function (done) {
+        const order = [];
+        let late;
+        expectDueOrderAfterBusyWait(order, ["ns20", "nstimer25", "ns30"], () => {
+            late = __ns__setTimeout(() => order.push("late"), 1000);
+        }, () => {
+            __ns__clearTimeout(late);
+            done();
+        });
+    });
+
+    // A runloop spun from inside a timer callback (a pumped require, app code)
+    // must not run other ordered tasks nested inside it.
+    it("does not run ordered tasks inside a runloop spun from a timer callback", function (done) {
+        __ns__setTimeout(() => {
+            const order = [];
+            __ns__setTimeout(() => order.push("timer"), 0);
+            __ns__queueMacrotask(() => order.push("macro"));
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+            expect(order).toEqual([]);
+            __ns__setTimeout(() => {
+                expect(order).toEqual(["timer", "macro"]);
+                done();
+            }, 0);
+        }, 0);
+    });
+
+    it("keeps due-time order with foreign timers when a timer is cleared after they matured", function (done) {
+        const order = [];
+        const unrelated = __ns__setTimeout(() => order.push("cleared"), 1000);
+        expectDueOrderAfterBusyWait(order, ["ns20", "nstimer25", "ns30"], () => {
+            __ns__clearTimeout(unrelated);
+        }, done);
+    });
+});
+
+// A rejection a task leaves unhandled is reported before the next task runs,
+// Node's model (rejections processed after each callback), even when both
+// tasks were due in the same runloop pass or arrive in one port drain. A
+// later task attaching a handler then gets rejectionhandled, not silence.
+describe("event loop unhandled rejections", function () {
+    // schedule(reject, handle) queues two tasks and may return a cleanup
+    function expectReportedBeforeNextTask(schedule) {
+        return raisesGlobalErrors(function (done) {
+            const events = [];
+            const onUnhandled = (e) => {
+                e.preventDefault();
+                events.push("unhandled");
+            };
+            let finished = false;
+            let cleanup;
+            const finish = () => {
+                if (finished) {
+                    return;
+                }
+                finished = true;
+                global.removeEventListener("unhandledrejection", onUnhandled);
+                global.removeEventListener("rejectionhandled", onHandled);
+                if (cleanup) {
+                    cleanup();
+                }
+                expect(events).toEqual(["reject", "unhandled", "handle", "handled"]);
+                done();
+            };
+            // rejectionhandled is the last event of a passing run; without the
+            // early report it never fires and the timer settles the spec.
+            const onHandled = () => {
+                events.push("handled");
+                finish();
+            };
+            global.addEventListener("unhandledrejection", onUnhandled);
+            global.addEventListener("rejectionhandled", onHandled);
+            let rejected;
+            cleanup = schedule(() => {
+                rejected = Promise.reject(new Error("reported before the next task"));
+                events.push("reject");
+            }, () => {
+                rejected.catch(() => { });
+                events.push("handle");
+            });
+            foreignSetTimeout(finish, 1000);
+        });
+    }
+
+    it("reports before a timer due in the same pass attaches a handler",
+        expectReportedBeforeNextTask((reject, handle) => {
+            __ns__setTimeout(reject, 0);
+            __ns__setTimeout(handle, 0);
+        }));
+
+    it("reports before a macrotask due in the same pass attaches a handler",
+        expectReportedBeforeNextTask((reject, handle) => {
+            __ns__setTimeout(reject, 0);
+            __ns__queueMacrotask(handle);
+        }));
+
+    it("reports before the next message on the same port attaches a handler",
+        expectReportedBeforeNextTask((reject, handle) => {
+            const channel = new MessageChannel();
+            channel.port2.onmessage = (event) => (event.data === "reject" ? reject : handle)();
+            channel.port1.postMessage("reject");
+            channel.port1.postMessage("handle");
+            return () => {
+                channel.port1.close();
+                channel.port2.close();
+            };
+        }));
 });
 
 // A self-rescheduling immediate timer must not starve the rest of the
@@ -172,7 +301,7 @@ describe("event loop ordered macrotasks", function () {
 // a rejection created mid-chain must be reported while the chain is still
 // running, not after it ends.
 describe("event loop immediate timer yielding", function () {
-    it("yields to native work between immediate timer chain steps", function (done) {
+    it("yields to native work between immediate timer chain steps", raisesGlobalErrors(function (done) {
         let step = 0;
         let nstimerStep = -1;
         let mainQueueStep = -1;
@@ -208,7 +337,7 @@ describe("event loop immediate timer yielding", function () {
                 done();
             }, 100);
         })();
-    });
+    }));
 
 });
 
@@ -324,21 +453,14 @@ describe("event loop top-level await", function () {
     });
 
     it("dynamic import of a TLA module blocked on a foreground task settles", function (done) {
-        let importSettled = false;
         import("~/tests/esm/tla-foreground-task-import.mjs").then(mod => {
-            importSettled = true;
-            expect(mod.value).toBe("ok");
-        }).catch(e => {
-            importSettled = true;
-            fail("dynamic import rejected: " + e);
-        });
-        __ns__setTimeout(() => {
-            // the module itself must have completed from the loop by now...
             expect(globalThis.__tlaImportProbeDone).toBe("ok");
-            // ...and the import promise must have observed that completion
-            expect(importSettled).toBe(true);
+            expect(mod.value).toBe("ok");
             done();
-        }, 300);
+        }).catch(e => {
+            expect("dynamic import rejected: " + e).toBe("dynamic import resolved");
+            done();
+        });
     });
 });
 
@@ -352,9 +474,9 @@ describe("event loop workers", function () {
         jasmine.DEFAULT_TIMEOUT_INTERVAL = this.originalTimeout;
     });
 
-    // An ES module worker entry takes the same RunModule ESM branch — and the
-    // same boot evaluation options — the app's main entry now takes, so these
-    // pin that destination even though the suite cannot re-drive main().
+    // A local ES module worker entry is evaluated without a pump: one whose
+    // top-level await is still running returns its evaluation promise, and
+    // the worker's own loop settles it.
     it("runs a synchronous ES module worker entry, statics and all", function (done) {
         const worker = new Worker("~/tests/esmEntrySyncWorker.mjs");
         worker.onmessage = function (msg) {
@@ -365,11 +487,10 @@ describe("event loop workers", function () {
         worker.postMessage("ping");
     });
 
-    it("runs an ES module worker entry whose top-level await parks past the yield window",
+    it("runs an ES module worker entry whose top-level await parks on a foreground task",
        function (done) {
-        // The park is non-nestable, so the in-place window cannot settle it:
-        // the entry finishes from the real event loop afterwards, and the
-        // message queue enables on settle rather than being lost.
+        // The entry finishes from the worker's event loop, and the message
+        // queue enables on settle rather than losing the message.
         const worker = new Worker("~/tests/esmEntryTlaWorker.mjs");
         worker.onmessage = function (msg) {
             expect(msg.data).toBe("tla-entry:ok:ping");
@@ -400,6 +521,9 @@ describe("event loop workers", function () {
                 .toBe("names the reason");
             worker.terminate();
             done();
+            // Left unhandled here, the error would be re-reported on the main
+            // global scope, where Jasmine charges it to the next spec.
+            return true;
         };
     });
 
@@ -411,14 +535,18 @@ describe("event loop workers", function () {
             parentSawError = true;
         };
         worker.onmessage = function (msg) {
-            expect(msg.data).toBe("handled:entry-rejected-handled");
-            // Give the parent hop a turn it must not take: a truthy return from
-            // the worker's handler stops propagation, as it does on the web.
-            __ns__setTimeout(function () {
+            if (msg.data === "sync") {
+                // A truthy return from the worker's handler stops propagation,
+                // as it does on the web.
                 expect(parentSawError).toBe(false);
                 worker.terminate();
                 done();
-            }, 200);
+                return;
+            }
+            expect(msg.data).toBe("handled:entry-rejected-handled");
+            // Echoed only after the worker finished reporting the rejection,
+            // so a parent hop it wrongly took would arrive first.
+            worker.postMessage("sync");
         };
     });
 
@@ -530,8 +658,8 @@ describe("event loop workers", function () {
             for (let i = 0; i < 20; i++) {
                 worker.postMessage("queued-" + i);
             }
+            worker.addEventListener("nsworkerended", function () { done(); });
             worker.terminate();
-            __ns__setTimeout(done, 500);
         };
         worker.postMessage("alive");
     });

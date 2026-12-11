@@ -17,10 +17,11 @@ let package = Package(
     ],
     products: [
         // tvOS family (appletvos + appletvsimulator)
-        .library(name: "NativeScriptTvOS", targets: ["NativeScriptTvOS", "TKLiveSyncTvOS"]),
+        .library(name: "NativeScriptTvOS", targets: ["NativeScriptTvOS", "TKLiveSyncTvOS", "NativeScriptLeakProbeTvOS"]),
     ],
     targets: [
         .binaryTarget(name: "NativeScriptTvOS", path: "NativeScript.tvos.xcframework.zip"),
         .binaryTarget(name: "TKLiveSyncTvOS", path: "TKLiveSync.tvos.xcframework.zip"),
+        .binaryTarget(name: "NativeScriptLeakProbeTvOS", path: "NativeScriptLeakProbe.tvos.xcframework.zip"),
     ]
 )

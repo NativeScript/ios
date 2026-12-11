@@ -160,7 +160,6 @@ describe(module.id, function () {
 
     it("MethodWithBlockReturn", function () {
         var block = TNSObjCTypes.alloc().init().methodWithBlockScope(4);
-        //expect(block.length).toBe(3);
         expect(block(1, 2, 3)).toBe(10);
     });
 
@@ -331,7 +330,6 @@ describe(module.id, function () {
         var buffer = interop.bufferFromData(data);
 
         expect(buffer).toEqual(jasmine.any(ArrayBuffer));
-        //expect(interop.handleof(buffer)).toBe(data.bytes);
     });
 
     it("interop.bufferFromData keeps NSData alive across autorelease drain + GC", function (done) {
@@ -514,10 +512,6 @@ describe(module.id, function () {
     it("MethodWithNSNull", function () {
         expect(TNSObjCTypes.alloc().init().methodWithNSNull()).toBe(null);
     });
-
-    // it("NSNull", function () {
-    //     expect(NSNull.null() instanceof NSObject).toBe(true);
-    // });
 
     it("Initialize a class(NSTimer) whose init deallocates the result from alloc", function () {
        var actionCalled = false;

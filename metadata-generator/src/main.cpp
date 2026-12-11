@@ -1,3 +1,12 @@
+#include <clang/Frontend/CompilerInstance.h>
+#include <clang/Tooling/Tooling.h>
+#include <llvm/Support/Debug.h>
+#include <llvm/Support/Path.h>
+#include <pwd.h>
+
+#include <fstream>
+#include <sstream>
+
 #include "Binary/binarySerializer.h"
 #include "HeadersParser/Parser.h"
 #include "Meta/DeclarationConverterVisitor.h"
@@ -7,16 +16,10 @@
 #include "Meta/Filters/ModulesBlacklist.h"
 #include "Meta/Filters/RemoveDuplicateMembersFilter.h"
 #include "Meta/Filters/ResolveGlobalNamesCollisionsFilter.h"
+#include "Meta/Utils.h"
 #include "TypeScript/DefinitionWriter.h"
 #include "TypeScript/DocSetManager.h"
 #include "Yaml/YamlSerializer.h"
-#include <clang/Frontend/CompilerInstance.h>
-#include <clang/Tooling/Tooling.h>
-#include <fstream>
-#include <llvm/Support/Debug.h>
-#include <llvm/Support/Path.h>
-#include <pwd.h>
-#include <sstream>
 
 // Command line parameters
 llvm::cl::opt<bool>   cla_verbose("verbose", llvm::cl::desc("Set verbose output mode"), llvm::cl::value_desc("bool"));
@@ -27,6 +30,11 @@ llvm::cl::opt<string> cla_outputYamlFolder("output-yaml", llvm::cl::desc("Specif
 llvm::cl::opt<string> cla_outputModuleMapsFolder("output-modulemaps", llvm::cl::desc("Specify the fodler where modulemap files of all parsed modules will be dumped"), llvm::cl::value_desc("<dir_path>"));
 llvm::cl::opt<string> cla_outputBinFile("output-bin", llvm::cl::desc("Specify the output binary metadata file"), llvm::cl::value_desc("<file_path>"));
 llvm::cl::opt<string> cla_outputDtsFolder("output-typescript", llvm::cl::desc("Specify the output .d.ts folder"), llvm::cl::value_desc("<dir_path>"));
+llvm::cl::opt<string> cla_outputDtsModulesFolder(
+    "output-typescript-modules",
+    llvm::cl::desc("Specify the output folder for the .d.ts files of the "
+                   "ns:native/ios/<Module> modules and their global aliases"),
+    llvm::cl::value_desc("<dir_path>"));
 llvm::cl::opt<string> cla_docSetFile("docset-path", llvm::cl::desc("Specify the path to the iOS SDK docset package"), llvm::cl::value_desc("<file_path>"));
 llvm::cl::opt<string> cla_blackListModuleRegexesFile("blacklist-modules-file", llvm::cl::desc("Specify the metadata entries blacklist file containing regexes of module names on each line"), llvm::cl::value_desc("file_path"));
 llvm::cl::opt<string> cla_whiteListModuleRegexesFile("whitelist-modules-file", llvm::cl::desc("Specify the metadata entries whitelist file containing regexes of module names on each line"), llvm::cl::value_desc("file_path"));
@@ -36,97 +44,227 @@ llvm::cl::list<string> cla_clangArguments(llvm::cl::ConsumeAfter, llvm::cl::desc
 
 class MetaGenerationConsumer : public clang::ASTConsumer {
 public:
-    explicit MetaGenerationConsumer(clang::SourceManager& sourceManager, clang::HeaderSearch& headerSearch, Meta::ModulesBlacklist& modulesBlacklist)
-        : _headerSearch(headerSearch)
-        , _visitor(sourceManager, _headerSearch, cla_verbose, modulesBlacklist)
-    {
-    }
+ explicit MetaGenerationConsumer(clang::SourceManager& sourceManager,
+                                 clang::HeaderSearch& headerSearch,
+                                 Meta::ModulesBlacklist& modulesBlacklist)
+     : _sourceManager(sourceManager),
+       _headerSearch(headerSearch),
+       _modulesBlacklist(modulesBlacklist),
+       _visitor(sourceManager, _headerSearch, cla_verbose, modulesBlacklist) {}
 
-    virtual void HandleTranslationUnit(clang::ASTContext& Context) override
-    {
-        Context.getDiagnostics().Reset();
-        llvm::SmallVector<clang::Module*, 64> modules;
-        _headerSearch.collectAllModules(modules);
-        std::list<Meta::Meta*>& metaContainer = _visitor.generateMetadata(Context.getTranslationUnitDecl());
+ virtual void HandleTranslationUnit(clang::ASTContext& Context) override {
+   Context.getDiagnostics().Reset();
+   llvm::SmallVector<clang::Module*, 64> modules;
+   _headerSearch.collectAllModules(modules);
+   std::list<Meta::Meta*>& metaContainer =
+       _visitor.generateMetadata(Context.getTranslationUnitDecl());
 
-        // Filters
-        Meta::HandleExceptionalMetasFilter().filter(metaContainer);
-        Meta::MergeCategoriesFilter().filter(metaContainer);
-        Meta::RemoveDuplicateMembersFilter().filter(metaContainer);
-        Meta::HandleMethodsAndPropertiesWithSameNameFilter(_visitor.getMetaFactory()).filter(metaContainer);
-        Meta::ResolveGlobalNamesCollisionsFilter filter = Meta::ResolveGlobalNamesCollisionsFilter();
-        filter.filter(metaContainer);
-        std::unique_ptr<std::pair<Meta::ResolveGlobalNamesCollisionsFilter::MetasByModules, Meta::ResolveGlobalNamesCollisionsFilter::InterfacesByName> > result = filter.getResult();
-        Meta::ResolveGlobalNamesCollisionsFilter::MetasByModules& metasByModules = result->first;
-        Meta::ResolveGlobalNamesCollisionsFilter::InterfacesByName& interfacesByName = result->second;
-        _visitor.getMetaFactory().getTypeFactory().resolveCachedBridgedInterfaceTypes(interfacesByName);
+   // Filters
+   Meta::HandleExceptionalMetasFilter().filter(metaContainer);
+   Meta::MergeCategoriesFilter().filter(metaContainer);
+   Meta::RemoveDuplicateMembersFilter().filter(metaContainer);
+   Meta::HandleMethodsAndPropertiesWithSameNameFilter(_visitor.getMetaFactory())
+       .filter(metaContainer);
+   Meta::ResolveGlobalNamesCollisionsFilter filter =
+       Meta::ResolveGlobalNamesCollisionsFilter();
+   filter.filter(metaContainer);
+   std::unique_ptr<
+       std::pair<Meta::ResolveGlobalNamesCollisionsFilter::MetasByModules,
+                 Meta::ResolveGlobalNamesCollisionsFilter::InterfacesByName> >
+       result = filter.getResult();
+   Meta::ResolveGlobalNamesCollisionsFilter::MetasByModules& metasByModules =
+       result->first;
+   Meta::ResolveGlobalNamesCollisionsFilter::InterfacesByName&
+       interfacesByName = result->second;
+   _visitor.getMetaFactory()
+       .getTypeFactory()
+       .resolveCachedBridgedInterfaceTypes(interfacesByName);
 
-        // Log statistic for parsed Meta objects
-        std::cout << "Result: " << metaContainer.size() << " declarations from " << metasByModules.size() << " top level modules" << std::endl;
+   // Log statistic for parsed Meta objects
+   std::cout << "Result: " << metaContainer.size() << " declarations from "
+             << metasByModules.size() << " top level modules" << std::endl;
 
-        // Dump module maps
-        if (!cla_outputModuleMapsFolder.empty()) {
-            llvm::sys::fs::create_directories(cla_outputModuleMapsFolder);
-            for (clang::Module*& module : modules) {
-                std::string filePath = std::string(cla_outputModuleMapsFolder) + std::string("/") + module->getFullModuleName() + ".modulemap";
-                std::error_code error;
-                llvm::raw_fd_ostream file(filePath, error, llvm::sys::fs::OF_Text);
-                if (error) {
-                    std::cout << error.message();
-                    continue;
-                }
-                module->print(file);
-                file.close();
-            }
-        }
+   // Dump module maps
+   if (!cla_outputModuleMapsFolder.empty()) {
+     llvm::sys::fs::create_directories(cla_outputModuleMapsFolder);
+     for (clang::Module*& module : modules) {
+       std::string filePath = std::string(cla_outputModuleMapsFolder) +
+                              std::string("/") + module->getFullModuleName() +
+                              ".modulemap";
+       std::error_code error;
+       llvm::raw_fd_ostream file(filePath, error, llvm::sys::fs::OF_Text);
+       if (error) {
+         std::cout << error.message();
+         continue;
+       }
+       module->print(file);
+       file.close();
+     }
+   }
 
-        // Serialize Meta objects to Yaml
-        if (!cla_outputYamlFolder.empty()) {
-            if (!llvm::sys::fs::exists(cla_outputYamlFolder)) {
-                DEBUG_WITH_TYPE("yaml", llvm::dbgs() << "Creating YAML output directory: " << cla_outputYamlFolder << "\n");
-                llvm::sys::fs::create_directories(cla_outputYamlFolder);
-            }
+   // Serialize Meta objects to Yaml
+   if (!cla_outputYamlFolder.empty()) {
+     if (!llvm::sys::fs::exists(cla_outputYamlFolder)) {
+       DEBUG_WITH_TYPE("yaml", llvm::dbgs()
+                                   << "Creating YAML output directory: "
+                                   << cla_outputYamlFolder << "\n");
+       llvm::sys::fs::create_directories(cla_outputYamlFolder);
+     }
 
-            for (std::pair<clang::Module*, std::vector<Meta::Meta*> >& modulePair : metasByModules) {
-                std::string yamlFileName = modulePair.first->getFullModuleName() + ".yaml";
-                DEBUG_WITH_TYPE("yaml", llvm::dbgs() << "Generating: " << yamlFileName << "\n");
-                Yaml::YamlSerializer::serialize<std::pair<clang::Module*, std::vector<Meta::Meta*> > >(cla_outputYamlFolder + "/" + yamlFileName, modulePair);
-            }
-        }
+     for (std::pair<clang::Module*, std::vector<Meta::Meta*> >& modulePair :
+          metasByModules) {
+       std::string yamlFileName =
+           modulePair.first->getFullModuleName() + ".yaml";
+       DEBUG_WITH_TYPE("yaml", llvm::dbgs()
+                                   << "Generating: " << yamlFileName << "\n");
+       Yaml::YamlSerializer::serialize<
+           std::pair<clang::Module*, std::vector<Meta::Meta*> > >(
+           cla_outputYamlFolder + "/" + yamlFileName, modulePair);
+     }
+   }
 
-        // Serialize Meta objects to binary metadata
-        if (!cla_outputBinFile.empty()) {
-            binary::MetaFile file(metaContainer.size() / 10); // Average number of hash collisions: 10 per bucket
-            binary::BinarySerializer serializer(&file);
-            serializer.serializeContainer(metasByModules);
-            file.save(cla_outputBinFile);
-        }
+   std::vector<clang::Module*> reexportOnly =
+       reexportOnlyModules(modules, metasByModules);
 
-        // Generate TypeScript definitions
-        if (!cla_outputDtsFolder.empty()) {
-            llvm::sys::fs::create_directories(cla_outputDtsFolder);
-            std::string docSetPath = cla_docSetFile.empty() ? "" : cla_docSetFile.getValue();
-            for (std::pair<clang::Module*, std::vector<Meta::Meta*> >& modulePair : metasByModules) {
-                TypeScript::DefinitionWriter definitionWriter(modulePair, _visitor.getMetaFactory().getTypeFactory(), docSetPath);
+   // Serialize Meta objects to binary metadata
+   if (!cla_outputBinFile.empty()) {
+     binary::MetaFile file(
+         metaContainer.size() /
+         10);  // Average number of hash collisions: 10 per bucket
+     binary::BinarySerializer serializer(&file);
+     serializer.serializeContainer(metasByModules);
+     serializer.serializeModules(reexportOnly);
+     file.save(cla_outputBinFile);
+   }
 
-                llvm::SmallString<128> path;
-                llvm::sys::path::append(path, cla_outputDtsFolder, "objc!" + modulePair.first->getFullModuleName() + ".d.ts");
-                std::error_code error;
-                llvm::raw_fd_ostream file(path.str(), error, llvm::sys::fs::OF_Text);
-                if (error) {
-                    std::cout << error.message();
-                    return;
-                }
+   // Generate TypeScript definitions
+   if (!cla_outputDtsFolder.empty()) {
+     llvm::sys::fs::create_directories(cla_outputDtsFolder);
+     std::string docSetPath =
+         cla_docSetFile.empty() ? "" : cla_docSetFile.getValue();
+     for (std::pair<clang::Module*, std::vector<Meta::Meta*> >& modulePair :
+          metasByModules) {
+       TypeScript::DefinitionWriter definitionWriter(
+           modulePair, _visitor.getMetaFactory().getTypeFactory(), docSetPath);
 
-                file << definitionWriter.write();
-                file.close();
-            }
-        }
+       llvm::SmallString<128> path;
+       llvm::sys::path::append(
+           path, cla_outputDtsFolder,
+           "objc!" + modulePair.first->getFullModuleName() + ".d.ts");
+       std::error_code error;
+       llvm::raw_fd_ostream file(path.str(), error, llvm::sys::fs::OF_Text);
+       if (error) {
+         std::cout << error.message();
+         return;
+       }
+
+       file << definitionWriter.write();
+       file.close();
+     }
+   }
+
+   if (!cla_outputDtsModulesFolder.empty()) {
+     if (std::error_code error =
+             llvm::sys::fs::create_directories(cla_outputDtsModulesFolder)) {
+       throw std::runtime_error("Unable to create directory " +
+                                cla_outputDtsModulesFolder + ": " +
+                                error.message());
+     }
+     std::string docSetPath =
+         cla_docSetFile.empty() ? "" : cla_docSetFile.getValue();
+     // Every other output has been written: the declaration-less entries
+     // only give these modules their namespace typings.
+     for (clang::Module* module : reexportOnly) {
+       metasByModules.emplace_back(module, std::vector<Meta::Meta*>());
+     }
+     std::map<std::string, std::string> files =
+         TypeScript::DefinitionWriter::writeModules(
+             metasByModules, _visitor.getMetaFactory().getTypeFactory(),
+             docSetPath);
+     for (auto& entry : files) {
+       llvm::SmallString<128> path;
+       llvm::sys::path::append(path, cla_outputDtsModulesFolder, entry.first);
+       std::error_code error;
+       llvm::raw_fd_ostream file(path.str(), error, llvm::sys::fs::OF_Text);
+       if (error) {
+         throw std::runtime_error("Unable to open file " +
+                                  std::string(path.str()) + ": " +
+                                  error.message());
+       }
+
+       file << entry.second;
+       file.close();
+       if (file.has_error()) {
+         std::string message = file.error().message();
+         // ~raw_fd_ostream aborts on an uncleared error.
+         file.clear_error();
+         throw std::runtime_error("Unable to write file " +
+                                  std::string(path.str()) + ": " + message);
+       }
+     }
+   }
     }
 
 private:
-    clang::HeaderSearch& _headerSearch;
-    Meta::DeclarationConverterVisitor _visitor;
+ // The parsed top-level modules that declare nothing but re-export (per
+ // their module map) a module that does. Their namespaces exist only
+ // through their re-exports.
+ std::vector<clang::Module*> reexportOnlyModules(
+     const llvm::SmallVectorImpl<clang::Module*>& modules,
+     const Meta::ResolveGlobalNamesCollisionsFilter::MetasByModules&
+         metasByModules) {
+   std::set<std::string> declaring;
+   for (auto& module : metasByModules) {
+     declaring.insert(module.first->getFullModuleName());
+   }
+
+   std::set<const clang::Module*> parsed;
+   for (unsigned i = 0; i < _sourceManager.local_sloc_entry_size(); i++) {
+     const clang::SrcMgr::SLocEntry& entry =
+         _sourceManager.getLocalSLocEntry(i);
+     if (!entry.isFile()) {
+       continue;
+     }
+     clang::OptionalFileEntryRef file =
+         entry.getFile().getContentCache().OrigEntry;
+     if (!file) {
+       continue;
+     }
+     if (clang::Module* module =
+             _headerSearch.findModuleForHeader(*file).getModule()) {
+       parsed.insert(module->getTopLevelModule());
+     }
+   }
+
+   std::vector<clang::Module*> result;
+   for (clang::Module* module : modules) {
+     std::string name = module->getFullModuleName();
+     std::string enabledBy, disabledBy;
+     // With no symbol name, the lists match only a whole-module rule.
+     if (module->Parent != nullptr || declaring.count(name) ||
+         !parsed.count(module) ||
+         _modulesBlacklist.shouldBlacklist(name, "", enabledBy, disabledBy)) {
+       continue;
+     }
+     for (const std::string& reexported :
+          Meta::Utils::getReexportedTopLevelModules(module)) {
+       if (declaring.count(reexported)) {
+         result.push_back(module);
+         break;
+       }
+     }
+   }
+   std::sort(result.begin(), result.end(),
+             [](clang::Module* a, clang::Module* b) {
+               return a->getFullModuleName() < b->getFullModuleName();
+             });
+   return result;
+ }
+
+ clang::SourceManager& _sourceManager;
+ clang::HeaderSearch& _headerSearch;
+ Meta::ModulesBlacklist& _modulesBlacklist;
+ Meta::DeclarationConverterVisitor _visitor;
 };
 
 class MetaGenerationFrontendAction : public clang::ASTFrontendAction {

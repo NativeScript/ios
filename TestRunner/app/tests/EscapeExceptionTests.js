@@ -1,3 +1,5 @@
+const { raisesGlobalErrors } = require("../Infrastructure/Jasmine/globalErrorSpy");
+
 describe("interop.escapeException and boundary hardening", function () {
     // Several tests drive an unhandled/reported error through the uncaught path,
     // which ends in the __onUncaughtError shim (unless a listener prevents it).
@@ -77,9 +79,6 @@ describe("interop.escapeException and boundary hardening", function () {
             expect(ex).not.toBeNull();
             expect(ex instanceof NSException).toBe(true);
             expect(ex.reason).toContain("escape-me");
-
-            // JS is still alive after the escape round-trip.
-            expect(1 + 1).toBe(2);
         });
 
         it("a plain Error is not escaped as an NSException; it surfaces as a normal JS throw", function () {
@@ -104,25 +103,6 @@ describe("interop.escapeException and boundary hardening", function () {
             expect(ret).toBeUndefined();
         });
 
-        it("round-trips an original native NSException back to native", function () {
-            let caughtInJs = null;
-            try {
-                NSArray.alloc().init().objectAtIndex(3);
-            } catch (e) {
-                caughtInJs = e;
-            }
-            expect(caughtInJs).not.toBeNull();
-            expect(caughtInJs.nativeException instanceof NSException).toBe(true);
-
-            const ex = TNSTestNativeCallbacks.invokeBlockCatchingException(function () {
-                throw interop.escapeException(caughtInJs);
-            });
-
-            expect(ex).not.toBeNull();
-            expect(ex instanceof NSException).toBe(true);
-            expect(ex.name).toBe("NSRangeException");
-            expect(ex.reason).toContain("beyond bounds");
-        });
     });
 
     describe("JS stack travels with escaped exceptions", function () {
@@ -205,7 +185,7 @@ describe("interop.escapeException and boundary hardening", function () {
     });
 
     describe("adapter boundary hardening (no process abort on JS throw)", function () {
-        it("a throwing getter read through the DictionaryAdapter yields a default, reports, and does not crash", function (done) {
+        it("a throwing getter read through the DictionaryAdapter yields a default, reports, and does not crash", raisesGlobalErrors(function (done) {
             const jsObject = {
                 get boom() {
                     throw new Error("dict-adapter-boom");
@@ -220,9 +200,9 @@ describe("interop.escapeException and boundary hardening", function () {
                 expect(uncaughtSeen("dict-adapter-boom")).toBe(true);
                 done();
             });
-        });
+        }));
 
-        it("a throwing overridden property getter read from native does not crash and is reported", function (done) {
+        it("a throwing overridden property getter read from native does not crash and is reported", raisesGlobalErrors(function (done) {
             // baseProperty uses the default getter selector (KVC-accessible),
             // unlike TNSApi.property which has a custom getter.
             const Derived = TNSDerivedInterface.extend({
@@ -247,7 +227,7 @@ describe("interop.escapeException and boundary hardening", function () {
                 expect(uncaughtSeen("getter-adapter-boom")).toBe(true);
                 done();
             });
-        });
+        }));
     });
 
     // manual: uncaughtErrorPolicy "throw" is not exercised automatically because

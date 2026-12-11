@@ -6,8 +6,10 @@
 #include "Caches.h"
 #include "Console.h"
 #include "Constants.h"
+#include "DataWrapper.h"
 #include "ErrorEvents.h"
 #include "Events.h"
+#include "ExternalMemory.h"
 #include "Helpers.h"
 #include "InlineFunctions.h"
 #include "Interop.h"
@@ -24,140 +26,38 @@
 #include "SpinLock.h"
 #include "StructuredClone.h"
 #include "TSHelpers.h"
+#include "Tasks.h"
 #include "WeakRef.h"
 #include "Worker.h"
+#include "generated/Version.h"
+#include "ns/JsError.h"
+#include "ns/loader/Boot.h"
+#include "ns/loader/CodeCacheQueue.h"
+#include "ns/loader/LoaderState.h"
+#include "ns/loader/ModuleImport.h"
+#include "ns/loader/ModuleRegistry.h"
 
 #include "IsolateWrapper.h"
 
+#include <TargetConditionals.h>
 #include <mutex>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
+#if TARGET_OS_MACCATALYST
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include "HttpLoader.h"
 #include "ModuleBinding.hpp"
-#include "ModuleInternalCallbacks.h"
-#include "napi/NapiEnv.h"
+#include "ModuleUrl.h"
 #include "URLImpl.h"
 #include "URLPatternImpl.h"
 #include "URLSearchParamsImpl.h"
-
-#define STRINGIZE(x) #x
-#define STRINGIZE_VALUE_OF(x) STRINGIZE(x)
+#include "napi/NapiEnv.h"
 
 using namespace v8;
 using namespace std;
-
-// Import meta callback to support import.meta.url
-//
-// `g_moduleRegistry` keys are normalized by `CanonicalizeRegistryKey`
-// (in ModuleInternalCallbacks.mm) to one of:
-//
-//   1. HTTP / HTTPS URL — `http://host:port/path` or `https://...`.
-//      The URL IS the module identity;
-//      `import.meta.url` should be the URL verbatim.
-//
-//   2. Custom scheme — `node:fs`, `blob:...`.
-//      Synthetic / built-in modules that aren't backed by the local
-//      filesystem. Their identity is the scheme + body itself;
-//      `import.meta.url` keeps that string unchanged.
-//
-//   3. Absolute filesystem path — `/Users/.../app/src/foo.js`. The
-//      production / non-HMR dev shape. Strip the runtime base dir to
-//      recover the canonical "/app/<rel>" shape JS consumers see, then
-//      prepend `file://` so the result is a well-formed URL.
-//
-static void InitializeImportMetaObject(Local<Context> context, Local<Module> module,
-                                       Local<Object> meta) {
-  Isolate* isolate = v8::Isolate::GetCurrent();
-
-  std::string modulePath = tns::LookupModuleKeyForModule(isolate, module);
-
-  auto hasUrlScheme = [](const std::string& s) -> bool {
-    if (s.empty()) return false;
-    size_t colonPos = s.find(':');
-    if (colonPos == 0 || colonPos == std::string::npos) return false;
-    size_t slashPos = s.find('/');
-    if (slashPos != std::string::npos && slashPos < colonPos) return false;
-    for (size_t i = 0; i < colonPos; i++) {
-      char c = s[i];
-      const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-                      c == '+' || c == '-' || c == '.';
-      if (!ok) return false;
-    }
-    return true;
-  };
-
-  // Compute import.meta.url.
-  std::string moduleUrl;
-  if (modulePath.empty()) {
-    moduleUrl = "file:///app/";
-  } else if (hasUrlScheme(modulePath)) {
-    moduleUrl = modulePath;
-  } else {
-    std::string base = tns::ReplaceAll(modulePath, RuntimeConfig.BaseDir, "");
-    moduleUrl = "file://" + base;
-  }
-
-  Local<String> url =
-      String::NewFromUtf8(isolate, moduleUrl.c_str(), NewStringType::kNormal).ToLocalChecked();
-
-  // Set import.meta.url property
-  meta->CreateDataProperty(
-          context, String::NewFromUtf8(isolate, "url", NewStringType::kNormal).ToLocalChecked(),
-          url)
-      .Check();
-
-  // Compute import.meta.dirname.
-  //
-  // Spec (Node.js): `import.meta.dirname` is the OS-path of the
-  // directory containing the module — equivalent to `path.dirname(
-  // fileURLToPath(import.meta.url))`. It only makes sense for modules
-  // backed by the local filesystem.
-  //
-  // For URL-backed modules (HTTP, blob, etc.) there is no
-  // filesystem directory. We return the URL with the final segment
-  // stripped — a best-effort answer that's stable across cycles and
-  // useful for log lines / source maps. Consumers that genuinely need
-  // a filesystem path should already be guarding on `meta.url`'s
-  // scheme before using `meta.dirname`.
-  std::string dirname;
-  if (modulePath.empty()) {
-    dirname = "/app";
-  } else if (hasUrlScheme(modulePath)) {
-    size_t schemeEnd = modulePath.find("://");
-    size_t pathStart =
-        (schemeEnd == std::string::npos) ? std::string::npos : modulePath.find('/', schemeEnd + 3);
-    size_t lastSlash = modulePath.find_last_of('/');
-    if (pathStart != std::string::npos && lastSlash != std::string::npos && lastSlash > pathStart) {
-      dirname = modulePath.substr(0, lastSlash);
-    } else {
-      // No path beyond the host (`http://host`) or scheme without `//`
-      // (`node:fs`, `blob:abc`). Keep the identity intact.
-      dirname = modulePath;
-    }
-  } else {
-    // Derived from the same base-stripped path `import.meta.url` reports, so
-    // the documented equivalence holds: dirname is
-    // `path.dirname(fileURLToPath(import.meta.url))`. Taking it from the raw
-    // path instead reported a container-absolute directory for a module whose
-    // url said `file:///app/…`.
-    const std::string appRelative = tns::ReplaceAll(modulePath, RuntimeConfig.BaseDir, "");
-    size_t lastSlash = appRelative.find_last_of("/\\");
-    if (lastSlash != std::string::npos && lastSlash > 0) {
-      dirname = appRelative.substr(0, lastSlash);
-    } else {
-      dirname = "/app";  // fallback
-    }
-  }
-
-  Local<String> dirnameStr =
-      String::NewFromUtf8(isolate, dirname.c_str(), NewStringType::kNormal).ToLocalChecked();
-
-  // Set import.meta.dirname property
-  meta->CreateDataProperty(
-          context, String::NewFromUtf8(isolate, "dirname", NewStringType::kNormal).ToLocalChecked(),
-          dirnameStr)
-      .Check();
-}
 
 namespace tns {
 
@@ -193,15 +93,18 @@ bool isErrorDisplayShowing = false;
 // CFNotificationCenterRemoveObserver(CFNotificationCenterGetLocalCenter(), this,
 // kCFTimeZoneSystemTimeZoneDidChangeNotification, NULL);
 
-void DisposeIsolateWhenPossible(Isolate* isolate) {
-  // Disposal is deferred only while the isolate is still entered, which happens
+void DisposeIsolateWhenPossible(Isolate* isolate, int gateId) {
+  // Disposal is deferred while the isolate is still entered, which happens
   // when the runtime is deleted by code running inside its own isolate: an
-  // embedder calling shutdownRuntime from a JS callback. exit() never deletes a
-  // runtime, so a process that is dying leaves its isolates to the OS.
-  if (isolate->IsInUse()) {
+  // embedder calling shutdownRuntime from a JS callback. It is also deferred
+  // while another thread holds a pin to wait for or use the isolate's Locker.
+  // Never block here instead: the pin holder may be waiting for a Locker this
+  // thread still holds further up the stack. exit() never deletes a runtime,
+  // so a process that is dying leaves its isolates to the OS.
+  if (isolate->IsInUse() || !IsolateGates::RetireIfUnpinned(gateId)) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_MSEC)),
                    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-                     DisposeIsolateWhenPossible(isolate);
+                     DisposeIsolateWhenPossible(isolate, gateId);
                    });
   } else {
     isolate->Dispose();
@@ -212,127 +115,74 @@ void Runtime::Initialize() {
   // Before anything worth tracing runs, so NS_DEBUG covers boot itself.
   tns::InitializeLogCategoriesFromEnvironment();
   MetaFile::setInstance(RuntimeConfig.MetadataPtr);
+  ExternalMemory::StartMemoryPressureMonitoring();
 }
 
-Runtime::Runtime() {
-  currentRuntime_ = this;
-  workerId_ = -1;
-  workerCache_ = Caches::Workers;
-}
-
-Runtime::~Runtime() {
-  // Tear the rejection observer down before any isolate teardown: it references
-  // the isolate and reads Caches, both of which are invalidated below.
-  if (rejectionObserver_ != nullptr) {
-    CFRunLoopObserverInvalidate(rejectionObserver_);
-    CFRelease(rejectionObserver_);
-    rejectionObserver_ = nullptr;
-  }
-
-  // Drop any pending uncaughtErrorPolicy "throw" deposit for this isolate so a
-  // stale entry can't outlive the isolate it keys on.
-  NativeScriptException::OnIsolateTeardown(isolate_);
-
-  auto currentIsolate = this->isolate_;
-  {
-    // make sure we remove the isolate from the list of active isolates first
-    // this will make sure isAlive(isolate) will return false and prevent locking of the v8 isolate
-    // after it terminates execution
-    SpinLock lock(isolatesMutex_);
-    Runtime::isolates_.erase(
-        std::remove(Runtime::isolates_.begin(), Runtime::isolates_.end(), this->isolate_),
-        Runtime::isolates_.end());
-    Caches::Get(isolate_)->InvalidateIsolate();
-  }
-  this->isolate_->TerminateExecution();
-
-  // TODO: fix race condition on workers where a queue can leak (maybe calling Terminate before
-  // Initialize?)
-  Caches::Workers->ForEach([currentIsolate](int& key, std::shared_ptr<Caches::WorkerState>& value) {
-    auto childWorkerWrapper = static_cast<WorkerWrapper*>(value->UserData());
-    if (childWorkerWrapper->GetMainIsolate() == currentIsolate) {
-      childWorkerWrapper->Terminate();
-    }
+#if TARGET_OS_MACCATALYST
+// Mac Catalyst ships V8 with its JIT tiers, but a hardened-runtime process may
+// only map JIT memory with com.apple.security.cs.allow-jit (or
+// allow-unsigned-executable-memory). V8 does not fall back on its own: without
+// --jitless it dies at its first code-space allocation, so ask the kernel the
+// same question V8 will.
+static bool CanMapJitMemory() {
+  const size_t size = static_cast<size_t>(getpagesize());
+  void* memory = mmap(nullptr, size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                      MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+  if (memory == MAP_FAILED) {
     return false;
-  });
-
-  {
-    v8::Locker lock(isolate_);
-
-    // Flag this isolate's in-flight async graph loads dead and Reset their
-    // context Globals — while the isolate is still alive, under the Locker
-    // above — so fetch completions still queued on background NSURLSession
-    // queues become no-ops. This MUST precede the event-loop Shutdown: a
-    // post the loop drops is destroyed on the POSTING (background) thread,
-    // and quiescing first guarantees such a task holds only already-Reset
-    // Globals by then. The rest of the loader state (registry / waiters)
-    // lives in a Caches state slot and is destroyed with the isolate's
-    // Caches below. Worker isolates quiesce the same way.
-    tns::QuiesceModuleLoadsForIsolate(isolate_);
-
-    // Stop the event loop before any handle disposal: queued entries touch
-    // caches and persistents that go away below, and posts from other threads
-    // must start dropping now.
-    if (eventLoop_ != nullptr) {
-      eventLoop_->Shutdown();
-    }
-
-    // Before DisposeAllRegistered: the env's reference lists hold v8::Globals,
-    // so its teardown needs the isolate alive and locked.
-    NapiEnv::Destroy(static_cast<NapiEnv*>(this->napiEnv_));
-    this->napiEnv_ = nullptr;
-
-    ObjectManager::DisposeAllRegistered(isolate_);
-    IsolateTracked::SweepAll(isolate_);
-
-    // After the loop stopped: a port force-closed here can no longer be woken,
-    // and the disentangle both delivers the close sentinels this isolate's
-    // siblings are owed and puts each port's queue beyond the reach of the
-    // threads that were filling it.
-    messaging::CloseAllPorts(isolate_);
-
-    if (IsRuntimeWorker()) {
-      std::shared_ptr<Caches::WorkerState> workerState = Caches::Workers->Get(this->workerId_);
-      WorkerWrapper* currentWorker =
-          workerState == nullptr ? nullptr : static_cast<WorkerWrapper*>(workerState->UserData());
-      Caches::Workers->Remove(this->workerId_);
-      // if the parent isolate is dead then deleting the wrapper is our responsibility
-      if (currentWorker != nullptr && currentWorker->IsWeak()) {
-        delete currentWorker;
-      }
-    }
-    Caches::Remove(this->isolate_);
-
-    this->isolate_->SetData(Constants::RUNTIME_SLOT, nullptr);
   }
-
-  DisposeIsolateWhenPossible(this->isolate_);
-
-  // Matched erase: only removes the registry entry while it still maps to
-  // this runtime's loop, so a worker isolate that reuses this pointer after
-  // the (possibly deferred) Dispose can't be evicted by us.
-  if (eventLoop_ != nullptr) {
-    NativeScriptPlatform::Instance()->IsolateDisposed(currentIsolate, eventLoop_);
-  }
-
-  currentRuntime_ = nullptr;
+  munmap(memory, size);
+  return true;
 }
 
-Runtime* Runtime::GetRuntime(v8::Isolate* isolate) {
-  return static_cast<Runtime*>(isolate->GetData(Constants::RUNTIME_SLOT));
+// `"ios": { "jit": false }` in the app's package.json forces the interpreter;
+// otherwise the JIT runs whenever the process may map JIT memory.
+static bool ShouldEnableJit() {
+  id iosConfig = Runtime::GetAppConfigValue("ios");
+  id jitValue = [iosConfig isKindOfClass:[NSDictionary class]] ? iosConfig[@"jit"] : nil;
+  if ([jitValue isKindOfClass:[NSNumber class]] && ![jitValue boolValue]) {
+    return false;
+  }
+  if (CanMapJitMemory()) {
+    return true;
+  }
+  if (jitValue != nil) {
+    Log(@"NativeScript: \"ios.jit\" is set, but this process may not map JIT memory (missing "
+        @"the com.apple.security.cs.allow-jit entitlement?). Running without the JIT.");
+  }
+  return false;
+}
+#endif
+
+const std::string& Runtime::V8Flags() {
+  // Computed once: V8 freezes its flags at V8::Initialize(), so a later
+  // restartWithConfig with another IsDebug keeps running under these.
+  static const std::string flags = [] {
+    std::string result = RuntimeConfig.IsDebug ? "--expose_gc" : "--expose_gc --no-lazy";
+#if TARGET_OS_MACCATALYST
+    if (!ShouldEnableJit()) {
+      result += " --jitless";
+    }
+#endif
+    return result;
+  }();
+  return flags;
 }
 
-Isolate* Runtime::CreateIsolate(const IsolateLimits& limits) {
+Runtime::Runtime(const RuntimeOptions& options) : workerId_(options.workerId) {
+  currentRuntime_ = this;
+  workerCache_ = Caches::Workers;
+  const IsolateLimits& limits = options.limits;
+
   if (!v8Initialized_) {
     // Runtime::platform_ = RuntimeConfig.IsDebug
     //     ? v8_inspector::V8InspectorPlatform::CreateDefaultPlatform()
     //     : platform::NewDefaultPlatform();
 
     // Flags must be set before V8::Initialize(), which freezes them; changing a
-    // flag afterwards aborts the process. Don't pass --jitless either:
-    // v8_enable_lite_mode already implies it and makes the flag read-only,
-    // which is likewise fatal to set.
-    std::string flags = RuntimeConfig.IsDebug ? "--expose_gc" : "--expose_gc --no-lazy";
+    // flag afterwards aborts the process. iOS V8 is built in lite mode, which
+    // already implies --jitless; only Mac Catalyst decides at launch.
+    const std::string& flags = V8Flags();
     V8::SetFlagsFromString(flags.c_str(), flags.size());
 
     // wrap the default platform so foreground tasks ride each runtime
@@ -366,6 +216,7 @@ Isolate* Runtime::CreateIsolate(const IsolateLimits& limits) {
 #endif
   Isolate* isolate = Isolate::New(create_params);
   runtimeLoop_ = CFRunLoopGetCurrent();
+  runtimeThread_ = pthread_self();
   // v8 already asked for this isolate's task runner during Isolate::New, so
   // the registry may hold an unbound loop - or a stopped one, when a worker
   // isolate reuses a disposed isolate's address. Refresh, then attach to this
@@ -377,21 +228,146 @@ Isolate* Runtime::CreateIsolate(const IsolateLimits& limits) {
   eventLoop_ = NativeScriptPlatform::Instance()->RefreshEventLoop(isolate);
   eventLoop_->BindToCurrentThread();
   isolate->SetData(Constants::RUNTIME_SLOT, this);
+  isolate_ = isolate;
+}
 
+Runtime::~Runtime() {
+  if (!initialized_) {
+    // Never published: no other thread can know this isolate, and it holds no
+    // caches, gate or wrappers. Init may still have installed the loader.
+    {
+      v8::Locker lock(isolate_);
+      nativescript::common::loader::Quiesce(isolate_);
+    }
+    stateBag_.Close();
+    isolate_->Dispose();
+    NativeScriptPlatform::Instance()->IsolateDisposed(isolate_, eventLoop_);
+    currentRuntime_ = nullptr;
+    return;
+  }
+
+  // Tear the rejection observer down before any isolate teardown: it references
+  // the isolate and reads Caches, both of which are invalidated below.
+  if (rejectionObserver_ != nullptr) {
+    CFRunLoopObserverInvalidate(rejectionObserver_);
+    CFRelease(rejectionObserver_);
+    rejectionObserver_ = nullptr;
+  }
+
+  // Drop any pending uncaughtErrorPolicy "throw" deposit for this isolate so a
+  // stale entry can't outlive the isolate it keys on.
+  NativeScriptException::OnIsolateTeardown(isolate_);
+
+  auto currentIsolate = this->isolate_;
+  int gateId = Caches::Get(this->isolate_)->getGateId();
+  {
+    // First, so IsAlive turns false: native callbacks arriving from here on
+    // bail before taking the Locker. A block's dispose still pins and locks
+    // until the gate closes below.
+    SpinLock lock(isolatesMutex_);
+    Runtime::isolates_.erase(
+        std::remove(Runtime::isolates_.begin(), Runtime::isolates_.end(), this->isolate_),
+        Runtime::isolates_.end());
+    Caches::Get(isolate_)->BeginTeardown();
+  }
+  this->isolate_->TerminateExecution();
+
+  // TODO: fix race condition on workers where a queue can leak (maybe calling Terminate before
+  // Initialize?)
+  Caches::Workers->ForEach([currentIsolate](int& key, std::shared_ptr<Caches::WorkerState>& value) {
+    auto childWorkerWrapper = static_cast<WorkerWrapper*>(value->UserData());
+    if (childWorkerWrapper->GetMainIsolate() == currentIsolate) {
+      childWorkerWrapper->Terminate();
+    }
+    return false;
+  });
+
+  {
+    v8::Locker lock(isolate_);
+
+    // Before the event loop shuts down and before the state bag closes: stops
+    // the graph walks and file jobs and waits out the compile pool's work for
+    // this isolate, which needs the loop's nestable tasks. Worker isolates
+    // quiesce the same way.
+    nativescript::common::loader::Quiesce(isolate_);
+
+    // Stop the event loop before any handle disposal: queued entries touch
+    // caches and persistents that go away below, and posts from other threads
+    // must start dropping now.
+    if (eventLoop_ != nullptr) {
+      eventLoop_->Shutdown();
+    }
+
+    // Before DisposeAllRegistered: the env's reference lists hold v8::Globals,
+    // so its teardown needs the isolate alive and locked.
+    NapiEnv::Destroy(static_cast<NapiEnv*>(this->napiEnv_));
+    this->napiEnv_ = nullptr;
+
+    ObjectManager::DisposeAllRegistered(isolate_);
+    IsolateTracked::SweepAll(isolate_);
+
+    // After the loop stopped: a port force-closed here can no longer be woken,
+    // and the disentangle both delivers the close sentinels this isolate's
+    // siblings are owed and puts each port's queue beyond the reach of the
+    // threads that were filling it.
+    messaging::CloseAllPorts(isolate_);
+
+    if (IsRuntimeWorker()) {
+      // Only the registry entry: the wrapper outlives this runtime, and the
+      // worker thread lets go of it once this destructor has returned.
+      Caches::Workers->Remove(this->workerId_);
+    }
+    Caches::Remove(this->isolate_);
+    stateBag_.Close();
+
+    this->isolate_->SetData(Constants::RUNTIME_SLOT, nullptr);
+
+    // Last, and under the Locker: from here on nothing reads a wrapper through
+    // a JS object, so threads that never pinned may free theirs without the
+    // lock, and threads already pinned see the gate closed once they get it.
+    IsolateGates::Close(gateId);
+  }
+
+  DisposeIsolateWhenPossible(this->isolate_, gateId);
+
+  // Matched erase: only removes the registry entry while it still maps to
+  // this runtime's loop, so a worker isolate that reuses this pointer after
+  // the (possibly deferred) Dispose can't be evicted by us.
+  if (eventLoop_ != nullptr) {
+    NativeScriptPlatform::Instance()->IsolateDisposed(currentIsolate, eventLoop_);
+  }
+
+  currentRuntime_ = nullptr;
+}
+
+bool OnRuntimeThreadOf(v8::Isolate* isolate) {
+  if (isolate == nullptr) {
+    return false;
+  }
+  Runtime* runtime = Runtime::GetRuntime(isolate);
+  return runtime != nullptr && runtime->IsOnRuntimeThread();
+}
+
+Runtime* Runtime::GetRuntime(v8::Isolate* isolate) {
+  return static_cast<Runtime*>(isolate->GetData(Constants::RUNTIME_SLOT));
+}
+
+void Runtime::Init(std::shared_ptr<const nativescript::common::LoaderConfig> loaderConfig) {
+  Isolate* isolate = isolate_;
+  bool isWorker = IsRuntimeWorker();
+  nativescript::common::loader::InstallLoader(isolate, std::move(loaderConfig));
+  std::shared_ptr<Caches> cache =
+      Caches::Init(isolate, nextIsolateId.fetch_add(1, std::memory_order_relaxed));
   {
     SpinLock lock(isolatesMutex_);
     Runtime::isolates_.emplace_back(isolate);
   }
-
-  return isolate;
-}
-
-void Runtime::Init(Isolate* isolate, bool isWorker) {
-  std::shared_ptr<Caches> cache =
-      Caches::Init(isolate, nextIsolateId.fetch_add(1, std::memory_order_relaxed));
+  initialized_ = true;
+  // Before anything can build an IsolateWrapper for this isolate.
+  IsolateGates::Open(cache->getGateId());
   cache->isWorker = isWorker;
   cache->ObjectCtorInitializer = MetadataBuilder::GetOrCreateConstructorFunctionTemplate;
-  cache->StructCtorInitializer = MetadataBuilder::GetOrCreateStructCtorFunction;
+  cache->StructInstanceFactory = MetadataBuilder::NewStructInstance;
 
   Isolate::Scope isolate_scope(isolate);
   HandleScope handle_scope(isolate);
@@ -426,14 +402,7 @@ void Runtime::Init(Isolate* isolate, bool isWorker) {
 
   isolate->SetCaptureStackTraceForUncaughtExceptions(true, 100, StackTrace::kOverview);
 
-  // Enable dynamic import() support (handle API rename across V8 versions)
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-  isolate->SetHostImportModuleDynamicallyCallback(tns::ImportModuleDynamicallyCallback);
-#pragma clang diagnostic pop
-
-  // Set up import.meta callback
-  isolate->SetHostInitializeImportMetaObjectCallback(InitializeImportMetaObject);
+  nativescript::common::loader::InstallHostCallbacks(isolate);
 
   isolate->AddMessageListener(NativeScriptException::OnUncaughtError);
   isolate->SetPromiseRejectCallback(NativeScriptException::OnPromiseRejected);
@@ -441,9 +410,11 @@ void Runtime::Init(Isolate* isolate, bool isWorker) {
   Local<Context> context = Context::New(isolate, nullptr, globalTemplate);
   context->Enter();
 
-  // Drain tracked unhandled promise rejections once per runloop turn, just
-  // before the loop sleeps. The info pointer is the isolate; the callback
-  // re-validates liveness because the isolate may be torn down between turns.
+  // The event loop drains tracked unhandled promise rejections after each of
+  // its tasks; this observer catches rejections from JS entered any other way
+  // (native callbacks, NSTimer blocks) once per runloop turn, just before the
+  // loop sleeps. The info pointer is the isolate; the callback re-validates
+  // liveness because the isolate may be torn down between turns.
   CFRunLoopObserverContext observerContext = {0, isolate, nullptr, nullptr, nullptr};
   rejectionObserver_ =
       CFRunLoopObserverCreate(kCFAllocatorDefault, kCFRunLoopBeforeWaiting, /*repeats*/ true,
@@ -463,7 +434,7 @@ void Runtime::Init(Isolate* isolate, bool isWorker) {
 
   // The dev primitives (configureLoader, invalidateModules, …) live in the
   // `ns:module` builtin module, materialized lazily per realm on first
-  // resolution (see `BuildNsModuleBinding` in ModuleInternalCallbacks.mm for
+  // resolution (see `BuildNsModuleBinding` in ns/loader/NsModuleBinding.h for
   // the member list) — nothing to install here.
 
   // URL blob support (internal/blob-url.js); failures are tolerated —
@@ -475,9 +446,7 @@ void Runtime::Init(Isolate* isolate, bool isWorker) {
 
   this->moduleInternal_ = std::make_unique<ModuleInternal>(context);
 
-  ArgConverter::Init(context, MetadataBuilder::StructPropertyGetterCallback,
-                     MetadataBuilder::StructPropertySetterCallback);
-  Interop::RegisterInteropTypes(context);
+  ArgConverter::Init(context);
 
   ClassBuilder::RegisterBaseTypeScriptExtendsFunction(
       context);  // Register the __extends function to the global object
@@ -490,8 +459,71 @@ void Runtime::Init(Isolate* isolate, bool isWorker) {
   cache->SetContext(context);
 
   this->napiEnv_ = NapiEnv::Create(context);
+}
 
-  this->isolate_ = isolate;
+namespace loader = nativescript::common::loader;
+
+// `text`, then the stack of `value` when it is an error with one.
+static std::string WithStack(Isolate* isolate, Local<Context> context, Local<Value> value,
+                             std::string text) {
+  if (value.IsEmpty() || !value->IsObject()) {
+    return text;
+  }
+  TryCatch tc(isolate);
+  Local<Value> stack;
+  if (value.As<Object>()->Get(context, tns::ToV8String(isolate, "stack")).ToLocal(&stack) &&
+      stack->IsString()) {
+    text += "\n" + tns::ToString(isolate, stack);
+  }
+  return text;
+}
+
+// The one fatal path of a main entry that failed. A C++ exception that no
+// frame catches: the process terminates, in every build and under every
+// uncaughtErrorPolicy.
+[[noreturn]] static void FailMainModule(const std::string& text) {
+  Log(@"Fatal: the main module failed to run: %s", text.c_str());
+  throw NativeScriptException("Fatal: the main module failed to run: " + text);
+}
+
+// The rejection handler of a main entry still pending when boot handed off to
+// UIApplicationMain. It runs as a microtask under the UI run loop, where no
+// C++ exception may cross V8, so the failure is thrown from a task of its own
+// with no V8 scopes on the stack; the noexcept frame keeps it from unwinding
+// into the run loop.
+static void OnMainEntryRejectedAfterHandOff(const FunctionCallbackInfo<Value>& info) {
+  Isolate* isolate = info.GetIsolate();
+  if (isolate->IsExecutionTerminating()) {
+    return;
+  }
+  Local<Context> context = isolate->GetCurrentContext();
+  Local<Value> reason = info.Length() > 0 ? info[0] : Local<Value>(v8::Undefined(isolate));
+  std::string message;
+  {
+    TryCatch tc(isolate);
+    Local<Value> messageValue;
+    if (reason->IsObject() &&
+        reason.As<Object>()
+            ->Get(context, tns::ToV8String(isolate, "message"))
+            .ToLocal(&messageValue) &&
+        messageValue->IsString()) {
+      message = tns::ToString(isolate, messageValue);
+    } else if (!reason->IsObject()) {
+      Local<v8::String> reasonText;
+      if (reason->ToString(context).ToLocal(&reasonText)) {
+        message = tns::ToString(isolate, reasonText);
+      }
+    }
+  }
+  const std::string text =
+      WithStack(isolate, context, reason,
+                "Module evaluation promise rejected after UIApplicationMain started: " +
+                    tns::ToString(isolate, info.Data()) + " — " + message);
+  Runtime* runtime = Runtime::GetRuntime(isolate);
+  if (runtime == nullptr ||
+      !runtime->GetEventLoop()->PostInternalBare([text]() noexcept { FailMainModule(text); })) {
+    Log(@"Fatal: the main module failed to run: %s", text.c_str());
+  }
 }
 
 void Runtime::RunMainScript() {
@@ -499,68 +531,48 @@ void Runtime::RunMainScript() {
   v8::Locker locker(isolate);
   Isolate::Scope isolate_scope(isolate);
   HandleScope handle_scope(isolate);
+  Local<Context> context = Caches::Get(isolate)->GetContext();
+  Context::Scope context_scope(context);
+
+  // Boot hands off as soon as the entry queued UIApplicationMain, whose run
+  // loop then settles the entry. A null handOff holds until it settles.
+  loader::BootOptions options;
+  options.handOff = [] { return !Tasks::Empty(); };
+
+  std::string failure;
   try {
-    this->moduleInternal_->RunModule(isolate, "./");
+    const std::string mainEntry = this->moduleInternal_->ResolveMainEntry(isolate);
+    loader::BootResult result = this->moduleInternal_->RunMainModule(isolate, mainEntry, options);
+    if (!result.pendingEntry.IsEmpty()) {
+      Local<v8::String> entry = tns::ToV8String(isolate, mainEntry);
+      Local<v8::Function> onRejected;
+      if (v8::Function::New(context, OnMainEntryRejectedAfterHandOff, entry).ToLocal(&onRejected)) {
+        std::ignore = result.pendingEntry->Catch(context, onRejected);
+      }
+    }
+    return;
   } catch (NativeScriptException& ex) {
-    // A failed entry module is fatal in every build — an app whose main
-    // module did not run has no defined state to continue in. Log the cause
-    // before unwinding so it survives even if the terminate handler doesn't
-    // print exception details.
+    // Logged before unwinding, in case the terminate handler prints nothing.
     Log(@"Fatal: the main module failed to run: %s", ex.getMessage().c_str());
     throw;
+  } catch (nativescript::common::JsError& ex) {
+    failure = WithStack(isolate, context, ex.ToV8(isolate), ex.what());
+  } catch (nativescript::common::Terminated& ex) {
+    failure = ex.what();
   }
+  // Out of the catch so nothing holding a V8 handle unwinds past the Locker.
+  FailMainModule(failure);
 }
 
-void Runtime::RunModule(const std::string moduleName) {
+MaybeLocal<Promise> Runtime::RunModule(const std::string moduleName) {
   Isolate* isolate = this->GetIsolate();
   Isolate::Scope isolate_scope(isolate);
-  HandleScope handle_scope(isolate);
-  this->moduleInternal_->RunModule(isolate, moduleName);
-}
-
-EntryEvaluationState Runtime::PollMainEntryEvaluation(std::string* rejectionReason) {
-  Isolate* isolate = this->GetIsolate();
-  if (isolate == nullptr || this->moduleInternal_ == nullptr) {
-    return EntryEvaluationState::kNone;
+  EscapableHandleScope handle_scope(isolate);
+  Local<Promise> pendingEntry;
+  if (!this->moduleInternal_->RunModule(isolate, moduleName).ToLocal(&pendingEntry)) {
+    return MaybeLocal<Promise>();
   }
-  v8::Locker locker(isolate);
-  Isolate::Scope isolate_scope(isolate);
-  HandleScope handle_scope(isolate);
-  Local<Context> context = Caches::Get(isolate)->GetContext();
-  if (context.IsEmpty()) {
-    return EntryEvaluationState::kNone;
-  }
-  Context::Scope context_scope(context);
-
-  // RunMainScript launches "./"; the promise lives under the resolved path.
-  const std::string entryPath = ResolveMainEntryFromPackageJson(RuntimeConfig.ApplicationPath);
-  return ModuleInternal::PollEntryEvaluation(isolate, entryPath, rejectionReason);
-}
-
-void Runtime::EvictMainEntry() {
-  Isolate* isolate = this->GetIsolate();
-  if (isolate == nullptr || this->moduleInternal_ == nullptr) {
-    return;
-  }
-  v8::Locker locker(isolate);
-  Isolate::Scope isolate_scope(isolate);
-  HandleScope handle_scope(isolate);
-  Local<Context> context = Caches::Get(isolate)->GetContext();
-  if (context.IsEmpty()) {
-    return;
-  }
-  Context::Scope context_scope(context);
-  RemoveModuleFromRegistry(isolate, ResolveMainEntryFromPackageJson(RuntimeConfig.ApplicationPath));
-}
-
-bool Runtime::IsExecutionTerminating() {
-  Isolate* isolate = this->GetIsolate();
-  if (isolate == nullptr) {
-    return false;
-  }
-  v8::Locker locker(isolate);
-  Isolate::Scope isolate_scope(isolate);
-  return isolate->IsExecutionTerminating();
+  return handle_scope.Escape(pendingEntry);
 }
 
 void Runtime::RunScript(const std::string script) {
@@ -574,8 +586,6 @@ void Runtime::RunScript(const std::string script) {
 Isolate* Runtime::GetIsolate() { return this->isolate_; }
 
 const int Runtime::WorkerId() { return this->workerId_; }
-
-void Runtime::SetWorkerId(int workerId) { this->workerId_ = workerId; }
 
 id Runtime::GetAppConfigValue(std::string key) {
   if (AppPackageJson == nil) {
@@ -640,12 +650,6 @@ void Runtime::DefineGlobalObject(Local<Context> context, bool isWorker) {
                        .FromMaybe(false)) {
     tns::Assert(false, isolate);
   }
-
-  if (isWorker) {
-    // Register proper interop types for worker context
-    // Worker bundles need full interop functionality, not just simple stubs
-    tns::Interop::RegisterInteropTypes(context);
-  }
 }
 
 void Runtime::DefineCollectFunction(Local<Context> context) {
@@ -677,7 +681,7 @@ void Runtime::DefineNativeScriptVersion(Isolate* isolate, Local<ObjectTemplate> 
   const PropertyAttribute readOnlyFlags =
       static_cast<PropertyAttribute>(PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
   globalTemplate->Set(ToV8String(isolate, "__runtimeVersion"),
-                      ToV8String(isolate, STRINGIZE_VALUE_OF(NATIVESCRIPT_VERSION)), readOnlyFlags);
+                      ToV8String(isolate, NATIVESCRIPT_VERSION), readOnlyFlags);
 }
 
 void Runtime::DefineTimeMethod(v8::Isolate* isolate, v8::Local<v8::ObjectTemplate> globalTemplate) {
@@ -751,20 +755,7 @@ void Runtime::DrainRejectionsObserver(CFRunLoopObserverRef observer, CFRunLoopAc
   if (!Runtime::IsAlive(isolate)) {
     return;
   }
-  auto cache = Caches::Get(isolate);
-  // HasPending is an atomic read: OnReject can run on any thread holding the
-  // v8::Locker, so pending_ itself must only be touched under the lock below.
-  if (!cache->IsValid() || cache->PromiseRejections == nullptr ||
-      !cache->PromiseRejections->HasPending()) {
-    return;
-  }
-
-  v8::Locker locker(isolate);
-  Isolate::Scope isolate_scope(isolate);
-  HandleScope handle_scope(isolate);
-  Local<Context> context = cache->GetContext();
-  Context::Scope context_scope(context);
-  cache->PromiseRejections->Drain(context);
+  PromiseRejectionTracker::DrainIfPending(isolate);
 }
 
 bool Runtime::IsAlive(const Isolate* isolate) {
@@ -773,12 +764,48 @@ bool Runtime::IsAlive(const Isolate* isolate) {
   // created which could happen under some specific embedding scenarios
   if ((Isolate::TryGetCurrent() == isolate ||
        (currentRuntime_ != nullptr && currentRuntime_->GetIsolate() == isolate)) &&
-      Caches::Get((Isolate*)isolate)->IsValid()) {
+      !Caches::Get((Isolate*)isolate)->IsTearingDown()) {
     return true;
   }
   SpinLock lock(isolatesMutex_);
   return std::find(Runtime::isolates_.begin(), Runtime::isolates_.end(), isolate) !=
          Runtime::isolates_.end();
+}
+
+void Runtime::NotifyMemoryPressure(MemoryPressureLevel level) {
+  std::vector<std::pair<Isolate*, int>> targets;
+  {
+    SpinLock lock(isolatesMutex_);
+    targets.reserve(Runtime::isolates_.size());
+    for (Isolate* isolate : Runtime::isolates_) {
+      targets.emplace_back(isolate, Caches::Get(isolate)->getGateId());
+    }
+  }
+  // Notified outside the registry lock: off its own thread V8 posts a task to
+  // the isolate's runner. The pin keeps the isolate from being disposed.
+  for (auto& [isolate, gateId] : targets) {
+    if (IsolateGates::TryPin(gateId)) {
+      isolate->MemoryPressureNotification(level);
+      IsolateGates::Unpin(gateId);
+    }
+  }
+}
+
+void Runtime::NotifyAppBackgrounded() {
+  std::vector<std::pair<Isolate*, int>> targets;
+  {
+    SpinLock lock(isolatesMutex_);
+    targets.reserve(Runtime::isolates_.size());
+    for (Isolate* isolate : Runtime::isolates_) {
+      targets.emplace_back(isolate, Caches::Get(isolate)->getGateId());
+    }
+  }
+  for (auto& [isolate, gateId] : targets) {
+    if (IsolateGates::TryPin(gateId)) {
+      nativescript::common::loader::NotifyAppBackgrounded(isolate);
+      IsolateGates::Unpin(gateId);
+    }
+  }
 }
 
 napi_env Runtime::GetNapiEnvIfAlive(const Runtime* runtime) {
@@ -789,12 +816,12 @@ napi_env Runtime::GetNapiEnvIfAlive(const Runtime* runtime) {
   SpinLock lock(isolatesMutex_);
   for (Isolate* isolate : Runtime::isolates_) {
     Runtime* candidate = GetRuntime(isolate);
-    // The home-loop comparison closes the allocator-reuse (ABA) hole: a stale
-    // thread-local can only exist on the dead runtime's home thread, and a
-    // recycled same-address Runtime homed on this thread would have
+    // The home-thread comparison closes the allocator-reuse (ABA) hole: a
+    // stale thread-local can only exist on the dead runtime's home thread, and
+    // a recycled same-address Runtime homed on this thread would have
     // overwritten that thread-local — so an address match with a foreign home
-    // loop can only be a recycled pointer.
-    if (candidate == runtime && candidate->RuntimeLoop() == CFRunLoopGetCurrent()) {
+    // thread can only be a recycled pointer.
+    if (candidate == runtime && candidate->IsOnRuntimeThread()) {
       return candidate->GetNapiEnv();
     }
   }

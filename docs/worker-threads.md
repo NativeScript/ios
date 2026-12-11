@@ -49,12 +49,12 @@ means deliberately unsupported.
 | `markAsUncloneable(obj)` | real | Brands `obj` so serializing it at all is a `DataCloneError`, in `structuredClone` and every `postMessage` alike. |
 | `setEnvironmentData(key, value)` | real, deviates | Clones and stores process-wide. No per-thread snapshot — see below. Passing `undefined` (or omitting the value) deletes the key. |
 | `getEnvironmentData(key)` | real, deviates | Deserializes a fresh copy per read, on any isolate. |
-| `resourceLimits` | shim | Always `{}`; the runtime imposes no per-worker limits and reports none. |
+| `resourceLimits` | shim | Always `{}`, on the main isolate and inside a worker alike. The constructor *option* of that name is real — see [Worker options](#worker-options) — but a worker cannot read its own caps back through this export. |
 | `SHARE_ENV` | shim | Exported so the spelling resolves, but inert — see below. |
 | `threadName` | shim | Always `undefined`. |
 | `workerData` | shim | Always `null` — see below. |
 | `parentPort` | shim | `null` on the main isolate. Inside a worker, a `MessagePort`-shaped `EventTarget` over the worker's existing parent channel: `postMessage` forwards to the global `postMessage`, `message`/`messageerror` are re-dispatched from the worker global scope, `start()` and `close()` are no-ops. It is **not** a real port: not transferable, no queue of its own. |
-| `Worker` | shim | A class over the runtime's global `Worker` with a small Node-style emitter (`on`/`once`/`off`/`removeListener`) for `message`, `messageerror`, `error`, `online` and `exit`. `postMessage(value, transfer)` and `terminate()` forward. `online` is emitted off a microtask after construction, not from the thread. `exit` (always code `0`) fires exactly once, when the thread has ended, whether the worker was terminated or ended by its own `close()`; `terminate()` resolves at the same point. Unsupported options throw a `TypeError` naming the option: `workerData`, `env`, `eval`, `transferList`, and `stdin`/`stdout`/`stderr` when explicitly truthy. |
+| `Worker` | shim | A class over the runtime's global `Worker` with a small Node-style emitter (`on`/`once`/`off`/`removeListener`) for `message`, `messageerror`, `error`, `online` and `exit`. An `error` listener receives the worker's error rebuilt as an `Error` (see below). `postMessage(value, transfer)` and `terminate()` forward. `online` is emitted off a microtask after construction, not from the thread. `exit` (always code `0`) fires exactly once, when the thread has ended, whether the worker was terminated or ended by its own `close()`; `terminate()` resolves at the same point. Unsupported options throw a `TypeError` naming the option: `workerData`, `env`, `eval`, `transferList`, and `stdin`/`stdout`/`stderr` when explicitly truthy. The runtime's own options, `ios` and `resourceLimits`, pass through unchanged — see [Worker options](#worker-options). |
 | `postMessageToThread` | throws | `Error: postMessageToThread is not supported in this runtime`. |
 | `moveMessagePortToContext` | throws | `Error: moveMessagePortToContext is not supported in this runtime`. |
 | `locks` | absent | Web Locks are not implemented; the property does not exist. |
@@ -82,6 +82,22 @@ the code is `0` whichever way the worker ended — `terminate()`, its own
 resolves with `0` at the same moment `exit` fires. A parent that is itself
 tearing down never delivers the notification, so a `terminate()` awaited from a
 dying isolate stays pending, as it does in Node when the parent process exits.
+
+### An `error` listener receives a rebuilt `Error`
+
+Node hands an `error` listener the worker's error deserialized on the parent.
+Only strings cross the isolate boundary here, so the parent rebuilds it from
+the thrown value's `name` and `message`, with the worker's stack as its
+`stack`. A built-in name (`TypeError`, `RangeError`, …) rebuilds with that
+constructor, so `instanceof` holds; any other name, a subclass's or a
+`DOMException`'s, is an own `name` on an `Error`. Other properties, such as a
+`code` or a `cause`, are not carried. A thrown value with no string `message`,
+such as a string or a number, arrives as an `Error` whose message is its string
+form, where Node hands over the value itself.
+
+Once an `error` listener has received it, the error counts as handled and is
+not reported on the parent's global scope. With no `error` listener, the
+parent's global `error` event carries the same rebuilt `Error`.
 
 ### A worker error carries no `error` object, and the worker scope's `onerror` is not an event
 
@@ -269,6 +285,77 @@ code relies on. Transfer is not part of that leniency — a port in a worker
 transfer list is validated exactly as it is everywhere else, since degrading a
 transfer would strand the port's sibling.
 
+## Entry names
+
+A worker's entry name follows Node's `Worker`:
+
+- `./` and `../` names resolve against the calling module's directory and,
+  when nothing is found there, against the app root, which stands in for
+  Node's working directory. A module loaded over `http(s)` resolves them
+  against its URL instead.
+- App-root names (`~/x`, `~x`) resolve below the app root, `/` names are
+  device paths. A `file:` or `app:` URL names a file the same way, an
+  `http(s)` URL is loaded as it is, and any other scheme throws
+  `ERR_INVALID_URL_SCHEME`.
+- Any other name, a bare one and `~` alone included, throws Node's
+  `TypeError` with `code` `ERR_WORKER_PATH` from the constructor.
+
+Names resolve as `require()` resolves them (`X`, `X.js`, a package's `main`,
+`X/index.js`, …). An entry that is not found is reported through the
+worker's `error` event, not thrown, as is an entry that is a JSON file
+(`Cannot run <path> as an entry: it is not a JavaScript module`).
+
+## Worker options
+
+The runtime's `Worker` constructor takes two options of its own, and the
+`node:worker_threads` shim passes both through unchanged. Unknown keys inside
+either object are ignored, so a later runtime can add more without breaking an
+older one. The constructor is also exported by the
+[`ns:worker_threads`](ns-builtin-modules.md#nsworker_threads) builtin, whose type declarations
+describe both options and merge them into the global `WorkerOptions`.
+
+### `ios.priority`
+
+The quality of service of the worker's thread: `"userInteractive"`,
+`"userInitiated"`, `"default"`, `"utility"` or `"background"`. Omitting it
+leaves the operation queue's own default. A non-object `ios`, a non-string
+priority or an unrecognized name throws a `TypeError`; `ios: null` is the same
+as no `ios` at all. The older top-level `iosPriority` is still accepted, with a
+one-time deprecation warning, and `ios.priority` wins when both are given.
+
+### `resourceLimits`
+
+Node's option, at the top level of the options object:
+
+```js
+new Worker("./w.js", {
+  resourceLimits: {
+    maxOldGenerationSizeMb: 64,
+    maxYoungGenerationSizeMb: 8,
+    jsDispatchTableSizeMb: 64,
+  },
+});
+```
+
+| key | effect |
+|---|---|
+| `maxOldGenerationSizeMb` | Caps the worker isolate's old generation. |
+| `maxYoungGenerationSizeMb` | Caps its young generation. |
+| `jsDispatchTableSizeMb` | A NativeScript extension: the isolate's JS dispatch table reservation, a whole number of megabytes from 1 to 256. Worker isolates reserve 64 MB by default instead of V8's 256 MB; the main isolate keeps V8's default. |
+
+Node's `stackSizeMb` and `codeRangeSizeMb` are ignored like any other unknown
+key. A `resourceLimits` that is not an object, or a key that is not a number,
+throws a `TypeError`; a non-finite value, one worth less than a byte, or one
+too large to hold in bytes throws a `RangeError`, as does a fractional or
+out-of-range `jsDispatchTableSizeMb`.
+`resourceLimits: null` is the same as omitting it.
+
+Exhausting a worker's heap does not take the process down. Every worker
+isolate, capped or not, watches its heap limit: a worker that reaches it is
+terminated, and the parent's `Worker` receives an `error` event whose message
+is `Worker JS heap out of memory`, followed by the cap in parentheses when
+`maxOldGenerationSizeMb` was set — `(maxOldGenerationSizeMb: 32)`.
+
 ## Worker lifetime
 
 **A `Worker` is held strongly by the runtime from the moment its thread starts
@@ -293,6 +380,21 @@ The root is released when the worker ends — `terminate()`, or the worker's own
 `close()`. From then on the object is collectable like any other, and the
 runtime drops the native side with it. Nothing about a *finished* worker is
 kept alive.
+
+### `terminate()` reaches the entry script
+
+`terminate()` stops the worker wherever it is, as in Node and on the web. A
+worker still evaluating its entry script — spinning in a synchronous loop,
+parked in a top-level `await`, or waiting on a remote module fetch — is
+interrupted there, exactly like one idling in its event loop: the thread winds
+down, `nsworkerended` fires, and a `node:worker_threads` `terminate()`
+resolves. A termination is not an error, so a worker cut short in its entry
+produces neither a worker-scope `onerror` call nor an `error` event on the
+parent's `Worker`. A `terminate()` that lands before the worker's runtime even
+exists is honored at the first opportunity, before any app code runs.
+
+The worker's own `close()` is different: it lets the script that called it run
+to completion and ends the worker once that returns, as on the web.
 
 ### `nsworkerended`
 

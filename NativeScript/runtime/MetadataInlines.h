@@ -93,6 +93,28 @@ const Meta* GlobalTable<TYPE>::findMeta(const char* identifierString, size_t len
     return nullptr;
 }
 
+template <GlobalTableType TYPE>
+template <typename Predicate>
+const Meta* GlobalTable<TYPE>::findMetaWhere(const char* identifierString,
+                                             Predicate accept) const {
+  size_t length = strlen(identifierString);
+  unsigned hash = WTF::StringHasher::computeHashAndMaskTop8Bits<LChar>(
+      reinterpret_cast<const LChar*>(identifierString));
+  int bucketIndex = hash % buckets.count;
+  if (this->buckets[bucketIndex].isNull()) {
+    return nullptr;
+  }
+  const ArrayOfPtrTo<Meta>& bucketContent = buckets[bucketIndex].value();
+  for (ArrayOfPtrTo<Meta>::iterator it = bucketContent.begin();
+       it != bucketContent.end(); it++) {
+    const Meta* meta = (*it).valuePtr();
+    if (this->compareName(*meta, identifierString, length) && accept(meta)) {
+      return meta;
+    }
+  }
+  return nullptr;
+}
+
 template <>
 inline bool GlobalTable<ByJsName>::compareName(const Meta& meta, const char* identifierString, size_t length) {
     return compareIdentifiers(meta.jsName(), identifierString, length) == 0;

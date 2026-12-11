@@ -1,4 +1,5 @@
 #import "TNSTestCommon.h"
+#include <dlfcn.h>
 
 static NSMutableString* TNSTestOutput;
 
@@ -9,6 +10,24 @@ bool TNSIsConfigurationDebug() {
 #else
     return false;
 #endif
+}
+
+bool TNSIsAddressSanitizerEnabled() {
+#if __has_feature(address_sanitizer)
+  return true;
+#else
+  return false;
+#endif
+}
+
+bool TNSLeakProbeDeclineIsolates(bool decline) {
+    void (*declineIsolates)(bool) =
+        (void (*)(bool))dlsym(RTLD_DEFAULT, "NativeScriptLeakProbeDeclineIsolates");
+    if (declineIsolates == NULL) {
+        return false;
+    }
+    declineIsolates(decline);
+    return true;
 }
 
 NSString* TNSGetOutput() {

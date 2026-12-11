@@ -68,11 +68,11 @@ if [ -z "$RELEASE" ]; then
 fi
 
 # V8 has no visionOS target -- target_environment is only simulator, device or
-# catalyst. It does not need one: the platform tag on a member of a static
-# archive is advisory, and only the final linked image carries an
-# LC_BUILD_VERSION, so a visionOS binary links the iOS archives directly. The
-# xros directories are therefore copies of their iOS counterparts, which is
-# exactly what shipped before this change.
+# catalyst -- so the xros directories get the iOS libraries with every object's
+# build platform set to visionOS: the linker rejects an iOS object in a visionOS
+# image, archive or not. minos is the lowest visionOS so it is never newer than
+# the image that links it; minos and sdk are fixed so the result does not depend
+# on the Xcode that ran this script.
 #
 # tvOS is different: V8 does have a tvOS target (target_platform="tvos"), and
 # the build repo ships it as its own variants rather than a relabelled iOS
@@ -91,13 +91,43 @@ if [ "$TVOS" = "1" ]; then
     )
 fi
 
+RETAG=(
+    "arm64-xros:visionos"
+    "arm64-xrsimulator:visionossim"
+)
+XROS_MINOS="1.0"
+XROS_SDK="1.0"
+
+# libffi.a is installed by download_libffi.sh into the same directories, so it
+# is never one of V8's.
+v8_archives() {
+    find "$LIB_DIR/$1" -maxdepth 1 -name '*.a' ! -name 'libffi.a' | sort
+}
+
+# With --check, succeeds only if no object needs a new platform.
+set_xros_platforms() {
+    local entry dir archives
+    for entry in "${RETAG[@]}"; do
+        dir="${entry%%:*}"
+        [ -d "$LIB_DIR/$dir" ] || return 1
+        archives=()
+        while IFS= read -r a; do archives+=("$a"); done < <(v8_archives "$dir")
+        [ "${#archives[@]}" -gt 0 ] || return 1
+        python3 "$REPO_ROOT/tools/v8/set_archive_platform.py" "$@" \
+            --platform "${entry#*:}" --minos "$XROS_MINOS" --sdk "$XROS_SDK" \
+            "${archives[@]}" || return 1
+    done
+}
+
 # The stamp alone is not enough: it says which release was installed, not that
 # the trees are still on disk, nor which slices -- an iOS-only install stamps
 # the same release a --tvos install does. Re-install rather than leave a
 # half-removed or slice-short checkout looking up to date.
 installed() {
     [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$RELEASE" ] \
-        && [ -f "$NS_DIR/include/v8.h" ] && [ -d "$NS_DIR/inspector" ] || return 1
+        && [ -f "$NS_DIR/include/v8.h" ] \
+        && [ -f "$NS_DIR/inspector/third_party/inspector_protocol/crdtp/json.h" ] \
+        && set_xros_platforms --check || return 1
     local entry dest
     for entry in "${VARIANTS[@]}"; do
         for dest in ${entry#*:}; do
@@ -171,16 +201,19 @@ for entry in "${VARIANTS[@]}"; do
     [ -d "$src" ] || { echo "Archive for $variant has no lib/" >&2; exit 1; }
     for dest in ${entry#*:}; do
         mkdir -p "$LIB_DIR/$dest"
-        # libffi.a is built by build_libffi.sh and lives in the same directory,
+        # libffi.a is installed by download_libffi.sh into the same directory,
         # so only the V8 archives are replaced.
         find "$LIB_DIR/$dest" -maxdepth 1 -name '*.a' ! -name 'libffi.a' -delete
         cp "$src"/*.a "$LIB_DIR/$dest/"
     done
 done
 
+echo "Setting the visionOS libraries' build platform"
+set_xros_platforms || { echo "Could not set the visionOS build platform" >&2; exit 1; }
+
 echo "Installing public headers"
-# libffi's headers live in the same directory, so V8's are replaced selectively
-# rather than by wiping include/.
+# libffi's headers (installed by download_libffi.sh) live in the same directory,
+# so V8's are replaced selectively rather than by wiping include/.
 SRC_INC="$STAGE/ios-arm64-device/include"
 [ -d "$SRC_INC" ] || { echo "Archive has no include/" >&2; exit 1; }
 for entry in cppgc libplatform inspector; do

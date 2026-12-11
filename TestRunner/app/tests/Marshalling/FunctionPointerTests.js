@@ -38,12 +38,10 @@ describe(module.id, function () {
             expect(p2).toBe(32767);
             expect(p3).toBe(2147483647);
             expect(p4).toBe(2147483647);
-//            expect(p5).toBe(0);
             expect(p6).toBe(255);
             expect(p7).toBe(65535);
             expect(p8).toBe(4294967295);
             expect(p9).toBe(4294967295);
-//            expect(p10).toBe(0);
             expect(p11).toBe(3.4028234663852886e+38);
             expect(p12).toBe(1.7976931348623157e+308);
             expect(p13).toBe('init');

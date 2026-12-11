@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,8 @@ extern "C" void NSLog(CFStringRef format, ...);
 #else
 #define TNS_HAVE_OS_LOG 0
 #endif
+
+#include "LogChunks.h"
 
 namespace tns {
 
@@ -171,6 +174,26 @@ inline std::string ToString(v8::Isolate* isolate, const NSString* value) {
   return tns::ToString(isolate, tns::ToV8String(isolate, value));
 }
 
+// The exact UTF-8 bytes of `value`, sized by length so an embedded U+0000 is
+// kept (a C-string conversion stops there); nullopt for nil or for a string
+// with a lone surrogate, which has no UTF-8 spelling (-UTF8String returns NULL).
+inline std::optional<std::string> ToExactUtf8(const NSString* value) {
+  if (value == nil) {
+    return std::nullopt;
+  }
+  CFStringRef str = (__bridge CFStringRef)value;
+  const CFRange range = CFRangeMake(0, CFStringGetLength(str));
+  CFIndex byteCount = 0;
+  if (CFStringGetBytes(str, range, kCFStringEncodingUTF8, 0, false, nullptr, 0, &byteCount) !=
+      range.length) {
+    return std::nullopt;
+  }
+  std::string bytes(static_cast<size_t>(byteCount), '\0');
+  CFStringGetBytes(str, range, kCFStringEncodingUTF8, 0, false,
+                   reinterpret_cast<UInt8*>(bytes.data()), byteCount, nullptr);
+  return bytes;
+}
+
 inline NSString* ToNSString(const std::string& v) {
   return [[[NSString alloc] initWithBytes:v.c_str() length:v.length()
                                  encoding:NSUTF8StringEncoding] S_AUTORELEASE];
@@ -242,24 +265,71 @@ inline bool ToBool(const v8::Local<v8::Value>& value) {
   return result;
 }
 bool Exists(const char* fullPath);
-v8::Local<v8::String> ReadModule(v8::Isolate* isolate, const std::string& filePath);
 std::string ReadText(const std::string& file);
-// The whole file in a heap buffer the caller owns (delete[]); nullptr and a
-// zero length when it cannot be read.
-uint8_t* ReadBinary(const std::string& path, long& length);
-// Replaces the file at `path` atomically: readers see the old contents or the
-// new ones, never a partial write. A non-negative `modificationTime` stamps the
-// file's mtime before it is published.
-bool WriteBinary(const std::string& path, const void* data, long length,
-                 time_t modificationTime = -1);
 
 void SetPrivateValue(const v8::Local<v8::Object>& obj, const v8::Local<v8::String>& propName,
                      const v8::Local<v8::Value>& value);
 v8::Local<v8::Value> GetPrivateValue(const v8::Local<v8::Object>& obj,
                                      const v8::Local<v8::String>& propName);
 
+// Follows a Proxy chain to its innermost target; empty when any link is
+// revoked. Non-proxies come back unchanged.
+inline v8::Local<v8::Value> UnwrapProxy(v8::Local<v8::Value> value) {
+  while (!value.IsEmpty() && value->IsProxy()) {
+    v8::Local<v8::Proxy> proxy = value.As<v8::Proxy>();
+    if (proxy->IsRevoked()) {
+      return v8::Local<v8::Value>();
+    }
+    value = proxy->GetTarget();
+  }
+  return value;
+}
+
+// UnwrapProxy for values crossing into native code: a revoked proxy throws a
+// NativeScriptException carrying a TypeError.
+v8::Local<v8::Value> UnwrapProxyOrThrow(v8::Isolate* isolate, v8::Local<v8::Value> value);
+
+// The value native code should read properties and elements from, given the
+// original value and its unwrapped target. A Proxy over an ordinary object or
+// Array is read through its traps, so native code sees what JS sees. Any other
+// target is read directly: native wrappers keep their state on the target, and
+// objects with internal slots (Map, Set, buffers, Date, RegExp, boxed
+// primitives, functions) reject a Proxy receiver in their own methods.
+v8::Local<v8::Value> ProxyReadSource(v8::Local<v8::Value> original, v8::Local<v8::Value> target);
+
+// The object's creation context, or the isolate's current (else main) context
+// for objects that have none, such as proxies.
+v8::Local<v8::Context> GetCreationContextOrCurrent(v8::Isolate* isolate,
+                                                   const v8::Local<v8::Object>& obj);
+
+// Set/Get/DeleteValue all resolve through proxies: wrapper state is keyed by
+// the Proxy target, so a proxied wrapper yields its target's wrapper.
+// GetValue alone also follows a `this.super` alias to its receiver
+// (SuperAliasReceiver), so code that writes back to an object it read with
+// GetValue must first resolve an alias, or it overwrites the alias's receiver
+// field instead of the wrapper it read.
 void SetValue(v8::Isolate* isolate, const v8::Local<v8::Object>& obj, BaseDataWrapper* value);
 BaseDataWrapper* GetValue(v8::Isolate* isolate, const v8::Local<v8::Value>& val);
+
+// A tagged pointer carries its value in the pointer itself: it is never
+// retained, released or deallocated, and its retain count means nothing. Only
+// x86_64 macOS and Mac Catalyst tag the low bit; every iOS target, the x86_64
+// simulator included, tags the high bit.
+inline bool IsTaggedPointer(id obj) {
+  // Through void*: clang rejects bit tests on ObjC object pointers.
+  uintptr_t bits = reinterpret_cast<uintptr_t>(static_cast<const void*>(obj));
+#if defined(__x86_64__) && (TARGET_OS_OSX || TARGET_OS_MACCATALYST)
+  return (bits & 1) != 0;
+#else
+  return (bits >> 63) != 0;
+#endif
+}
+
+// The receiver a `this.super` alias (ClassBuilder::SuperAccessorGetterCallback)
+// stands for, or empty when obj is not one. An alias keeps its receiver in
+// internal field 0 and the string "super" in internal field 1; it owns no
+// wrapper, so GetValue reads the receiver's at every use.
+v8::Local<v8::Object> SuperAliasReceiver(const v8::Local<v8::Object>& obj);
 
 // What happens when JS touches a wrapper whose native counterpart has already
 // been released (its internal field was neutered by DisposeValue) — a state a
@@ -284,6 +354,50 @@ void SetReleasedObjectPolicy(ReleasedObjectPolicy policy);
 // field unchecked must go through this.
 BaseDataWrapper* GetValueOrReport(v8::Isolate* isolate, const v8::Local<v8::Value>& val,
                                   const char* operation);
+
+// Why an ObjC object's wrapper no longer has its native object. Internal field
+// 0, where the External would otherwise sit, holds a per-isolate Symbol for the
+// reason: GetValue only reads Externals, so every existing caller sees "no
+// wrapper". Reasons are recognised by identity, never by value, because other
+// templates keep raw aligned pointers in field 0, which read back as arbitrary
+// Smis.
+enum class ReleasedReason : int32_t {
+  kNone = 0,
+  // The wrapper's finalizer released it while JS could still reach the
+  // wrapper (only possible through a graph a resurrected wrapper keeps alive).
+  kCollected = 1,
+  // __releaseNativeCounterpart.
+  kExplicit = 2,
+  // Runtime teardown.
+  kTeardown = 3,
+  // A receiver lent to JS while its object ran -dealloc.
+  kDeallocated = 4,
+};
+// Creates the isolate's markers, so marking never allocates in a finalizer.
+void InitReleasedMarkers(v8::Isolate* isolate);
+void MarkReleased(v8::Isolate* isolate, const v8::Local<v8::Object>& obj, ReleasedReason reason);
+// Follows Proxies and `this.super` aliases to the wrapper they stand for.
+ReleasedReason GetReleasedReason(const v8::Local<v8::Value>& val);
+const char* ReleasedReasonMessage(ReleasedReason reason);
+// Counts the access and throws the ReferenceError as a NativeScriptException,
+// for paths that must not reach native code once the error is raised.
+[[noreturn]] void ThrowReleasedObject(v8::Isolate* isolate, ReleasedReason reason,
+                                      const std::string& operation);
+
+// Applies ReleasedObjectPolicy to a released ObjC wrapper reaching native code
+// in place of its object. Throws a ReferenceError under kThrow when `canThrow`;
+// otherwise schedules the `releasednativeaccess` event (deduplicated per
+// object). The caller then passes nil (or NSNull where nil is not allowed).
+// Returns false when it threw.
+bool ReportReleasedObject(v8::Isolate* isolate, const v8::Local<v8::Value>& val,
+                          ReleasedReason reason, const char* operation, bool canThrow);
+
+// Whether the runtime warns when JS state on a wrapper is lost while its native
+// object lives on. Process-wide; defaults to the app's debug flag, overridden by
+// the "wrapperLifetime": { "warnings": bool } app config or ns:runtime's
+// `wrapperLifetimeWarnings` key.
+bool WrapperLifetimeWarningsEnabled();
+void SetWrapperLifetimeWarnings(bool enabled);
 void DeleteValue(v8::Isolate* isolate, const v8::Local<v8::Value>& val);
 bool DeleteWrapperIfUnused(v8::Isolate* isolate, const v8::Local<v8::Value>& obj,
                            BaseDataWrapper* value);
@@ -321,6 +435,42 @@ void LogBacktrace(int skip = 1);
 // "%{public}s" argument to os_log. When os_log is not available we
 // fall back to NSLog (Objective-C) or CF/NSLog bridge in pure C++ builds.
 
+// The log format (see LogChunks.h) the CLI asked for, or 0 for plain split lines.
+int LogFormat();
+
+// Unique per split message in the process, for the headers of format 1.
+uint32_t NextLogMessageId();
+
+bool IsDevNull(int fd);
+
+#if TNS_HAVE_OS_LOG
+// Logs the two parts as one entry.
+static inline void TNS_WriteOsLogEntry(os_log_t log, os_log_type_t type, std::string_view first,
+                                       std::string_view second) {
+  os_log_with_type(log, type, "%{public}.*s%{public}.*s",
+                   static_cast<int>(first.size()), first.data(), static_cast<int>(second.size()),
+                   second.data());
+}
+
+static inline void TNS_WriteToOsLog(std::string_view text, os_log_type_t type = OS_LOG_TYPE_DEFAULT,
+                                    std::string_view prefix = "", os_log_t log = OS_LOG_DEFAULT) {
+  if (prefix.size() + text.size() <= kMaxLogChunkBytes) {
+    TNS_WriteOsLogEntry(log, type, prefix, text);
+  } else if (LogFormat() >= 1) {
+    ForEachFramedLogChunk(prefix, text, NextLogMessageId(),
+                          [&](std::string_view header, std::string_view piece) {
+                            TNS_WriteOsLogEntry(log, type, header, piece);
+                          });
+  } else {
+    // Repeated on every piece, so that each stays a complete log line.
+    ForEachLogChunk(text, kMaxLogChunkBytes - prefix.size(),
+                    [&](std::string_view chunk, LogChunkBreak) {
+                      TNS_WriteOsLogEntry(log, type, prefix, chunk);
+                    });
+  }
+}
+#endif
+
 #ifdef __OBJC__
 // Overload for Objective-C string literals (NSString*)
 static inline void TNS_FormatAndLog(NSString* fmt, ...) {
@@ -341,7 +491,7 @@ static inline void TNS_FormatAndLog(NSString* fmt, ...) {
   const char* cStr = [formattedString UTF8String];
   if (cStr) {
 #if TNS_HAVE_OS_LOG
-    os_log(OS_LOG_DEFAULT, "%{public}s", cStr);
+    TNS_WriteToOsLog(cStr);
 #else
     NSLog(@"%s", cStr);
 #endif
@@ -374,7 +524,7 @@ static inline void TNS_FormatAndLog(const char* fmt, ...) {
   if (needed < STACK_BUF_SIZE) {
     // Message fit into stack buffer — single formatting pass.
 #if TNS_HAVE_OS_LOG
-    os_log(OS_LOG_DEFAULT, "%{public}s", stack_buf);
+    TNS_WriteToOsLog(stack_buf);
 #else
     // Fall back to NSLog. Use Objective-C API when compiling as ObjC++.
 #ifdef __OBJC__
@@ -389,7 +539,7 @@ static inline void TNS_FormatAndLog(const char* fmt, ...) {
     vsnprintf(buffer.data(), buffer.size(), fmt, ap);
 
 #if TNS_HAVE_OS_LOG
-    os_log(OS_LOG_DEFAULT, "%{public}s", buffer.data());
+    TNS_WriteToOsLog(buffer.data());
 #else
     // Fall back to NSLog. Use Objective-C API when compiling as ObjC++.
 #ifdef __OBJC__
@@ -487,10 +637,11 @@ std::string GetSmartStackTrace(v8::Isolate* isolate, v8::TryCatch* tryCatch = nu
 
 bool LiveSync(v8::Isolate* isolate);
 
+// Legacy: new code uses NS_CHECK / NS_DCHECK / NS_UNREACHABLE (Checks.h), or
+// throws for a condition JS can reach.
 void Assert(bool condition, v8::Isolate* isolate = nullptr,
-            std::string const& reason = std::string());
-
-void StopExecutionAndLogStackTrace(v8::Isolate* isolate);
+            std::string const& reason = std::string(), const char* file = __builtin_FILE(),
+            int line = __builtin_LINE());
 
 // Helpers from Node
 inline v8::Local<v8::String> OneByteString(v8::Isolate* isolate, const char* data, int length) {

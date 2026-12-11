@@ -4,6 +4,7 @@ import os
 import re
 import shlex
 import subprocess
+import filecmp
 import sys
 
 print("Python version: " + sys.version)
@@ -77,8 +78,8 @@ elif effective_platform_name == "-iphoneos":
 
 sdk_version = env("SDK_VERSION") or "13.0"
 llvm_target_triple_suffix = env_or_empty("LLVM_TARGET_TRIPLE_SUFFIX")
-# The OS part of the triple ("ios", "tvos", ...) comes from Xcode's LLVM_TARGET_TRIPLE_OS_VERSION
-# (e.g. "tvos16.0"); its version is the deployment target, so the SDK version is substituted instead.
+# The OS part of the triple ("ios", "xros", "tvos", ...) comes from Xcode's LLVM_TARGET_TRIPLE_OS_VERSION;
+# its version is the deployment target, so the SDK version is substituted.
 llvm_target_triple_os = re.sub(r"[0-9.]+$", "", env_or_empty("LLVM_TARGET_TRIPLE_OS_VERSION")) or "ios"
 llvm_target_triple_os_version = "{}{}".format(llvm_target_triple_os, sdk_version)
 # env("LLVM_TARGET_TRIPLE_OS_VERSION") is the deployment target, so doesn't have all APIs
@@ -90,9 +91,11 @@ sdk_root = env("SDKROOT")
 src_root = env("SRCROOT")
 deployment_target_flag_name = env_or_empty("DEPLOYMENT_TARGET_CLANG_FLAG_NAME") or default_deployment_target_flag_name
 # Xcode does not export MACCATALYST_DEPLOYMENT_TARGET unless the project sets it,
-# so fall back to the iOS deployment target rather than dying with a KeyError.
+# and may not export IPHONEOS_DEPLOYMENT_TARGET to Catalyst script phases either;
+# LLVM_TARGET_TRIPLE_OS_VERSION (e.g. "ios13.1") always carries the iOS version.
 deployment_target = env_or_none(env_or_empty("DEPLOYMENT_TARGET_CLANG_ENV_NAME") or default_deployment_target_clang_env_name) \
-    or env("IPHONEOS_DEPLOYMENT_TARGET")
+    or env_or_none("IPHONEOS_DEPLOYMENT_TARGET") \
+    or env_or_empty("LLVM_TARGET_TRIPLE_OS_VERSION").lstrip("abcdefghijklmnopqrstuvwxyz")
 std = env("GCC_C_LANGUAGE_STANDARD")
 header_search_paths = env_or_empty("HEADER_SEARCH_PATHS")
 header_search_paths_parsed = map_and_list((lambda s: "-I" + s), shlex.split(header_search_paths))
@@ -130,7 +133,7 @@ def save_stream_to_file(filename, stream):
 def generate_metadata(arch):
     # metadata generator arguments
     generator_call = ["./objc-metadata-generator", "-verbose",
-                      "-output-bin", "{}/metadata-{}.bin".format(conf_build_dir, arch),
+                      "-output-bin", "{}/metadata-{}.bin.tmp".format(conf_build_dir, arch),
                       "-output-umbrella", "{}/umbrella-{}.h".format(conf_build_dir, arch),
                       "-docset-path", docset_path]
 
@@ -195,6 +198,14 @@ def generate_metadata(arch):
         print("Error: Unable to generate metadata for {}.".format(arch))
         print(error_stream_content)
         sys.exit(1)
+
+    # Generated during linking, but also an input of the link (-sectcreate):
+    # replacing unchanged metadata would make Xcode relink on every build.
+    output_bin = "{}/metadata-{}.bin".format(conf_build_dir, arch)
+    if os.path.exists(output_bin) and filecmp.cmp(output_bin + ".tmp", output_bin, shallow=False):
+        os.remove(output_bin + ".tmp")
+    else:
+        os.replace(output_bin + ".tmp", output_bin)
 
 
 for arch in env("ARCHS").split():

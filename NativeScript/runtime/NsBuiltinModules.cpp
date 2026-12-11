@@ -6,11 +6,21 @@
 #include "Caches.h"
 #include "Console.h"
 #include "Helpers.h"
+#include "Interop.h"
+#include "LeakProbe.h"
 #include "Messaging.h"
-#include "ModuleInternalCallbacks.h"
+#include "NativeNamespaces.h"
+#include "ObjectManager.h"
 #include "Runtime.h"
+#include "RuntimeConfig.h"
 #include "StructuredSerialization.h"
 #include "TextEncoding.h"
+#include "URLImpl.h"
+#include "URLSearchParamsImpl.h"
+#include "Worker.h"
+#include "WrapperLifetime.h"
+#include "inspector/InspectorModule.h"
+#include "ns/loader/NsModuleBinding.h"
 
 using namespace v8;
 
@@ -24,7 +34,9 @@ constexpr const char* kNodePrefix = "node:";
 // Defined below, each next to the natives it gathers.
 MaybeLocal<Object> NsModuleBinding(Local<Context> context);
 MaybeLocal<Object> NsRuntimeBinding(Local<Context> context);
+MaybeLocal<Object> NsUrlBinding(Local<Context> context);
 MaybeLocal<Object> NsUtilBinding(Local<Context> context);
+MaybeLocal<Object> NsWorkerThreadsBinding(Local<Context> context);
 
 struct Registration {
   const char* specifier;
@@ -43,9 +55,15 @@ struct Registration {
 // requires the `ns:` module it adapts, so the two module objects stay
 // distinct and the standard module never carries compatibility code.
 constexpr Registration kRegistry[] = {
+    {"ns:interop", BuiltinId::kNsInterop, Interop::NsInteropBinding},
+    {"ns:inspector", BuiltinId::kNsInspector, v8_inspector::NsInspectorBinding},
+    {"ns:interop/ios", BuiltinId::kNsInteropIos, Interop::NsInteropIosBinding},
     {"ns:module", BuiltinId::kNsModule, NsModuleBinding},
+    {"ns:native", BuiltinId::kNsNative, NativeNamespaces::Binding},
     {"ns:runtime", BuiltinId::kNsRuntime, NsRuntimeBinding},
+    {"ns:url", BuiltinId::kNsUrl, NsUrlBinding},
     {"ns:util", BuiltinId::kNsUtil, NsUtilBinding},
+    {"ns:worker_threads", BuiltinId::kNsWorkerThreads, NsWorkerThreadsBinding},
     {"node:module", BuiltinId::kNodeModule, nullptr},
     {"node:url", BuiltinId::kNodeUrl, nullptr},
     {"node:util", BuiltinId::kNodeUtil, nullptr},
@@ -59,7 +77,30 @@ constexpr Registration kRegistry[] = {
     {"internal/message-channel", BuiltinId::kMessageChannel,
      messaging::CreateBinding, true},
     {"internal/message-event", BuiltinId::kMessageEvent, nullptr, true},
+    {"internal/worker-events", BuiltinId::kWorkerEvents, nullptr, true},
 };
+
+// Other spellings of a registered specifier. Every entry point resolves them
+// to the canonical row before touching a cache, so each spelling yields the
+// same exports object and the same ES module (one namespace object).
+struct Alias {
+  const char* specifier;
+  const char* canonical;
+};
+
+constexpr Alias kAliases[] = {
+    {"ns:interop/macos", "ns:interop/ios"},
+    {"ns:interop/visionos", "ns:interop/ios"},
+};
+
+std::string Canonicalize(const std::string& specifier) {
+  for (const Alias& alias : kAliases) {
+    if (specifier == alias.specifier) {
+      return alias.canonical;
+    }
+  }
+  return specifier;
+}
 
 // ns:runtime config keys. Each key defines its value domain and scope here;
 // process-wide keys (see Helpers.h) affect every isolate, so writes are
@@ -68,6 +109,14 @@ constexpr Registration kRegistry[] = {
 // deliberately not registered — it is boot-time nativescript.config only.
 constexpr const char* kReleasedObjectPolicyKey = "releasedObjectPolicy";
 constexpr const char* kDebugKey = "debug";
+constexpr const char* kWrapperLifetimeWarningsKey = "wrapperLifetimeWarnings";
+// Read-only: the lifetime mode is fixed at startup from the app config.
+constexpr const char* kWrapperLifetimeModeKey = "wrapperLifetimeMode";
+constexpr const char* kWrapperLifetimeScopeKey = "wrapperLifetimeScope";
+constexpr const char* kWrapperLifetimeAllowShadowingKey =
+    "wrapperLifetimeAllowShadowingNativeMembers";
+constexpr const char* kWrapperLifetimeGuardsNativeMembersKey =
+    "wrapperLifetimeGuardsNativeMembers";
 
 void ThrowTypeError(Isolate* isolate, const std::string& message) {
   isolate->ThrowException(
@@ -104,6 +153,26 @@ void SetConfigCallback(const FunctionCallbackInfo<Value>& info) {
     } else {
       ThrowTypeError(isolate, "'" + key + "' must be 'report' or 'throw'");
     }
+    return;
+  }
+  if (key == kWrapperLifetimeModeKey || key == kWrapperLifetimeScopeKey ||
+      key == kWrapperLifetimeAllowShadowingKey ||
+      key == kWrapperLifetimeGuardsNativeMembersKey) {
+    ThrowTypeError(
+        isolate,
+        "'" + key +
+            "' is read-only; set \"wrapperLifetime\" in the app config");
+    return;
+  }
+  if (key == kWrapperLifetimeWarningsKey) {
+    if (!EnsureMainIsolateWrite(isolate, key)) {
+      return;
+    }
+    if (!info[1]->IsBoolean()) {
+      ThrowTypeError(isolate, "'" + key + "' must be a boolean");
+      return;
+    }
+    tns::SetWrapperLifetimeWarnings(info[1]->IsTrue());
     return;
   }
   if (key == kDebugKey) {
@@ -154,7 +223,65 @@ void GetConfigCallback(const FunctionCallbackInfo<Value>& info) {
         tns::ToV8String(isolate, tns::EnabledLogCategoryNames()));
     return;
   }
+  if (key == kWrapperLifetimeWarningsKey) {
+    info.GetReturnValue().Set(tns::WrapperLifetimeWarningsEnabled());
+    return;
+  }
+  if (key == kWrapperLifetimeModeKey) {
+    info.GetReturnValue().Set(tns::ToV8String(
+        isolate, tns::WrapperLifetimeModeName(tns::GetWrapperLifetimeMode())));
+    return;
+  }
+  if (key == kWrapperLifetimeScopeKey) {
+    info.GetReturnValue().Set(tns::ToV8String(
+        isolate,
+        tns::WrapperLifetimeScopeName(tns::GetWrapperLifetimeScope())));
+    return;
+  }
+  if (key == kWrapperLifetimeAllowShadowingKey) {
+    info.GetReturnValue().Set(tns::GetAllowShadowingNativeMembers());
+    return;
+  }
+  if (key == kWrapperLifetimeGuardsNativeMembersKey) {
+    info.GetReturnValue().Set(tns::GuardsNativeMembers());
+    return;
+  }
   ThrowTypeError(isolate, "Unknown runtime config key: '" + key + "'");
+}
+
+// Counters for the calling isolate; see ObjectManager::LifetimeStats.
+void GetWrapperLifetimeStatsCallback(const FunctionCallbackInfo<Value>& info) {
+  Isolate* isolate = info.GetIsolate();
+  Local<Context> context = isolate->GetCurrentContext();
+  Local<Object> result = Object::New(isolate);
+  tns::ObjectManager::LifetimeStats* stats =
+      tns::ObjectManager::GetLifetimeStats(isolate);
+  if (stats == nullptr) {
+    info.GetReturnValue().Set(result);
+    return;
+  }
+  const std::pair<const char*, uint64_t> fields[] = {
+      {"resurrections", stats->resurrections},
+      {"collected", stats->collected},
+      {"releasedExplicitly", stats->releasedExplicitly},
+      {"releasedAccesses", stats->releasedAccesses},
+      {"stateLostCandidates", stats->stateLostCandidates},
+      {"stateLostConfirmed", stats->stateLostConfirmed},
+      {"promotions", stats->promotions},
+      {"demotions", stats->demotions},
+      {"queuedReleases", stats->queuedReleases},
+      {"canaryStates", stats->canaryStates},
+      {"canaryNativeDeaths", stats->canaryNativeDeaths},
+      {"canaryInterceptedWrites", stats->canaryInterceptedWrites},
+      {"canaryCachedNativeWrites", stats->canaryCachedNativeWrites},
+  };
+  for (const auto& [name, value] : fields) {
+    result
+        ->Set(context, tns::ToV8String(isolate, name),
+              v8::Number::New(isolate, static_cast<double>(value)))
+        .FromMaybe(false);
+  }
+  info.GetReturnValue().Set(result);
 }
 
 const Registration* Find(const std::string& specifier) {
@@ -173,10 +300,10 @@ bool HasPrefix(const std::string& specifier, const char* prefix) {
 MaybeLocal<Object> NsModuleBinding(Local<Context> context) {
   Isolate* isolate = v8::Isolate::GetCurrent();
   Local<Object> binding = Object::New(isolate);
-  // The HTTP-loader control surface (HttpLoader.mm). The binding builder
-  // decides build-dependent membership; ns-module.js only shapes and freezes
-  // whatever arrives.
-  if (!BuildNsModuleBinding(context, binding)) {
+  // The binding builder decides build-dependent membership; ns-module.js only
+  // shapes and freezes whatever arrives.
+  if (!nativescript::common::loader::BuildNsModuleBinding(
+          context, binding, RuntimeConfig.IsDebug)) {
     return MaybeLocal<Object>();
   }
   return binding;
@@ -185,12 +312,60 @@ MaybeLocal<Object> NsModuleBinding(Local<Context> context) {
 MaybeLocal<Object> NsRuntimeBinding(Local<Context> context) {
   Isolate* isolate = v8::Isolate::GetCurrent();
   Local<Object> binding = Object::New(isolate);
-  Local<v8::Function> setConfig, getConfig;
+  Local<v8::Function> setConfig, getConfig, getWrapperLifetimeStats;
   if (!v8::Function::New(context, SetConfigCallback).ToLocal(&setConfig) ||
       !v8::Function::New(context, GetConfigCallback).ToLocal(&getConfig) ||
+      !v8::Function::New(context, GetWrapperLifetimeStatsCallback)
+           .ToLocal(&getWrapperLifetimeStats) ||
       !binding->Set(context, tns::ToV8String(isolate, "setConfig"), setConfig)
            .FromMaybe(false) ||
       !binding->Set(context, tns::ToV8String(isolate, "getConfig"), getConfig)
+           .FromMaybe(false) ||
+      !binding
+           ->Set(context, tns::ToV8String(isolate, "getWrapperLifetimeStats"),
+                 getWrapperLifetimeStats)
+           .FromMaybe(false)) {
+    return MaybeLocal<Object>();
+  }
+  Interop::RegisterEscapeExceptionFunction(context, binding);
+  Interop::RegisterExternalSizeFunctions(context, binding);
+  if (!LeakProbe::RegisterFunctions(context, binding)) {
+    return MaybeLocal<Object>();
+  }
+  return binding;
+}
+
+// URL and URLSearchParams for ns:url: the context's own, from the templates
+// their Init installed, rather than whatever the globals name by the time the
+// module is first required.
+MaybeLocal<Object> NsUrlBinding(Local<Context> context) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  Local<Object> binding = Object::New(isolate);
+  Local<v8::Function> url;
+  Local<v8::Function> searchParams;
+  if (!URLImpl::Constructor(context).ToLocal(&url) ||
+      !URLSearchParamsImpl::Constructor(context).ToLocal(&searchParams) ||
+      !binding->Set(context, tns::ToV8String(isolate, "URL"), url)
+           .FromMaybe(false) ||
+      !binding
+           ->Set(context, tns::ToV8String(isolate, "URLSearchParams"),
+                 searchParams)
+           .FromMaybe(false) ||
+      !nativescript::common::loader::BuildNsUrlBinding(context, binding)) {
+    return MaybeLocal<Object>();
+  }
+  return binding;
+}
+
+// The Worker constructor for ns:worker_threads: the context's own, from the
+// template Worker::Init installed, rather than whatever `globalThis.Worker`
+// names by the time the module is first required.
+MaybeLocal<Object> NsWorkerThreadsBinding(Local<Context> context) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  Local<Object> binding = Object::New(isolate);
+  Local<v8::Function> worker;
+  if (!Worker::Constructor(context).ToLocal(&worker) ||
+      !binding->Set(context, tns::ToV8String(isolate, "Worker"), worker)
            .FromMaybe(false)) {
     return MaybeLocal<Object>();
   }
@@ -317,7 +492,7 @@ bool NsBuiltinModules::IsNsScheme(const std::string& specifier) {
 
 bool NsBuiltinModules::IsRegistered(const std::string& specifier,
                                     bool includeInternal) {
-  const Registration* registration = Find(specifier);
+  const Registration* registration = Find(Canonicalize(specifier));
   return registration != nullptr &&
          (includeInternal || !registration->internalOnly);
 }
@@ -327,7 +502,8 @@ std::string NsBuiltinModules::NotFoundMessage(const std::string& specifier) {
 }
 
 MaybeLocal<Object> NsBuiltinModules::GetExports(Local<Context> context,
-                                                const std::string& specifier) {
+                                                const std::string& requested) {
+  const std::string specifier = Canonicalize(requested);
   const Registration* registration = Find(specifier);
   if (registration == nullptr) {
     return MaybeLocal<Object>();
@@ -366,7 +542,12 @@ MaybeLocal<Object> NsBuiltinModules::GetExports(Local<Context> context,
 }
 
 MaybeLocal<Module> NsBuiltinModules::GetModule(Local<Context> context,
-                                               const std::string& specifier) {
+                                               const std::string& requested) {
+  // A family of specifiers, not a registry entry: one module per namespace.
+  if (NativeNamespaces::IsNamespaceSpecifier(requested)) {
+    return NativeNamespaces::GetModule(context, requested);
+  }
+  const std::string specifier = Canonicalize(requested);
   // The module system is the app-facing entry point; the internal tier only
   // exists behind the require builtins receive.
   const Registration* registration = Find(specifier);

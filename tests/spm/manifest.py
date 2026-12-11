@@ -1,11 +1,8 @@
 #!/usr/bin/env python3
-"""generate-spm-manifest.mjs emits each optional platform whole, or not at all.
+"""generate-spm-manifest.mjs emits every platform, and refuses to run short of one.
 
 Runs the generator with synthetic checksum files the way the release
-workflow does (--checksums-dir over the merged spm-artifacts download) and
-checks the channel rules: "next" ships iOS only, a real release must carry
-every platform its build matrix produces, and a half-present platform is
-rejected rather than shipped.
+workflow does (--checksums-dir over the merged spm-artifacts download).
 """
 import os
 from pathlib import Path
@@ -16,17 +13,31 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 GENERATOR = ROOT / 'scripts/generate-spm-manifest.mjs'
 KEYS = {
-    'ios': ['NS_CHECKSUM_NATIVESCRIPT_IOS', 'NS_CHECKSUM_TKLIVESYNC_IOS'],
-    'visionos': ['NS_CHECKSUM_NATIVESCRIPT_VISIONOS', 'NS_CHECKSUM_TKLIVESYNC_VISIONOS'],
-    'tvos': ['NS_CHECKSUM_NATIVESCRIPT_TVOS', 'NS_CHECKSUM_TKLIVESYNC_TVOS'],
+    'ios': [
+        'NS_CHECKSUM_NATIVESCRIPT_IOS',
+        'NS_CHECKSUM_TKLIVESYNC_IOS',
+        'NS_CHECKSUM_LEAKPROBE_IOS',
+        'NS_CHECKSUM_DEFAULTMETADATA_IOS',
+    ],
+    'visionos': [
+        'NS_CHECKSUM_NATIVESCRIPT_VISIONOS',
+        'NS_CHECKSUM_TKLIVESYNC_VISIONOS',
+        'NS_CHECKSUM_LEAKPROBE_VISIONOS',
+    ],
+    'tvos': [
+        'NS_CHECKSUM_NATIVESCRIPT_TVOS',
+        'NS_CHECKSUM_TKLIVESYNC_TVOS',
+        'NS_CHECKSUM_LEAKPROBE_TVOS',
+    ],
 }
 TVOS_FRAGMENTS = [
     '.tvOS(.v13),',
-    '.library(name: "NativeScriptTvOS", targets: ["NativeScriptTvOS", "TKLiveSyncTvOS"])',
+    '.library(name: "NativeScriptTvOS", targets: ["NativeScriptTvOS", "TKLiveSyncTvOS", "NativeScriptLeakProbeTvOS"])',
     'name: "NativeScriptTvOS",\n            url: "\\(releaseBase)/NativeScript.tvos.xcframework.zip"',
     'name: "TKLiveSyncTvOS",\n            url: "\\(releaseBase)/TKLiveSync.tvos.xcframework.zip"',
+    'name: "NativeScriptLeakProbeTvOS",\n            url: "\\(releaseBase)/NativeScriptLeakProbe.tvos.xcframework.zip"',
 ]
-VISION_FRAGMENTS = ['.visionOS(.v1),', '.library(name: "NativeScriptVisionOS"', 'NativeScript.visionos.xcframework.zip']
+VISION_FRAGMENTS = ['.visionOS("2.0"),', '.library(name: "NativeScriptVisionOS"', 'NativeScript.visionos.xcframework.zip']
 
 
 def checksum(key):
@@ -34,7 +45,7 @@ def checksum(key):
 
 
 class Manifest(unittest.TestCase):
-    def generate(self, platforms, channel, keys=None):
+    def generate(self, platforms, keys=None):
         with tempfile.TemporaryDirectory() as tmp:
             checksums = Path(tmp) / 'spm-artifacts'
             checksums.mkdir()
@@ -43,44 +54,30 @@ class Manifest(unittest.TestCase):
                 (checksums / f'checksums-{platform}.env').write_text('\n'.join(lines) + '\n')
             manifest = Path(tmp) / 'Package.swift'
             result = subprocess.run(
-                ['node', GENERATOR, '--package', manifest, '--version', '9.9.9', '--checksums-dir', checksums, '--channel', channel],
+                ['node', GENERATOR, '--package', manifest, '--version', '9.9.9', '--checksums-dir', checksums],
                 capture_output=True, text=True)
             return result, manifest.read_text() if manifest.exists() else ''
 
     def test_release_carries_every_platform(self):
-        result, manifest = self.generate(['ios', 'visionos', 'tvos'], 'latest')
+        result, manifest = self.generate(['ios', 'visionos', 'tvos'])
         self.assertEqual(result.returncode, 0, result.stderr)
         for fragment in TVOS_FRAGMENTS + VISION_FRAGMENTS:
             self.assertIn(fragment, manifest)
         for key in KEYS['tvos']:
             self.assertIn(checksum(key), manifest)
         self.assertIn('let nsVersion = "9.9.9"', manifest)
-        self.assertLess(manifest.index('.visionOS(.v1)'), manifest.index('.tvOS(.v13)'))
-        self.dump_package(manifest)
-
-    def test_next_channel_is_ios_only(self):
-        result, manifest = self.generate(['ios'], 'next')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        for fragment in TVOS_FRAGMENTS + VISION_FRAGMENTS:
-            self.assertNotIn(fragment, manifest)
         self.dump_package(manifest)
 
     def test_release_without_tvos_is_rejected(self):
-        result, _ = self.generate(['ios', 'visionos'], 'latest')
+        result, _ = self.generate(['ios', 'visionos'])
         self.assertEqual(result.returncode, 1)
-        self.assertIn('requires the tvOS checksums', result.stderr)
+        self.assertIn('NS_CHECKSUM_NATIVESCRIPT_TVOS', result.stderr)
 
-    def test_release_without_visionos_is_rejected(self):
-        result, _ = self.generate(['ios', 'tvos'], 'latest')
-        self.assertEqual(result.returncode, 1)
-        self.assertIn('requires the visionOS checksums', result.stderr)
-
-    def test_partial_tvos_is_rejected_on_every_channel(self):
+    def test_partial_tvos_is_rejected(self):
         partial = dict(KEYS, tvos=KEYS['tvos'][:1])
-        for channel in ['next', 'latest']:
-            result, _ = self.generate(['ios', 'visionos', 'tvos'], channel, keys=partial)
-            self.assertEqual(result.returncode, 1, channel)
-            self.assertIn('partial tvOS checksums', result.stderr)
+        result, _ = self.generate(['ios', 'visionos', 'tvos'], keys=partial)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('NS_CHECKSUM_LEAKPROBE_TVOS', result.stderr)
 
     def dump_package(self, manifest):
         """The emitted Swift must load as a package manifest, not merely look like one."""

@@ -5,11 +5,8 @@
 //
 // `swift package resolve` on the probe downloads and checksum-verifies every
 // binaryTarget in that release's manifest, which is exactly the resolution
-// path a consumer's xcodebuild takes on a generated app project. Because the
-// released manifest's target set is channel-shaped (see
-// generate-spm-manifest.mjs), the SAME probe verifies every channel: "next"
-// manifests only declare the iOS artifacts, real releases also declare (and
-// therefore also verify) the visionOS and tvOS ones.
+// path a consumer's xcodebuild takes on a generated app project, iOS,
+// visionOS and tvOS artifacts alike.
 //
 // --assert-release-manifest additionally fetches the released manifest and
 // asserts it pins nsVersion to this exact version. This guards against the tag
@@ -89,7 +86,7 @@ import PackageDescription
 
 let package = Package(
     name: "Probe",
-    platforms: [.iOS(.v13)],
+    platforms: [.iOS(.v15)],
     dependencies: [
         .package(url: "https://github.com/NativeScript/ios-spm.git", exact: "${values.version}")
     ],

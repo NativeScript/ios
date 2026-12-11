@@ -27,5 +27,10 @@ public:
     static std::string calculateEnumFieldsPrefix(const std::string& enumName, const std::vector<std::string>& fields);
 
     static void getAllLinkLibraries(clang::Module* module, std::vector<clang::Module::LinkLibrary>& result);
+
+    // The top-level modules `module` re-exports, directly or through another
+    // re-exported module, by full name, sorted. Never includes `module`.
+    static std::vector<std::string> getReexportedTopLevelModules(
+        clang::Module* module);
 };
 }

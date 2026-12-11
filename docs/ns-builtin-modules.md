@@ -93,13 +93,23 @@ programmatically.
 
 ### `ns:runtime`
 
-Runtime-level configuration. Keys, value domains, and scope are defined and
-validated natively; the module surface is a thin frozen wrapper.
+Runtime-level configuration and plumbing. Keys, value domains, and scope are
+defined and validated natively; the module surface is a thin frozen wrapper.
 
 | export | description |
 |---|---|
 | `setConfig(key, value)` | Sets a runtime config key. Throws `TypeError` on an unknown key, an invalid value, or (for process-wide keys) when called from a worker isolate. |
 | `getConfig(key)` | Returns the current value of a config key. Throws `TypeError` on an unknown key. Readable from any isolate. |
+| `escapeException(error)` | Returns an `Error` branded to cross the next JS-to-native boundary as a native exception rather than being reported in JS (see [error-handling.md](error-handling.md#forwarding-a-throw-to-native-interopescapeexception)). An already-branded value is returned unchanged; no argument throws `TypeError`. |
+| `setExternalSize(target, bytes)` | Reports `bytes` of native memory held by a native object, pointer, reference, block or function reference to the garbage collector, replacing any earlier size (`0` clears it). Throws `TypeError` for any other value, `RangeError` for a byte count outside 0–2^34. |
+| `getExternalSize(target)` | The size currently charged to `target`, `0` when there is none. |
+| `getWrapperLifetimeStats()` | Wrapper lifetime counters for the calling isolate (see [Wrapper lifetime counters](#wrapper-lifetime-counters)). |
+| `getWrapperClassCounts()` | Live wrappers per native class for the calling isolate (see [Leak diagnostics](#leak-diagnostics)). |
+| `findLeakCycles({ strict, inspect })` | JS ↔ native reference cycles keeping native objects alive (see [Leak diagnostics](#leak-diagnostics)). |
+
+`escapeException`, `setExternalSize` and `getExternalSize` are also members of the global `interop` (see
+[The global `interop`](#the-global-interop)); the module and the global hold
+the same function objects.
 
 Config keys:
 
@@ -107,6 +117,11 @@ Config keys:
 |---|---|---|---|
 | `releasedObjectPolicy` | `"report"` \| `"throw"` | process-wide (main-isolate writes only; read live by every isolate) | `"report"` |
 | `debug` | comma-separated category list, e.g. `"esm,fetch"` | process-wide (main-isolate writes only; read live by every isolate) | the `NS_DEBUG` environment variable, or `""` |
+| `wrapperLifetimeWarnings` | `true` \| `false` | process-wide (main-isolate writes only; read live by every isolate); no effect in the `"rooted"` and `"canary"` modes | the app config `"wrapperLifetime": { "warnings": … }`, or on in debug builds |
+| `wrapperLifetimeMode` | `"resurrecting"` \| `"rooted"` \| `"canary"` | process-wide, read-only | the app config `"wrapperLifetime": { "mode": … }`, or `"resurrecting"` |
+| `wrapperLifetimeScope` | `"extended"` \| `"all"` | process-wide, read-only | the app config `"wrapperLifetime": { "scope": … }`, or `"extended"` |
+| `wrapperLifetimeAllowShadowingNativeMembers` | `true` \| `false` | process-wide, read-only | the app config `"wrapperLifetime": { "allowShadowingNativeMembers": … }`, or `false` (see [Native member guard](#native-member-guard) and [Plain canaries](#plain-canaries)) |
+| `wrapperLifetimeGuardsNativeMembers` | `true` \| `false` | process-wide, read-only | `true` in debug builds under the `"rooted"` and `"canary"` modes unless `wrapperLifetimeAllowShadowingNativeMembers` is `true`, else `false` (see [Native member guard](#native-member-guard)) |
 
 ```js
 const { setConfig, getConfig } = require("ns:runtime");
@@ -134,6 +149,326 @@ The `TypeError` messages are part of the contract:
 | process-wide key written from a worker | `'<key>' is process-wide and can only be set from the main isolate` |
 | invalid `releasedObjectPolicy` value | `'releasedObjectPolicy' must be 'report' or 'throw'` |
 | non-string `debug` value | `'debug' must be a comma-separated category string (<categories>), or '' to disable tracing` |
+| non-boolean `wrapperLifetimeWarnings` value | `'wrapperLifetimeWarnings' must be a boolean` |
+| `setConfig` of `wrapperLifetimeMode`, `wrapperLifetimeScope`, `wrapperLifetimeAllowShadowingNativeMembers` or `wrapperLifetimeGuardsNativeMembers` | `'<key>' is read-only; set "wrapperLifetime" in the app config` |
+
+### Wrapper lifetime counters
+
+`getWrapperLifetimeStats()` returns counters for the calling isolate, kept in
+every build. Most cost an increment only on finalizer, GC-callback and error
+paths or when a state object is created; `canaryInterceptedWrites` costs one
+on every write to a canary, and `canaryCachedNativeWrites` one on each such
+write the cache below places:
+
+| counter | counts |
+|---|---|
+| `resurrections` | finalizers that kept an ObjC wrapper alive because native code still retained its object: a JS-extended class's instance, or a wrapper the runtime keeps strong while native code owns its object |
+| `collected` | finalizers that released their native object |
+| `releasedExplicitly` | native objects released through `__releaseNativeCounterpart` |
+| `releasedAccesses` | uses of a released wrapper: as a native argument, collection element or return value, as a method receiver or `toString()` receiver, as a weak collection key in `"canary"` mode when it was released before anything keyed its object (see [Weak collections in canary mode](#weak-collections-in-canary-mode)), and reads or writes through a released pointer, reference or struct |
+| `stateLostCandidates` | collected wrappers carrying JS properties whose object was still retained by something else (only while `wrapperLifetimeWarnings` is on) |
+| `stateLostConfirmed` | candidates whose object was still alive a runloop turn later, once releases queued for the runtime thread ran; each class is also reported once in the log |
+| `promotions` | `"rooted"` only: weak wrappers made strong because native code retained their object |
+| `demotions` | `"rooted"` only: strong wrappers made weak at a major collection because native code no longer retained their object |
+| `queuedReleases` | `"rooted"` and `"canary"`: collected wrappers whose native object was queued for release on the runtime's thread |
+| `canaryStates` | `"canary"` only: state objects created to hold native objects' JS properties, or only to hold the key a weak collection made for the object, a plain object's included under scope `"extended"` (see [Weak collections in canary mode](#weak-collections-in-canary-mode)) |
+| `canaryNativeDeaths` | `"canary"` only: state objects let go of because their native object was deallocated or, with the default death signal, because `objc_removeAssociatedObjects` released its lifecycle token while the object was still alive |
+| `canaryInterceptedWrites` | `"canary"` only: writes to canaries the runtime's write handler saw. Other wrappers have no handler |
+| `canaryCachedNativeWrites` | `"canary"` only: of those writes, native property writes whose setter the handler found from an earlier write of the same name through an object with the same prototype, without looking the name up along the prototype chain |
+
+A wrapper whose native object was released keeps its JS identity. Passing it
+to native code follows `releasedObjectPolicy`: under `"report"` the argument
+or return value becomes `nil` (`NSNull` inside a collection) and a
+`releasednativeaccess` event fires; under `"throw"` an argument throws a
+`ReferenceError`. Calling a method on it always throws a `ReferenceError`;
+`toString()` returns `"[released <class>]"` under `"report"` and throws under
+`"throw"`. An `NSNull` element still breaks native code that expects a typed
+value there (an attributes dictionary holding a released `UIColor`, say); the
+event names the element so the cause can be found.
+
+### Plain canaries
+
+Under `"canary"` with scope `"all"`, a wrapper of a plain (not JS-extended)
+native object keeps its JS properties in the object's state only: a
+non-masking handler answers every read, write, `in`, `delete`, enumeration and
+`Object.defineProperty` of them from the state, so a new wrapper for the object
+needs no copy, while each access to such a property costs a native call.
+JS-extended instances keep the mirroring handler (properties live on the
+wrapper too and are copied onto a new one), because `this.onTap =
+this.onTap.bind(this)` and other writes over names their prototype has must
+carry over.
+
+V8 calls a non-masking handler only for names absent from the object and its
+prototype chain, so on a plain wrapper:
+
+- an assignment or `Object.defineProperty` over an inherited data property (a
+  native method, `toString`, `valueOf`, `constructor`, a member JS added to a
+  prototype) creates an own property of that wrapper alone, gone once a new
+  wrapper replaces it. Native code never sees such a property either way: it
+  sends the message, which runs the class's implementation. In debug builds the
+  assignment throws for the members the native member guard covers;
+- `delete` of an inherited name deletes nothing and returns `true`;
+- a property kept in the state before the prototype chain gets the same name
+  (JS adds it to a native prototype, or a later wrapper of the object has a
+  different prototype) is hidden by the inherited one: reads and
+  `hasOwnProperty` see that one and new writes land on the wrapper, while
+  `Object.keys` still lists the name;
+- native property writes run the native setter with no handler involved.
+
+A handler sees the object it is installed on, not the receiver of the access.
+So an accessor property kept in the state and reached through another
+receiver (a Proxy around the wrapper, `Reflect.get` or `Reflect.set` with a
+receiver, `Object.create(wrapper)`) runs its getter with the wrapper itself as
+`this`, and a write through such a receiver never runs its setter: through a
+Proxy it fails (a `TypeError` in strict code), and on an object inheriting
+from the wrapper it defines an own data property there. Data properties work
+through all of them. Under `allowShadowingNativeMembers` the accessor is a
+real property of the wrapper and behaves as on any object.
+
+`allowShadowingNativeMembers` (see [Native member guard](#native-member-guard))
+gives plain wrappers the mirroring handler instead.
+
+### Weak collections in canary mode
+
+In the `"canary"` mode a wrapper dies with its JS references while its native
+object lives on, and the next wrapper for that object is a new JS object. So
+the runtime replaces `WeakMap`, `WeakSet`, `WeakRef` and
+`FinalizationRegistry` with subclasses that key a native object by a key that
+lives exactly as long as the object, rather than by its current wrapper.
+Entries and targets survive a wrapper change, and `WeakRef.prototype.deref`
+returns the live wrapper, a new one, or `undefined` once the object is gone.
+Every other value, a Proxy around a native object included, is its own key as
+in the standard collections. What follows from that:
+
+- They are subclasses, and it shows: `Object.getPrototypeOf(WeakMap.prototype)`
+  is the standard prototype, and `WeakMap.toString()` is not native code.
+- `deref` builds a wrapper when the old one died, and that wrapper holds the
+  native object strongly until it dies in turn. A `WeakRef` dereferenced on
+  every frame or event may keep its object from ever being released.
+- A key lives in the object's state, so the first `set`, `add`, `new WeakRef`
+  or `register` of an object without JS properties creates a state, counted in
+  `canaryStates` and `getWrapperClassCounts()`'s `states`. Lookups never do.
+- Under scope `"extended"` a plain (not JS-extended) object's wrapper is not a
+  canary, but it also dies with its JS references while the object lives on.
+  So the first `set`, `add`, `new WeakRef` or `register` of a plain object
+  gives the object a state holding only its key, and from then on it is keyed
+  by its lifetime as a canary is, release included. Nothing is attached to
+  the object: the runtime holds a weak reference to it and checks it after
+  each major garbage collection, so what was keyed on a plain object that
+  was deallocated stays until the next major collection (its
+  `FinalizationRegistry` callbacks run after that), and
+  `objc_removeAssociatedObjects` does not affect it. Objects of a class that
+  refuses weak references, tagged pointers and blocks stay keyed by their
+  wrapper. Wrapping plain objects, calling them and their properties cost
+  nothing more, and so does a major collection while no plain object is
+  keyed. Each weak collection operation on a keyed plain object asks native
+  code for its key (about 142 ns for a `WeakMap.prototype.get` hit instead of
+  39, Release simulator build), the first keying of an object costs about
+  700 ns more, once any plain object was keyed a miss on one never keyed
+  costs about 124 ns instead of 106, and with 1000 keyed plain objects a
+  major collection takes about 130 µs more than with the same objects
+  unkeyed, for their keys and states on the heap. Limitations: as with
+  canaries, a `WeakMap` value that references its plain key keeps the object
+  alive while the map lives; and if native code hands a released object back
+  and that wrapper dies before any weak collection operation sees it,
+  `deref` keeps returning `undefined` until native code hands it back again.
+- What was keyed on a native object follows the object, not a released
+  wrapper of it. After `__releaseNativeCounterpart(w)`, `w` still finds the
+  object's entries while JS holds it, and a wrapper native code hands back
+  later finds them too. `deref` returns `undefined` until native code hands
+  the object back, and a `FinalizationRegistry` callback runs only once the
+  object is gone and `w` is collected. If the release deallocated the object,
+  the callback runs once `w` is collected. A wrapper released before anything
+  keyed its object is a plain key from then on: entries made through it don't
+  reach the object, and `new WeakRef(w).deref()` returns `w`. Each weak
+  collection operation that has to look such a wrapper up is a released-object
+  access: it counts in `releasedAccesses` and follows `releasedObjectPolicy`
+  (a `releasednativeaccess` event, then the plain-key behavior, under
+  `"report"`; a `ReferenceError` under `"throw"`). A lookup that finds the
+  wrapper itself as a key does not count.
+- A prototype set later with `Object.setPrototypeOf` or `__proto__` is not
+  state: a later wrapper has its class's prototype again.
+
+### Native member guard
+
+Native code never calls a JS own property of a native object: it sends the
+message, which runs the class's implementation. So `view.layoutSubviews = fn`
+on an instance changes what JS callers get and nothing else. In debug builds
+(`RuntimeConfig.IsDebug`) under the `"rooted"` and `"canary"` modes, either
+scope, such an assignment throws a `TypeError` that names the method, the
+object's class, the mode and the escape hatch.
+
+Guarded, on the prototype of every native class (and of the bindings for
+protocols the metadata does not list for a class):
+
+- native instance methods, including those of the class's protocols;
+- `toString`;
+- `NSArray`'s `Symbol.iterator`.
+
+Guarded too, on the prototype level of a JS-extended class (an `extend()`
+implementation object, or an `__extends` or `@NativeClass` class's prototype)
+that defines them: the methods native code calls through the function the
+class captured when it was built. Those are exposed methods (`exposedMethods`
+in an `extend()` signature, `ObjCExposedMethods`), methods overriding a native
+method or implementing a protocol's, and a `Symbol.iterator` the class
+enumerates natively with. Native code calls the class's implementation, so an
+instance's own property of that name is never seen by it. The accessor pair
+is installed when the level is built: when `extend()` returns, and at the
+class's first use (its `+initialize`) for `__extends` and `@NativeClass`.
+
+Not guarded: `constructor`, static methods (they live on the constructor),
+native properties (already accessor pairs whose setter calls native code), and
+the other methods a JS-extended class defines (JS-only methods stay writable
+data properties).
+
+A guarded member is an accessor pair on its class's prototype instead of a data
+property: `Object.getOwnPropertyDescriptor(UIView.prototype, "setNeedsLayout")`
+has `get` and `set` (enumerable and configurable, as the data property was)
+and no `value` or `writable`, and so does a JS-extended class's prototype for
+the names above, e.g. `layoutSubviews` on a `UIView` subclass's prototype. The getter returns the same function every time,
+so `obj.m === obj.m`, `typeof`, `in`, `.call`, `.bind` and `super.m` read as
+before. The setter throws when the receiver is a native object, a released
+one or a Proxy around one, and otherwise creates the own data property an
+assignment would. So these still work:
+
+- assigning on the class's prototype, `Klass.prototype.m = fn`, which replaces
+  the native implementation as before; the name is a plain data property from
+  then on and no longer guarded. On a JS-extended class's prototype this
+  changes what JS callers get only: native code keeps calling the function the
+  class captured;
+- overriding on a subclass prototype (`__extends`, `extend()`,
+  `@NativeClass`), and `_super.prototype.m.call(this)`;
+- assigning on an object that merely inherits from a native one
+  (`Object.create(obj)`).
+
+`Object.defineProperty(obj, "m", …)` still defines an own property on a native
+object: use it for a JS-only member that native code is not meant to see.
+Class fields have define semantics and bypass the guard the same way.
+
+`"wrapperLifetime": { "allowShadowingNativeMembers": true }` in the app config
+turns the guard off, leaving data properties as in the `"resurrecting"` mode,
+and under `"canary"` with scope `"all"` also keeps plain wrappers on the
+mirroring handler, so a shadowing property on one carries over to a new
+wrapper as it does on a JS-extended instance, at the cost of a handler on every
+write to a plain wrapper (see [Plain canaries](#plain-canaries));
+`getConfig("wrapperLifetimeAllowShadowingNativeMembers")` reads it.
+`getConfig("wrapperLifetimeGuardsNativeMembers")` reads whether the guard is
+on, which also accounts for the build and the mode.
+
+Release builds never throw and keep data properties, since the accessor costs
+every native method load. An instance shadow there is silently ignored by
+native code, and it can be lost when the object's wrapper is collected and
+rebuilt.
+
+### Leak diagnostics
+
+The `"rooted"` and `"canary"` wrapper lifetime modes trade resurrection's early
+releases for leaks: a JS ↔ native cycle that `"resurrecting"` broke by
+releasing a native object under live JS stays alive. Two tools find them.
+
+Both live in `NativeScriptLeakProbe.framework`, which app templates embed in
+debug builds only (it is in `NS_DEBUG_FRAMEWORKS`). Without it, both functions
+throw an `Error` that names the framework, heap snapshots carry no native
+objects, and the triggers below are off, `"leakProbe": true` included. To ship
+it in other builds, add `NativeScriptLeakProbe.framework` to
+`NS_SHIP_DEBUG_FRAMEWORKS` in the app's `build.xcconfig`.
+
+`getWrapperClassCounts()` returns, per native class name, the live
+`wrappers`, the rooted-`strong` ones and the canary `states`. It is cheap;
+compare it before and after repeating a journey to find classes that grow.
+
+`findLeakCycles(options)` takes a heap snapshot and reports the cycles. It
+first runs three full collections, each followed by the releases the wrapper
+lifetime modes queue for dead wrappers and by letting go of the state of
+deallocated canary objects, so that neither reads as an owner; those releases
+can run JS-implemented `-dealloc` methods. The snapshot carries the native
+objects the runtime wraps or keeps state for, the native objects they own
+(strong ivars, collection and block storage), and the runtime's cross-heap
+edges: `ns:retain` (wrapper → object), `ns:owned` (object → wrapper, for a
+wrapper kept strong because native code owns its object: rooted-strong, or a
+wrapper no lifetime mode adopted whose handle the runtime keeps strong),
+`ns:kept` (object → wrapper, for a `"resurrecting"` wrapper whose collection
+is refused while native code retains its object), `ns:state` (canary object →
+state), `ns:block-callback` (JS block → function) and `ns:adapter` (collection
+adapter → JS object). A native object counts as owned from outside when its
+retain count exceeds the retains found in that graph; everything else is
+marked from the V8 roots, and cycles among what stays unmarked are reported. A
+`WeakMap` value is marked only once both its key and its map are. Every heap
+snapshot, DevTools' included, carries the runtime's edges while the framework
+is embedded, except `ns:block-callback`: only `findLeakCycles` walks native
+memory, which is where it finds JS blocks.
+
+| option | effect |
+|---|---|
+| `strict: true` | Objects with *fewer* retains than references found (some found reference does not own: an MRC `assign` ivar, weak storage) are not treated as owned from outside, so cycles through them are reported too, with `uncertain: true` and the reasons. Every cycle the default run finds on the same heap is reported first, as that run reports it. |
+| `inspect: ["Prefix", …]` | Adds `inspected`: the retain accounting, root decision and the path that reached each native object whose class name starts with a prefix. |
+
+Each cycle has a `signature` (addresses, V8 ids, element indices and storage
+offsets removed, rotated canonically) to compare runs and modes, the `path`
+in the same rotation with those details kept, and its `members`. A cycle is
+`uncertain`, with `reasons`, when it passes an object freed while the probe
+ran or, in strict mode, an object with fewer retains than references found.
+
+Other threads keep running while the probe walks native memory, so an object
+can be freed after it was found: such objects are counted in
+`changedNativeObjects` and listed in `changed`. They keep the references
+found before they changed and are never treated as owned from outside.
+
+The walk reads object ivars by their type (strong ones only), scans the
+memory of objects without object ivars, and of collections and blocks, as
+storage, and stops at some limits, which `cutOffs` counts: native objects 8
+references from a wrapped one are not expanded (`depth`), a storage block is
+read up to 64 KB and one object's storage up to 256 KB in all (`storage`),
+and cycles longer than 64 hops are not reported (`cycleLength`). `truncated`
+means the graph hit its 200,000-object limit.
+Some layouts are read rather than scanned, once measured on objects the
+probe builds before its first snapshot (`calibrated`): `CALayer`'s
+unretained superlayer, and its delegate when it has no superlayer, are
+skipped, and only `NSMutableArray`'s live range is read.
+
+What it cannot see, read as owners outside the graph so that their cycles are
+missed rather than misreported:
+
+- references held without an ivar or storage pointer: manual retain/release
+  bookkeeping, C++ members and associated objects. UIKit's retain of a view's
+  subviews is one: where `CALayer` is read as storage (before iOS 26), the
+  view's layer's delegate slot stands for it; on iOS 26 a cycle through a
+  view hierarchy is missed;
+- struct and pointer ivars, and Swift stored properties, of a class that also
+  has an object ivar (only its object ivars are read: `CALayer` on iOS 26,
+  whose sublayers are held through its C++ layer);
+- objects whose `-retainCount` cannot be called without messaging the class
+  (zombies, classes that forward it, the `NSTimer.alloc()` placeholder);
+- objects the runtime does not retain whose class overrides `-retainCount`
+  (CF-bridged classes, Swift and dispatch objects, among others; `CALayer`'s
+  count is read from its ivars): another thread could free them while the
+  probe calls it;
+- the contents of `NSHashTable`, `NSMapTable` and `NSPointerArray`, whose
+  storage may be weak: what they retain counts as owned from outside;
+- a JS block whose last release started on another thread while the probe
+  ran: until its disposal finishes, its function counts as a root.
+
+Some leaks are held from a root rather than by a cycle alone, and are not
+reported even when strict. Before iOS 26, UIKit's gesture environment retains
+every recognizer attached to a view (in an `NSMapTable`), so a cycle through a
+view's gesture recognizer and its JS state is missed: seen on iOS 18.5, while
+iOS 26.3 reports it.
+
+When the framework is embedded, in debug builds or with
+`"wrapperLifetime": { "leakProbe": true }` in the app config, the main isolate
+also:
+
+- logs the classes whose live wrappers and states grew since the previous
+  memory warning, on each memory warning;
+- answers Darwin notifications (`xcrun simctl spawn <device> notifyutil -p <name>`;
+  every process on the device with the probe on answers them) by writing a
+  JSON report to the app's temporary directory and logging its
+  path: `org.nativescript.wrapperLifetime.counts` (class counts after full
+  collections), `org.nativescript.wrapperLifetime.findLeakCycles`,
+  `org.nativescript.wrapperLifetime.findLeakCycles.strict` and
+  `org.nativescript.wrapperLifetime.findLeakCycles.inspect` (inspecting the
+  class-name prefixes listed one per line in `ns-wrapper-lifetime-inspect.txt`
+  in the temporary directory).
 
 Remote-module security (`security.allowRemoteModules`,
 `security.remoteModuleAllowlist`) is **not** part of this surface. Those
@@ -147,9 +482,10 @@ Controls what happens when JS touches a wrapper whose native counterpart has
 already been released (a state a resurrected object can expose — see the iOS
 runtime's `docs/knowledge/v8-resurrecting-finalizers.md`):
 
-- `"report"` (default): the operation no-ops — reads produce `undefined`,
-  writes are skipped, `toString` yields a `<Pointer: released>`-style
-  placeholder — and a cancelable `releasednativeaccess` event fires on
+- `"report"` (default): the operation no-ops — pointer, reference and struct
+  reads produce `undefined`, writes are skipped, `toString` yields a
+  `<Pointer: released>`-style placeholder — and a cancelable
+  `releasednativeaccess` event fires on
   `globalThis` (`event.error` carries a `ReferenceError` whose stack names the
   touch site; `event.operation` names the API surface, e.g.
   `"struct field assignment"`). Reports are deduplicated per released object.
@@ -157,6 +493,13 @@ runtime's `docs/knowledge/v8-resurrecting-finalizers.md`):
   that handles the report suppresses it with `preventDefault()`.
 - `"throw"`: the touch throws a catchable `ReferenceError` synchronously, and
   no event fires.
+
+Under either policy, calling a method on a released Objective-C object or
+reading one of its native properties throws a `ReferenceError`: there is no
+value to stand in for the result. Native code that receives a released object
+with no JS caller to throw to (the return value of a JS-implemented method,
+an element of a collection native code is reading) gets `nil` or `NSNull` and
+the event fires, under `"throw"` too.
 
 ```js
 const { setConfig } = require("ns:runtime");
@@ -204,9 +547,11 @@ apply, worker teardown) belongs to whatever tooling drives it.
 
 | export | description |
 |---|---|
-| `configureLoader(config)` | Installs loader policy for the calling isolate. Sections: `importMap` (`imports` + `scopes`), `volatilePatterns` (URL substrings always re-fetched), `canonicalization` (registry-keying vocabulary). Each **present** section replaces its state wholesale, an empty array included. Throws `TypeError` on any malformed input, having validated the whole config first, so a rejected call installs nothing. |
-| `invalidateModules(urls)` | Evicts the given URLs (canonicalized) from the module registry and marks them bust-next-fetch, so the next network fetch bypasses every HTTP cache layer. Takes an array of strings; throws `TypeError` otherwise. |
+| `configureLoader(config)` | Installs loader policy for the calling isolate. Sections: `importMap` (`imports` + `scopes`), `volatilePatterns` (URL substrings re-requested on every import instead of reused from the registry; see [HTTP caching](#http-caching)), `canonicalization` (registry-keying vocabulary). Each **present** section replaces its state wholesale, an empty array included. Throws `TypeError` on any malformed input, having validated the whole config first, so a rejected call installs nothing. |
+| `invalidateModules(urls)` | Evicts the given URLs (canonicalized) from the module registry, so the next import of each requests it again. While the HTTP cache is on, that request goes through it, so the server's caching headers decide whether it reaches the network; see [HTTP caching](#http-caching). Takes an array of strings; throws `TypeError` otherwise. |
 | `getLoadedModuleUrls()` | The **URL-like** keys currently in the module registry, as an array of strings (used to compute full-reload eviction sets). A key qualifies when it starts with `blob:` or contains `://` — plain filesystem paths are deliberately excluded, because a reload computes its eviction set from what a server can re-serve. |
+| `setHttpCacheEnabled(enabled)` | Turns the loader's HTTP cache on or off for the whole process, workers included; see [Turning the cache off and clearing it](#turning-the-cache-off-and-clearing-it). Throws `TypeError` unless `enabled` is a boolean. |
+| `clearHttpCache()` | Empties the loader's HTTP cache for every origin, for the whole process and for later launches. Throws `Error` if the cache could not be removed from disk. |
 | `createRequire(filenameOrURL)` | A `require` resolving against `filenameOrURL`'s directory (a trailing slash names the directory itself). Accepts an absolute path string, a `file:` URL string, or a URL object; anything else throws `TypeError`, and an `http(s)` base is refused outright because `require()` of a dev-served module is not supported — import those. ES module graphs load under Node's `require(esm)` rule: a graph containing top-level await is refused before it evaluates. |
 | `createPumpingRequire(filenameOrURL, options?)` | Same argument contract and same resolution, but an ES module graph with top-level await is evaluated by driving the loop until it settles, instead of being refused. **Callable only from a task context.** See [Pumping requires](#pumping-requires). |
 
@@ -273,18 +618,35 @@ const config = require("./config.json");
 const helper = require("./helpers/format.js");
 ```
 
-Neither require implements `require.resolve`, `require.cache`, or
-`require.main`. They are **absent** rather than throwing, so a feature check
-works; adding them is a change to this specification first.
+Every require has `require.resolve(request[, { paths }])`,
+`require.resolve.paths(request)` and `require.main` (see
+[`require()` resolution](#require-resolution)). `require.cache` is **absent**
+rather than throwing, so a feature check works; adding it is a change to this
+specification first.
 
 Debug builds additionally carry `canonicalizeHttpUrlKey(url)`, a pure test
 diagnostic that takes a string and throws
-`canonicalizeHttpUrlKey expects a URL string` otherwise; release builds omit
-it. Missing members are simply absent — never
+`canonicalizeHttpUrlKey expects a URL string` otherwise, and
+`remoteUrlMatchesAllowlist(url, entries)`, which returns whether a release
+build with `allowRemoteModules` on would fetch `url` under a
+`security.remoteModuleAllowlist` of `entries` (`true` for `[]`) and throws
+`remoteUrlMatchesAllowlist expects a URL string and an array of strings`
+otherwise. They also carry `httpFetchDiagnostics(url)`, which returns how the
+loader would fetch `url` (`{ transport, hostClass, concurrency }`) and throws
+`httpFetchDiagnostics expects a URL string` otherwise, and
+`streamedCompileStats()`, which returns the process's background module
+compile counters (`{ finalized, discarded, fellBack, running, teardownWaits }`).
+Release builds omit all four. Missing members are simply absent — never
 present-but-throwing — so feature checks work. The module is registered in
 every build: the security boundary for remote module loading sits at the
 network layer (`security.allowRemoteModules` in nativescript.config, enforced
 by the HTTP loader), not at the module registry and not at `ns:runtime`.
+
+A `security.remoteModuleAllowlist` array with at least one item is in force:
+a URL is fetched only when an entry matches it as a prefix ending at `/`, `?`,
+`#` or the end of the URL. When the key is absent, not an array, or an empty
+array, every URL is allowed. An item that is not a string, is empty, or is not
+valid Unicode matches nothing but still keeps the list in force.
 
 #### Import maps and scopes
 
@@ -312,14 +674,19 @@ ending in `/` must have a target ending in `/`.
 
 A **scope key is matched as a plain prefix of the importing module's canonical
 registry key** — an absolute `http(s)` URL for a served module, or a canonical
-absolute path for a file on disk. That key is this runtime's analogue of the
+absolute path for a file on disk, without the query a file module may have been
+imported with. That key is this runtime's analogue of the
 web's resolved referrer URL, which is what scope prefixes match in a browser.
-End a scope key with `/` to keep it on a directory boundary. Resolution
+An `http(s)` scope key is spelled the way registry keys are (see
+[Registry canonicalization](#registry-canonicalization)) when the map is
+installed, ending in `/` exactly when it is written so. End a scope key with
+`/` to keep it on a directory boundary. Resolution
 consults the most specific matching scope first (longest prefix wins), then
 progressively less specific ones, then `imports` — so a scope can override a
 global mapping for one subtree and fall through to it everywhere else. The
 synchronous resolver, the graph walk, and `import()` all resolve through the
-same cascade.
+same cascade. The map rewrites only the specifiers a module imports, never the
+importing module's own URL.
 
 The whole map is parsed and validated before any of it is installed: a
 rejected map throws a `TypeError` out of `configureLoader` and the previously
@@ -347,11 +714,16 @@ Inside either section — labelled `imports` or `scope '<scope>'`:
 | empty specifier key | `<section>: a specifier key must not be empty` |
 | non-string target | `<section>: the target for '<specifier>' must be a string` |
 | empty target | `<section>: the target for '<specifier>' must not be empty` |
+| target containing U+0000 | `<section>: the target for '<specifier>' must not contain U+0000` |
 | trailing-slash key, non-trailing-slash target | `<section>: the target for '<specifier>' must end with '/' because the specifier key does` |
 
 #### Registry canonicalization
 
-The registry keys modules by a canonical URL. The mechanism — fragment strip,
+The registry keys modules by a canonical URL. Before the vocabulary applies,
+an absolute http(s) URL is spelled by the WHATWG URL parser with its authority
+as written, whichever way it arrives — a specifier from any importer, an
+import-map target, or `invalidateModules` — so `HTTP://host/a/../x.js` and
+`http:/host/x.js` key as `http://host/x.js`. The mechanism — fragment strip,
 cache-buster param drop, param sort — is the runtime's; the *vocabulary* is
 server policy, supplied here:
 
@@ -399,6 +771,380 @@ workers for the change to reach them.** A worker started after the
 `configureLoader` call resolves through the new vocabulary; a live worker
 never observes a later reconfiguration.
 
+### `ns:worker_threads`
+
+The runtime's own `Worker`, reachable by specifier; the `node:worker_threads`
+shim adapts it. **Experimental, iOS-only** until the Android runtime ships it.
+
+| export | description |
+|---|---|
+| `Worker` | The runtime's `Worker` constructor: the very function the global of that name was created with, so `require("ns:worker_threads").Worker === globalThis.Worker` unless the app has reassigned the global. Its constructor options — `ios.priority` and Node's `resourceLimits` — are described in [worker-threads.md](worker-threads.md#worker-options). |
+
+```js
+import { Worker } from "ns:worker_threads";
+
+const worker = new Worker("./heavy.js", {
+  ios: { priority: "utility" },
+  resourceLimits: { maxOldGenerationSizeMb: 64 },
+});
+```
+
+The module exists so that typed code can name the runtime's constructor and
+its options without depending on what `globalThis.Worker` resolves to in the
+program's type environment. `types/ns-worker-threads.d.ts` declares the module and,
+at script level, merges the two options into the global `WorkerOptions` and
+declares the global `Worker` the way `@types/node` declares its own globals:
+a program with a DOM lib keeps the lib's declaration, so
+`new Worker(path, { ios })` type-checks either way without a conflicting
+redeclaration.
+
+### `ns:url`
+
+The runtime's own `URL` and `URLSearchParams`, reachable by specifier, and the
+converters between `file:` URLs and paths. The surface is the same as
+`node:url`'s, which is a re-export shim over this module. **Experimental,
+iOS-only** until the Android runtime ships it.
+
+| export | description |
+|---|---|
+| `URL` | The runtime's `URL` constructor: the very function the global of that name was created with, so `require("ns:url").URL === globalThis.URL` unless the app has reassigned the global. |
+| `URLSearchParams` | The runtime's `URLSearchParams` constructor, with the same identity guarantee. |
+| `fileURLToPath(url)` | Converts a `file:` or `app:` URL — a string or a URL-like object with a string `href` — to a path. |
+| `pathToFileURL(path)` | Converts an absolute path to a `file:` URL, returned as an instance of this module's `URL`. |
+
+`URLPattern` remains a global only for now; it has no `node:url` counterpart,
+and nothing in the module needs it.
+
+The converters parse through `URL`, so `file://localhost/x` is accepted (the
+URL spec folds a `localhost` authority to none) while any other host throws,
+and the query and fragment are never part of the path. `fileURLToPath`
+rejects any other scheme and rejects `%2F` in the path rather than
+decoding a separator into it. An `app:` URL (`app:///<path below the app
+root>`, the runtime's name for an app file, also taken by `import`,
+`require` and `new Worker`) converts to the file's real path in every origin
+mode, so the result works with file APIs; Node accepts only `file:`. A
+`file:` URL in the runtime's own spelling of an app file (the `/app` virtual
+root, so iOS's default `import.meta.url`) gives the real path the same way,
+and every result is the canonical path `require.resolve` gives. Its host
+must be empty or `localhost` too: `app://images/x.png` names no file, where
+`app:///images/x.png` does. A trailing `/` is kept, as for `file:`. `pathToFileURL` requires an **absolute** path:
+Node resolves a relative one against the process working directory, and there
+is no such thing here.
+
+```js
+import { URL, fileURLToPath, pathToFileURL } from "ns:url";
+
+fileURLToPath("file:///data/src/main.js"); // "/data/src/main.js"
+fileURLToPath("file://localhost/data/a.js"); // "/data/a.js"
+fileURLToPath("file:///data/a.js?v=2#frag"); // "/data/a.js"
+fileURLToPath("app:///images/logo.png"); // "<app root>/images/logo.png"
+fileURLToPath("file:///app/images/logo.png"); // the same file
+
+pathToFileURL("/app/my file.js").href; // "file:///app/my%20file.js"
+new URL("./b.js", pathToFileURL("/app/a.js")).pathname; // "/app/b.js"
+```
+
+The converters' `TypeError` messages are Node's:
+
+| condition | message |
+|---|---|
+| argument is neither a string nor a URL-like object, or is unparseable | `The "path" argument must be of type string or an instance of URL.` |
+| a scheme other than `file:` and `app:` | `The URL must be of scheme file` |
+| an `app:` URL with an opaque path (`app:x.png`) | `File URL path must be absolute` |
+| a host other than `localhost` or empty | `File URL host must be "localhost" or empty` |
+| `%2F` in the path | `File URL path must not include encoded / characters` |
+| `pathToFileURL` given a non-string | `The "path" argument must be of type string.` |
+| `pathToFileURL` given a relative path | `The "path" argument must be an absolute path.` |
+
+The module exists so that typed code can name the runtime's URL classes
+without depending on what `globalThis.URL` resolves to in the program's type
+environment. `types/ns-url.d.ts` declares the module and, at script level,
+declares the global `URL` and `URLSearchParams` the way `@types/node` declares
+its own globals: a program with a DOM lib keeps the lib's declarations, and a
+program without one gets the module's constructors as the globals.
+
+### `ns:interop`
+
+Native memory and C values — the part of interop that is not tied to one
+platform's object model.
+
+Every runtime provides `ns:interop`, exporting the members it supports. The
+table below is the iOS set. The Android runtime exports none of them today
+(its Java helpers are in `ns:interop/android`).
+
+| export | description |
+|---|---|
+| `Pointer` | The `void*` wrapper constructor. `new Pointer(address)` takes a number or a BigInt; pointers are interned per address. |
+| `Reference` | A typed slot in native memory: `new Reference(value)`, `new Reference(type, value)`, or `new Reference(type, pointer)` for a view of existing memory. |
+| `FunctionReference` | Wraps a JS function so it can be passed as a C function pointer. |
+| `sizeof(type)` | Size in bytes of a type, or of the native value behind an instance. |
+| `alloc(size)` | Zeroed memory, returned as a pointer that frees it when collected. |
+| `free(pointer)` | Frees memory a pointer does not own. |
+| `handleof(instance)` | A `Pointer` to the native counterpart of a wrapper, struct, reference, block, function or ArrayBuffer view. |
+| `stringFromCString(pointer[, length])` | Decodes UTF-8 from a C string. |
+| `types` | Frozen object of the C primitive types: `void`, `bool`, `int8`, `uint8`, `int16`, `uint16`, `int32`, `uint32`, `int64`, `uint64`, `ulong`, `slong`, `float`, `double`. |
+
+```js
+import { Reference, alloc, sizeof, types } from "ns:interop";
+
+const buffer = alloc(sizeof(types.int32));
+const slot = new Reference(types.int32, buffer);
+slot.value = 42;
+```
+
+`types/ns-interop.d.ts` also declares the type-only names `Type<T>`,
+`StructType<T>`, `Unmanaged<T>` and `AdoptedPointer`, so declarations can
+write `import type * as interop from "ns:interop"` and keep referring to
+`interop.Pointer` or `interop.Reference<T>`.
+
+### `ns:interop/ios`
+
+The Apple-only interop helpers and the Objective-C types. **iOS-only**: the
+module exists only on the Apple runtimes. `ns:interop/visionos` and
+`ns:interop/macos` are aliases resolving to the very same module — one exports
+object for `require()`, one module and namespace object for `import` — so code
+can name the platform it targets without the runtime keeping three copies.
+
+| export | description |
+|---|---|
+| `adopt(pointer)` | Makes `pointer` own its memory, freeing it when collected; returns `pointer`. |
+| `bufferFromData(data)` | An `ArrayBuffer` over an `NSData`'s bytes, without copying; the buffer keeps the data alive. |
+| `types` | Frozen object of the Objective-C types: `id`, `class`, `selector`, `protocol`, `unichar`, `noop`. |
+
+`types/ns-interop-ios.d.ts` types `bufferFromData`'s argument as the global
+`NSData` without requiring `@nativescript/types-ios`: it declares an empty
+global `interface NSData`, which merges into that package's class when it is
+in the program and accepts any object otherwise.
+
+### The global `interop`
+
+The global `interop` is a compatibility layer over the three modules above,
+kept so existing code keeps working:
+
+- Every member is the module's own object:
+  `interop.Pointer === require("ns:interop").Pointer`,
+  `interop.adopt === require("ns:interop/ios").adopt`,
+  `interop.escapeException === require("ns:runtime").escapeException`.
+- `interop.types` is one object merging both modules' types, so each of its
+  twenty members is the module's own type object
+  (`interop.types.int32 === require("ns:interop").types.int32`,
+  `interop.types.id === require("ns:interop/ios").types.id`).
+- Unlike the modules it is **not frozen**, and neither is `interop.types`;
+  it remains an ordinary, enumerable, writable property of the global.
+- It carries no member the modules lack.
+
+New code should import from the modules.
+
+*Platform note (iOS):* the global is materialized on its first read, which is
+also what first builds the three modules in a realm that has not required
+them.
+
+### `ns:native`
+
+Native APIs as modules (RFC rfcs#58). **Experimental.**
+
+`ns:native` is the base module, with three exports:
+
+| export | description |
+|---|---|
+| `namespace(specifier)` | The namespace object for `ns:native/<platform>/<namespace>`. |
+| `resolve(specifier)` | The value of `ns:native/<platform>/<namespace>/<Name>`; throws an `Error` naming why when the namespace doesn't export it. |
+| `tryResolve(specifier)` | The same value, or `undefined` when it is absent. |
+
+```js
+const { namespace, resolve, tryResolve } = require("ns:native");
+
+const UIKit = namespace("ns:native/ios/UIKit");
+const view = UIKit.UIView.new();
+
+const Effect = tryResolve("ns:native/ios/UIKit/UIGlassEffect"); // undefined on older systems
+```
+
+#### Specifiers
+
+```
+ns:native/<platform>/<namespace>          a namespace
+ns:native/<platform>/<namespace>/<Name>   a single symbol (resolve() and tryResolve() only)
+ns:native/shared/<library>                a cross-platform library, against this platform's metadata
+```
+
+- On iOS a namespace is a clang module (`Foundation`, `UIKit`, the app's own
+  modules). `ios`, `visionos` and `macos` all name the running target's
+  metadata, so `ns:native/visionos/UIKit` is the same namespace object as
+  `ns:native/ios/UIKit`.
+- Any other platform segment (`android`, `windows`, ...) is well formed: its
+  namespace exists, and every name in it is absent.
+- `ns:native/<platform>` alone, an empty segment, or a symbol specifier passed
+  to `namespace()` or imported is an error: a `TypeError` from the functions,
+  an `Error` from `require()` and `import`.
+
+#### Namespace objects
+
+A namespace object is a lazy, read-only view over the runtime's binding cache:
+
+- One object per namespace and realm. `namespace()`, `require()` of the
+  namespace specifier, and the namespace module's `default` export are all the
+  same object.
+- A member is the very value the global of that name holds:
+  `namespace("ns:native/ios/UIKit").UIView === UIView`, and
+  `resolve("ns:native/ios/UIKit/UIView") === UIView`. Classes, protocols, C
+  functions, structs and enums are bound on first read and kept as
+  non-enumerable, read-only, non-configurable own properties; a native
+  variable (`extern` constant) is read again on every access, as the global
+  is.
+- A namespace exports what its module declares plus everything the modules
+  it re-exports declare, transitively, as clang and Swift see it:
+  `ns:native/ios/UIKit` exports `NSString` (UIKit re-exports Foundation) and
+  `ns:native/ios/CoreLocation` exports `CLLocation` (declared in the private
+  `_LocationEssentials`, which CoreLocation re-exports), while
+  `ns:native/ios/Foundation` does not export `UIView`. When several of those
+  modules declare the same name, the namespace's own module wins.
+- A name the namespace doesn't export, one absent from the running app's
+  metadata, and one whose native symbol or class the process lacks all read
+  as `undefined`. So does every name of a namespace the metadata has no module
+  for, and of another platform's namespace.
+- `in` and `hasOwnProperty` report `true` exactly for native names that read
+  as a value. The object enumerates nothing: `Object.keys()` lists no members,
+  touched or not.
+- Its prototype is `Object.prototype`, which can't be replaced. Names it
+  inherits from there (`toString`, `hasOwnProperty`) read as those functions
+  and are `in` the object, but are not own properties.
+- Assigning, defining or deleting a member, touched or not, and assigning or
+  defining an index, fails (a `TypeError` in strict code).
+  `Object.freeze()` and `Object.preventExtensions()` throw a `TypeError`: the
+  object stays extensible so members can bind on first read.
+
+#### As modules
+
+`import UIKit from "ns:native/ios/UIKit"` and `await import(...)` load a
+module whose only export is `default`, the namespace object. Named imports
+from a namespace (`import { UIView } from "ns:native/ios/UIKit"`) are the
+bundler's to lower to `namespace()` reads; the runtime module has no named
+exports, so unlowered code fails to link.
+
+`types/ns-native.d.ts` declares `ns:native` with an empty `NativeModules`
+interface; generated declarations add one entry per namespace, which types
+`namespace()`, `resolve()` and `tryResolve()` for literal specifiers. Those
+functions type `visionos` and `macos` specifiers as their `ios` entry; the
+generated `ns:native/ios/<Module>` declarations have no alias modules.
+
+*Platform note (iOS):* the generator records each module's re-exports in the
+metadata. With metadata from an earlier generator, which has no such record,
+a namespace whose module the metadata knows exports every name, as the global
+object does. A class the metadata lists but the process lacks reads as
+`undefined` here, where the global holds a constructor whose `new` throws.
+
+*Platform note (Android):* a namespace is a JVM package, Java and Kotlin
+declarations alike, and exports the classes and interfaces it declares
+directly: never a subpackage, and never a name containing `$`. A nested type
+is `Outer.Inner` in `resolve()`, as many levels deep as it nests. A Kotlin
+companion is the nested name it has in Kotlin source:
+`resolve(".../KotlinClassWithCompanion.Companion")` is the companion object,
+as `KotlinClassWithCompanion.Companion` is. Only types in the static metadata
+resolve, as for the global package objects; a type the device lacks (one from
+a later API level) reads as `undefined` here, where the global's package
+property throws. Android metadata describes JVM types only, so every name of
+an `ns:native/shared/<library>` namespace is absent.
+
+*Platform note:* `namespace()` and `resolve()` share the lazy binding cache
+with the global objects, so whichever path reaches an entry first creates its
+value, along with the extras the global path installs (on Android, an
+interface's `Symbol.hasInstance` and `org.json.JSONObject.from`). The
+namespace modules are not registry rows: the module resolver serves any
+`ns:native/` specifier from that one family, so they are not listed among the
+rows below.
+
+### `ns:inspector`
+
+Inspector protocol domains implemented in JavaScript, served to every
+connected client (DevTools windows, CDP scripts). **Experimental, iOS-only**
+until the Android runtime ships it.
+
+| export | description |
+|---|---|
+| `registerDomain(name, options?)` | Handles every command `name.*` from every client and returns the domain. Throws a `TypeError` for a name that is not a capitalized identifier or for malformed options, and an `Error` for a domain the runtime implements (`Runtime`, `Debugger`, `Profiler`, `HeapProfiler`, `Console`, `Schema`, `Target`, `IO`, `Tracing`) or, for now, one already registered. |
+| `ProtocolError` | `new ProtocolError(code, message)`: thrown or rejected by a command to answer with that protocol error code. |
+| `monotonicTime()` | Seconds on the monotonic clock trace events use, sub-millisecond (`Network.MonotonicTime`). |
+| `wallTime()` | Seconds since the epoch, fractional (`Network.TimeSinceEpoch`). |
+| `captureStackTrace()` | The caller's stack as a `Runtime.StackTrace` (`Network.Initiator.stack`). |
+
+`options`: the hooks `enabled()`, `disabled()`, `sessionEnabled(session,
+params)`, `sessionDisabled(session)`, `sessionClosed(session)`; `commands`,
+an object of command handlers `(params, session) => result`, called with the
+object as `this` (inherited methods count, so a class instance works, but
+not `Object.prototype`'s members or `constructor`); and
+`alwaysEnabled`, for domains with no `enable` command.
+
+```js
+import { registerDomain } from "ns:inspector";
+
+const network = registerDomain("Network", {
+  sessionEnabled(session) {
+    // replay state to a client that enabled the domain
+  },
+  commands: {
+    async getResponseBody({ requestId }, session) {
+      return { body: await bodyOf(requestId), base64Encoded: false };
+    },
+  },
+});
+
+if (network.enabled) {
+  network.emit("requestWillBeSent", params);
+}
+```
+
+Rules:
+
+- **The runtime owns `enable` and `disable`.** It answers them, keeps which
+  clients enabled the domain, and runs the hooks; handlers never receive them.
+  `enabled` runs for the first client and `disabled` after the last.
+  `domain.emit` reaches the clients that enabled the domain, or every client
+  for an `alwaysEnabled` one.
+- **A client that enabled a domain before it was registered** (or while it
+  was unregistered) is enabled in a microtask once `registerDomain` has
+  returned, so the hooks can use the domain it returned: `enabled` and
+  `sessionEnabled` run then. Until then `domain.enabled` and `emit` do not
+  count that client. `params` may be `undefined` there instead of what the
+  client's `enable` carried.
+- **Commands may be async.** The returned value, or what a returned promise
+  resolves to, answers the command; `undefined` answers `{}`. A throw or
+  rejection answers with an error whose code is the `ProtocolError`'s, or
+  -32000. A reply never reaches another client, and one for a client that
+  left is dropped. A command the handlers do not define goes on to the
+  domain's `__registerDomainDispatcher` handler if there is one, and
+  otherwise to V8, which does not know it.
+- **Per client, messages go out in the order they are sent.** Events a
+  command emits precede its reply, and events `sessionEnabled` emits precede
+  the reply to `enable`, which waits for a promise `sessionEnabled` returns.
+- **Disabling is not leaving.** `sessionClosed` runs once a client leaves,
+  for every client that enabled the domain or sent it a command, after
+  `sessionDisabled` if it had the domain enabled. Cleanup that must happen
+  belongs there.
+- **Commands run while the app is paused.** A command that must work at a
+  breakpoint answers synchronously: promise callbacks, the handler's own
+  included, run only after the resume.
+- **The `session` argument** stands for one client for as long as it is
+  connected: `closed`, `emit(method, params)`, and `wrapObject(value,
+  { objectGroup?, generatePreview? })`, `unwrapObject(objectId)`,
+  `releaseObjectGroup(objectGroup)` and `addInspectedObject(get)` for remote
+  objects. An object id belongs to the client it was made for, so wrapped
+  objects are never broadcast. `addInspectedObject` makes the getter's value
+  `$0` in that client's console. Once the client has left, `emit` does
+  nothing and the object methods throw.
+- **Event params are an object.** `emit` throws a `TypeError` for any other
+  `params` but `undefined`, which sends `{}`.
+- **The runtime sees some commands first.** It answers
+  `Network.loadNetworkResource`, `IO.*`, `Tracing.*` and `Target.*` itself,
+  and they reach no domain. It may also act on other commands natively before
+  passing them on to the domain.
+- **A domain registered with `__registerDomainDispatcher` too** is handled
+  here; the dispatcher keeps the commands `commands` does not define, and
+  never receives `enable` or `disable`.
+- **In release builds and in workers** the module loads, `registerDomain`
+  returns an inert domain (`enabled` is false, `emit` does nothing), and
+  `captureStackTrace` returns `undefined`.
+
 ### `node:` compatibility shims
 
 The same registry serves the `node:` scheme with **compatibility shims** so
@@ -438,40 +1184,99 @@ unmodified where a shim exists:
 | module | exports | notes |
 |---|---|---|
 | `node:util` | `inspect`, `format`, `TextEncoder`, `TextDecoder` | Re-exports `ns:util`'s members unchanged (`nodeUtil.inspect === nsUtil.inspect`) from a **distinct, separately frozen module object**. `TextEncoder`/`TextDecoder` are the globals of those names, as they are in Node. Documented as partial. |
-| `node:url` | `fileURLToPath`, `pathToFileURL` | Node-strict converters between `file:` URLs and paths. Documented as partial — no `URL`/`URLSearchParams` re-exports (both are globals), no legacy `url.parse`/`format`/`resolve`. |
-| `node:module` | `createRequire` | Re-exports `ns:module`'s `createRequire` unchanged from a **distinct, separately frozen module object**. `createPumpingRequire` is deliberately absent: it has no Node counterpart, so code written against this shim keeps running on Node. `require.resolve`/`.cache`/`.main` are not implemented, and neither is any other `node:module` member (`Module`, `builtinModules`, `isBuiltin`, `register`, `syncBuiltinESMExports`). Documented as partial. |
-| `node:worker_threads` | the messaging and thread surface — see [worker-threads.md](worker-threads.md) | The channel half (`MessagePort`, `MessageChannel`, `BroadcastChannel`, `receiveMessageOnPort`) is the real implementation, the same objects the globals of those names hold; the thread half is a bridge over the runtime's own `Worker`. It has no `ns:` counterpart — the surface tracks Node's, so there is nothing for a standard module to own. The one place it breaks the absent-not-throwing rule below is deliberate: `postMessageToThread` and `moveMessagePortToContext` are present and throw an `Error` naming themselves, because silently missing thread-addressed messaging reads as a delivery bug rather than as an unsupported call. Documented as partial. |
-
-`node:url`'s parsing goes through the URL intrinsic, so `file://localhost/x` is
-accepted (the URL spec folds a `localhost` authority to none) while any other
-host throws, and the query and fragment are never part of the path.
-`fileURLToPath` rejects a non-`file:` scheme and rejects `%2F` in the path
-rather than decoding a separator into it. `pathToFileURL` returns a real `URL`
-and requires an **absolute** path: Node resolves a relative one against the
-process working directory, and there is no such thing here.
-
-```js
-const { fileURLToPath, pathToFileURL } = require("node:url");
-
-fileURLToPath("file:///app/src/main.js"); // "/app/src/main.js"
-fileURLToPath("file://localhost/app/a.js"); // "/app/a.js"
-fileURLToPath("file:///app/a.js?v=2#frag"); // "/app/a.js"
-
-pathToFileURL("/app/my file.js").href; // "file:///app/my%20file.js"
-```
-
-Its `TypeError` messages are Node's:
-
-| condition | message |
-|---|---|
-| argument is neither a string nor a URL-like object, or is unparseable | `The "path" argument must be of type string or an instance of URL.` |
-| non-`file:` scheme | `The URL must be of scheme file` |
-| a host other than `localhost` or empty | `File URL host must be "localhost" or empty` |
-| `%2F` in the path | `File URL path must not include encoded / characters` |
-| `pathToFileURL` given a non-string | `The "path" argument must be of type string.` |
-| `pathToFileURL` given a relative path | `The "path" argument must be an absolute path.` |
+| `node:url` | `URL`, `URLSearchParams`, `fileURLToPath`, `pathToFileURL` | Re-exports all four of [`ns:url`](#nsurl)'s members unchanged (`nodeUrl.fileURLToPath === nsUrl.fileURLToPath`) from a **distinct, separately frozen module object**; the converters' behavior and error messages are specified there. Documented as partial — no legacy `url.parse`/`format`/`resolve`, and no `URLPattern` (Node's `node:url` has none either). |
+| `node:module` | `createRequire` | Re-exports `ns:module`'s `createRequire` unchanged from a **distinct, separately frozen module object**. `createPumpingRequire` is deliberately absent: it has no Node counterpart, so code written against this shim keeps running on Node. `require.resolve` and `require.main` are implemented, `require.cache` is not, and neither is any other `node:module` member (`Module`, `builtinModules`, `isBuiltin`, `register`, `syncBuiltinESMExports`). Documented as partial. |
+| `node:worker_threads` | the messaging and thread surface — see [worker-threads.md](worker-threads.md) | The channel half (`MessagePort`, `MessageChannel`, `BroadcastChannel`, `receiveMessageOnPort`) is the real implementation, the same objects the globals of those names hold; the thread half is a bridge over the `Worker` that `ns:worker_threads` exports. The channel half has no `ns:` counterpart — its surface tracks Node's, so there is nothing for a standard module to own. The one place it breaks the absent-not-throwing rule below is deliberate: `postMessageToThread` and `moveMessagePortToContext` are present and throw an `Error` naming themselves, because silently missing thread-addressed messaging reads as a delivery bug rather than as an unsupported call. Documented as partial. |
 
 ## Loading ES modules
+
+### Specifier resolution
+
+A module loaded over http(s) resolves the specifiers it imports, with `import`
+and `import()` alike, as below. `ns:`/`node:` builtins resolve first, without
+the import map, and the [import map](#import-maps-and-scopes) is consulted
+next; an entry whose target names a builtin (`{ "alias": "node:module" }`)
+loads that builtin, from any importer and either form of import, and a target
+naming a builtin that does not exist fails with the builtin registry's
+`No such built-in module` error. The table covers a specifier the map does not
+match.
+
+| specifier | from an http(s) importer |
+|---|---|
+| `./x`, `../x` | the importer's URL, query kept |
+| `/x` | the importer's origin, query kept |
+| `//host/x` | the importer's scheme, query kept |
+| `http(s)://…` | that URL |
+| `file:///app/x` | the app root, on disk |
+| `~/x` | refused |
+| bare (`pkg`, `pkg/x`) | refused: it needs an import-map entry |
+
+Only `/`, `./` and `../` prefixes are relative: `.x`, `.` and `..` are bare
+specifiers and are refused without an import-map entry. Specifiers follow the
+HTML module-specifier rules: the WHATWG URL parser, the one behind
+`new URL()`, decides whether a specifier is relative, an absolute URL or bare,
+and produces the path, query and fragment, so dot segments and `\` resolve and
+the scheme is lowercased as in a browser. The authority (userinfo, host and
+port) keeps its spelling from the importer's URL, or from the specifier when it
+names one (`//host/x`, `http(s)://…`). A specifier that resolves to an http(s)
+URL therefore names the same module as `new URL(specifier, importerUrl).href`
+whenever that authority is already spelled the way `new URL()` spells it (a
+lowercase host, no default port).
+
+An import-map entry is never refused — it is explicit configuration, so it may
+point an HTTP module at a `~/` path — though a relative or root-relative target
+still resolves against the importer's URL. A specifier with any other URL
+scheme (`data:`, `file:/x`) is never looked up on disk. A refused specifier fails
+before anything is fetched or read from disk, with an `Error` whose message
+names the specifier, the importer and what to use instead;
+`createRequire(<file path>)` is the explicit way for an HTTP module to reach
+CommonJS or ES modules on disk.
+
+From a file module, `import 'pkg?x'` and `import('pkg?x')` both look `pkg?x`
+up in the import map, exactly as written: an entry for `pkg` does not match it,
+while a `pkg/` prefix entry matches `pkg/x.js?v=1`. A query or fragment is
+dropped only when a file path is derived, so `./x.js?v=1` and `./x.js#f` load
+`x.js`.
+
+#### File module identity
+
+As in browsers and Node, the query is part of a file module's identity:
+`./x.js?v=1`, `./x.js?v=2` and `./x.js` are three instances of one file, each
+evaluated once, whether imported statically or with `import()`; an import-map
+target's query counts the same way. `./x.js?` is a fourth: the URL standard
+keeps an empty query distinct from none. The fragment is not part of the
+identity — `./x.js#a` and `./x.js#b` are the `./x.js` instance — matching how
+this loader keys http(s) modules. The query is kept as the URL parser
+serializes it.
+
+Inside such a module, `import.meta.url` carries the query
+(`file:///app/x.js?v=1`) while `import.meta.dirname` does not, and relative
+imports, `createRequire(import.meta.url)`, `new Worker('./w.js')` and
+import-map scopes resolve exactly as for the module without a query. Anything
+that names a file without a specifier — the entry module, a worker's script,
+`require()` of an ES module — loads the instance without a query. The code
+cache is per file, shared by every instance. File modules are not listed by
+`getLoadedModuleUrls()`, with or without a query.
+
+The Android runtime keeps one instance per file for now, whatever the query.
+
+A file named by its whole path rather than a specifier — the entry module, a
+worker's script, `require()` of an ES module — is read at that path even when
+a directory or file name in it contains `?`; that module's relative imports
+and `import.meta.dirname` use its real directory. A specifier, by contrast,
+always reads a `?` as the start of a query.
+
+`import()` resolves its specifier once, by the same rules and against the same
+importer as a static import from the module that calls it, so the import map is
+applied once: an entry's target is never looked up in the map again, and a
+`./x` or `../x` that names no file is reported as written
+(`Cannot find module './x' (tried <path>)`), as a static import reports it.
+
+`import()` of a `blob:` URL loads from the blob store, from any importer. The
+store is looked up the way the File API resolves a blob URL: without the
+fragment and with the query, so `blobUrl + '#f'` loads the blob and
+`blobUrl + '?x'` rejects with `Blob not found`. A static import of a `blob:`
+URL does not resolve.
 
 ### The `require()` specifier
 
@@ -487,6 +1292,58 @@ The "id" argument must be of type string. Received <what>
 `<what>` follows Node's `determineSpecificType`: `undefined`, `null`,
 `type number (42)`, `an instance of Object`, `function foo`, and so on.
 
+### `require()` resolution
+
+`require()` is the runtime-common core's, the same on iOS and Android. A
+string specifier is handled in this order:
+
+1. `ns:` and `node:` names are builtins: the module's exports object.
+2. A bare name a Node-API addon registered is that addon (see
+   [Node-API](node-api.md)).
+3. An `http(s)` URL throws `NativeScript: require() of URL module is not
+   supported: <id>. Use dynamic import() instead.`
+4. Anything else is resolved to a file with Node's CommonJS algorithm:
+   - `./`, `../`, `.` and `..` join the requiring module's directory; `~/x`,
+     `~x` and `~` name the app root, and `..` never climbs above it; `/x` is a
+     device path.
+   - A package name is looked up in `node_modules` in the requiring module's
+     directory and each of its parents, nearest first, up to the app root's
+     own `node_modules`; then in `app/tns_modules` and
+     `app/tns_modules/tns-core-modules`.
+   - A candidate `X` is tried as a file (`X`, `X.js`, `X.mjs`, `X.json`),
+     then as a directory: its `package.json` `main` (as a file, then as a
+     directory's `index.*`), then `X/index.js`, `X/index.mjs`,
+     `X/index.json`. A specifier ending in `/`, `.` or `..` names a
+     directory only, so `require("./")` is the requiring directory's
+     package. Paths are lexical: `require()` and `import` name a file by the
+     same canonical path, and a file is evaluated once whichever loads it
+     first.
+
+The format follows the extension: `.json` is JSON (any JSON value,
+primitives included; a parse error is the `SyntaxError` `<path>: <message>`),
+`.mjs` is an ES module, and everything else is CommonJS, `.cjs` included. A
+`.js` file with ES module syntax loads as an ES module.
+
+A CommonJS module runs as a function of `exports`, `require`, `module`,
+`__filename` and `__dirname`, with a fresh empty object as `this`. The app's
+`bundle.js` is an ordinary CommonJS module. The module object has `id`,
+`path`, `exports`, `filename`, `loaded`, `paths` and `require`; `id` is the
+canonical path, except `"."` for the main entry. A module that throws leaves
+the require cache, so the next `require()` runs it again; the throw reaches
+the caller as it was thrown.
+
+Nothing found throws an `Error` `Cannot find module '<specifier>' (tried
+<last candidate>)` with `code` `MODULE_NOT_FOUND`; an unreadable
+`package.json` on the way throws `Unable to locate main entry in
+<package.json>: <why>` with `code` `ERR_INVALID_PACKAGE_CONFIG`.
+
+`require.resolve(request)` returns the path `require()` would load (or a
+builtin's name) and throws what it would throw; each of `options.paths` is a
+directory to resolve from instead. `require.resolve.paths(request)` returns
+the directories a package name is looked up in (`null` for a builtin).
+`require.main` is the CommonJS main entry's module object, undefined when
+the main entry is an ES module.
+
 ### `require()` of an ES module
 
 `require()` of an ES module works, under Node's `require(esm)` rule: the graph
@@ -498,9 +1355,7 @@ require() cannot load ES module '<canonical path>': the module graph contains to
 ```
 
 The refusal never evicts the module: the graph stays instantiated, so the very
-same module still loads through `import()`. The text above is wrapped in
-`require()`'s usual context block, so match it with `toContain`-style
-substring checks rather than full-string equality.
+same module still loads through `import()`.
 
 ### What `require()` of an ES module returns
 
@@ -546,7 +1401,7 @@ ignored.
 
 | option | values | default | meaning |
 |---|---|---|---|
-| `deadlineSeconds` | positive finite number | `60` | how long the graph gets to settle in-pump. Governs the **evaluation-settle phase only** — the graph walk's fetch deadline is separate and unaffected. |
+| `deadlineSeconds` | positive finite number | `60` | how long the graph gets in-pump: one deadline covers an http(s) graph walk and the settle together. |
 | `onTimeout` | `"throw"` \| `"return-pending"` | `"throw"` | what an expired deadline means. `"return-pending"` hands back a namespace whose evaluation is still in flight. |
 | `pumpRunLoop` | boolean | `false` | also give the platform runloop a slice per pump iteration, for graphs whose progress depends on native transports rather than engine tasks. |
 
@@ -638,6 +1493,97 @@ treats it as a network error for a module script rather than as an empty
 module. The `<essence>` in the foreign-MIME message is the normalized essence,
 not the raw header.
 
+### HTTP caching
+
+The loader fetches modules through an HTTP cache the way a browser fetches
+module scripts: the request carries no cache directives of its own, and the
+**response** headers decide what is reused. Connections are persistent.
+
+- A dev server must send `Cache-Control: no-cache` (ideally with an `ETag` or
+  `Last-Modified` validator, so an unchanged module costs a `304`) or
+  `Cache-Control: no-store` for source modules. Either one guarantees that a
+  module re-requested after `invalidateModules` reflects what the server
+  serves now.
+- Content-addressed URLs (a hash in the path or query) may be served with a
+  long `max-age` and `immutable`; they are then reused without a request,
+  across app restarts too.
+- A response with no `Cache-Control` and no `Expires` but with a
+  `Last-Modified` header is heuristically cacheable. It **can** be served
+  stale, including after an app restart. That is standard HTTP behavior, not
+  a loader bug: send explicit cache headers instead.
+
+`invalidateModules` and `volatilePatterns` act on the module registry only.
+The request they cause is an ordinary one and, while the cache is on, is
+answered from the HTTP cache whenever the server's headers allow it.
+
+The cache is kept per origin (scheme, host and port), is shared by every
+isolate in the process, and serves every HTTP module fetch, the synchronous
+fallback included. It is separate from the cache the app's own networking
+uses, which the loader never touches.
+
+#### Turning the cache off and clearing it
+
+The cache is **on** unless one of these turns it off:
+
+| control | effect |
+|---|---|
+| `setHttpCacheEnabled(false)` from `ns:module` | off until `setHttpCacheEnabled(true)` |
+| launch argument `--nativescript-no-module-cache` | starts off |
+| app config `"moduleHttpCache": false` (top level, next to `security`) | starts off |
+| a DevTools frontend sends `Network.setCacheDisabled` with `cacheDisabled: true` | off until that frontend sends `cacheDisabled: false` or disconnects; with several frontends connected, off while any of them has it disabled, whatever `setHttpCacheEnabled` says |
+
+The launch argument and the app config are read once per process, before the
+first module fetch, and `setHttpCacheEnabled` overrides them either way. They
+apply to Debug and Release builds alike.
+
+While the cache is off nothing is read from it and nothing is written to it
+(the Fetch `no-store` cache mode), and every request carries
+`Cache-Control: no-cache` and `Pragma: no-cache`. The switch decides each
+fetch when it is issued; a fetch already in flight finishes as it started.
+Turning the cache back on reuses whatever it held before.
+
+These clear it:
+
+| control | clears |
+|---|---|
+| `clearHttpCache()` from `ns:module` | every origin |
+| launch argument `--nativescript-clear-module-cache` | every origin, before the first fetch |
+| DevTools `Network.clearBrowserCache` | every origin |
+| a module response with `Clear-Site-Data` listing `"cache"` or `"*"` | the origin of the response's URL |
+
+A clear applies to the next fetch and to later launches, including when the
+app is killed right after it, and works the same whether the cache is on or
+off.
+
+`Clear-Site-Data` is honoured on every module response the loader receives,
+from the graph walk and the synchronous fallback alike, and the cache is
+cleared before that response is handed on, so nothing requested afterwards
+comes from the old cache. Unlike browsers, which honour the header only from
+secure origins, the loader honours it over plain `http:` too: dev servers
+usually serve `http:` on the local network. The value is a comma-separated
+list of quoted strings; directives other than `"cache"` and `"*"` are
+ignored. The response that carries the header is never kept in the cache (if
+it was stored, the cache it was stored in is the one cleared), so it clears
+once per time it is actually fetched, not on every later import. A `304` that
+carries the header counts too: on the iOS 26.3 simulator, a revalidation
+answered by such a `304` cleared the origin's cache.
+
+Limitation: a module reached through a redirect from another origin is cached
+with the origin the import requested, not the one that served it. A
+`Clear-Site-Data` from the serving origin does not remove it;
+`clearHttpCache()`, `--nativescript-clear-module-cache` and
+`Network.clearBrowserCache` do.
+
+The two DevTools commands take effect as soon as they arrive, also while the
+app is paused in the debugger, and from a worker's session as well as the
+main one. On the main session they then still reach a `Network` domain
+handler the app registered (`@nativescript/core` registers one, and can clear
+its own state there), and that handler's reply is the one the frontend gets;
+without such a handler the runtime replies `{}`. A worker session's reply is
+always the runtime's `{}`. A `Network.clearBrowserCache` that could not remove
+the cache from disk is answered by the runtime with error `-32000`, on any
+session, and does not reach the handler.
+
 ### App entries and bootstraps
 
 An app's entry can be either CommonJS or an ES module, and the choice decides
@@ -650,23 +1596,22 @@ be installed ahead of the imports that need it.
 
 **An ES module main entry is supported directly**, top-level await included.
 When the app's `main` resolves to an ES module, the entry is evaluated as a
-module rather than `require()`d, so `import`/`export` are legal there. A local
-entry is given a **short, non-throwing yield**: one brief in-place window in
-which the graph may settle, after which evaluation simply continues on the real
-event loop. Only nestable tasks can run while the entry's frames are on the
-stack, so a top-level await parked on anything else could never settle in
-place; returning instead of throwing is the Node shape. Should the entry's
-evaluation promise still be pending when the yield ends, a **boot backstop**
-holds the process until it settles, **bounded at twice the module deadline**.
+module rather than `require()`d, so `import`/`export` are legal there. Boot
+then **holds the thread**, running the event loop (timers included), until the
+entry's evaluation has settled and no module graph load the entry started is
+still running — an `import()` nobody awaited is not dropped — bounded at the
+module deadline, which covers loading the entry (an http(s) graph walk
+included) and the hold together. A CommonJS main entry gets the same hold
+after it has run.
 
 Three outcomes are fatal, in every build: the entry's evaluation **rejects**,
-the backstop's bound expires with it **still pending**, or execution starts
+the deadline passes with it **still pending**, or execution starts
 **terminating**. Termination outranks the other two — an entry that settles in
 the same slice a terminate lands still reports the terminating fatal, because
 carrying on would run app code on an isolate the engine has been told to stop.
-Each evicts the entry from the module registry before failing — a
-half-evaluated entry must not be reachable by a later import — and then throws
-rather than returning into an app whose entry never ran.
+An entry that failed is evicted from the module registry — a half-evaluated
+entry must not be reachable by a later import — and boot fails rather than
+returning into an app whose entry never ran.
 
 The trade-off: an ES module entry's own **static** imports resolve *before* its
 body runs, so anything that needs `configureLoader` to have run must be reached
@@ -718,11 +1663,13 @@ Two warnings on that bootstrap, both load-bearing:
 Pick whichever fits the app: the ESM entry is simpler and needs no bootstrap
 file, the CommonJS bootstrap buys unconstrained ordering.
 
-*Platform note (iOS):* an entry whose top-level code reaches
-`UIApplicationMain` before its first `await` needs none of this — evaluation
-never returns, so no deadline ever arms and the app's own runloop services
-whatever is still in flight. The boot backstop only runs when the entry has
-*not* reached `UIApplicationMain`.
+*Platform note (iOS):* the hold ends as soon as the entry has called
+`UIApplicationMain`, which starts once boot returns; the app's own runloop
+then services whatever is still in flight. An entry evaluation still pending
+at that point stays fatal if it later rejects: the process terminates with
+`Fatal: the main module failed to run: Module evaluation promise rejected
+after UIApplicationMain started: …`, in every build and whatever the
+`uncaughtErrorPolicy`. Android holds until the entry settles.
 
 ## The internal require
 
@@ -742,6 +1689,9 @@ shims are built on, so it is normative: both runtimes provide it.
 ## Adding a builtin module
 
 - The name is a short, lowercase identifier (`ns:util`, `ns:timers`, ...).
+  A platform-specific counterpart of a cross-platform module takes the
+  platform as a sub-path (`ns:interop/ios`), and aliases of one platform
+  family resolve to the same registry row.
 - One module, one source file, one registry entry — including shims.
 - New modules and new exports require this document to be updated first and
   an implementation on both runtimes before a stable release; a module may
@@ -755,18 +1705,22 @@ resolvers read the same table differently:
 - The **`ns:`/`node:` resolver** — the app-facing one, behind `require()`,
   `import` and `import()` — serves only rows *not* marked internal-only. An
   internal-only specifier fails exactly as a name absent from the table does.
-  Seven rows are public today: `ns:module`, `ns:runtime`, `ns:util`,
-  `node:module`, `node:url`, `node:util`, `node:worker_threads`.
+  Thirteen rows are public today: `ns:inspector`, `ns:interop`, `ns:interop/ios`, `ns:module`,
+  `ns:native`, `ns:runtime`, `ns:url`, `ns:util`, `ns:worker_threads`, `node:module`,
+  `node:url`, `node:util`, `node:worker_threads`. `ns:interop/visionos` and
+  `ns:interop/macos` are aliases, canonicalized to `ns:interop/ios` before any
+  lookup, so they have no row of their own.
 - The **internal require** builtins receive (previous section) is the only
-  thing that can name an internal-only row. Five rows are marked that way:
+  thing that can name an internal-only row. Six rows are marked that way:
   `internal/broadcast-channel`, `internal/dom-exception`, `internal/events`,
-  `internal/message-channel`, `internal/message-event`. Their exports carry
-  capabilities app code must not hold — listener-accounting hook keys, the
-  error-reporter setter, base classes that must be the runtime's own rather
-  than whatever a global currently names.
+  `internal/message-channel`, `internal/message-event`,
+  `internal/worker-events`. Their exports carry capabilities app code must not
+  hold — listener-accounting hook keys, the error-reporter setter, the key a
+  worker's rebuilt error travels under, base classes that must be the
+  runtime's own rather than whatever a global currently names.
 - Builtins with **no row at all** (the intrinsics snapshot, the require
-  factory, the console formatter) are invoked straight from their native call
-  sites. There is no specifier that could reach them and nothing to mark.
+  factory, the console formatter, the global `interop` compat layer) are
+  invoked straight from their native call sites. There is no specifier that could reach them and nothing to mark.
 
 So a builtin is unreachable from app code unless a registry row says
 otherwise, and exposing one means editing that row's tier — which is also the
@@ -791,14 +1745,39 @@ module whose exports are populated from the same per-realm exports object. The
 internal require is a fixed parameter of the builtin function wrapper
 (`exports`, `require`, `module`, `binding`, `primordials`).
 
-A local entry counts as an ES module when its path ends in `.mjs`. The module
-deadline is a single constant (60 seconds) shared by the entry's settle window,
-the pumped graph walk, and — doubled, at 120 seconds — the boot backstop in
-`NativeScript.mm`, so the waits stay ordered: transport timeouts < module
-deadline < boot backstop. The local entry's short yield is one second with
-`return-pending` behavior and no runloop slicing; an HTTP entry instead gets the
-full deadline, throws on expiry, and does slice the runloop, because the tooling
+A local entry counts as an ES module when its path ends in `.mjs`, or when it
+is a `.js` file with ES module syntax. The module
+deadline is a single constant (60 seconds) shared by the main entry's load and
+boot hold, a pumping require, an HTTP worker or tooling entry and the pumped
+graph walk; each of these takes one deadline for its walk and its settle
+together, and transport timeouts stay below it. A local worker or tooling entry is not
+pumped: its evaluation promise comes back at once and the worker's own loop
+settles it. An HTTP one is waited for, throwing on expiry, because the tooling
 driving it needs the rejection reason synchronously.
+
+Module fetches use ephemeral `NSURLSession`s (no persistent cookies or
+credentials). With the cache on, each origin has an on-disk `NSURLCache` of
+its own (8 MB memory, 256 MB disk) in
+`Library/Caches/ns-module-http-cache/origins/<origin>/<generation>` (on a Mac
+Catalyst app outside the App Sandbox, under `Library/Caches/<bundle id>/`), shared by
+two sessions configured alike: one for the graph walk and one, created on
+first use, for the synchronous fallback, so a blocking fallback fetch never
+waits for a connection held by the walk. Opening
+an origin's cache stamps its directory's modification date, and each launch
+keeps the 8 most recently opened origin directories and discards the rest
+before the first fetch, since every new dev-server address or port is a new
+origin. With the cache off, each path uses a session whose `URLCache` is
+`nil`, and requests use `NSURLRequestReloadIgnoringLocalCacheData`. The
+loader never reads, replaces or resizes the app's shared `NSURLCache`.
+Requests otherwise use the default protocol cache policy. A clear moves the
+origin's directory aside (into `ns-module-http-cache/trash`, emptied in the
+background) and the next fetch opens new sessions on the next generation:
+`removeAllCachedResponses` is not used because a process killed right after
+it still found the entries at its next launch. `Clear-Site-Data` drops the
+partition of the response URL's origin and, when a redirect crossed origins,
+also the partition the response was fetched through, which is where the
+carrier was stored. The synchronous fallback blocks for at most the request
+timeout plus five seconds per attempt.
 
 Type declarations for the `ns:` modules live in `types/` — one `.d.ts` per
 module, referenced from `types/index.d.ts`. The `node:` shims are deliberately

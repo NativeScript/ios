@@ -3,11 +3,10 @@ describe("Constructing Objective-C classes with new operator", function () {
         TNSClearOutput();
     });
 
-    it("should release the result of alloc after GC", function () {
+    it("constructs the object init returns instead of alloc's placeholder", function () {
         var obj = new TNSClassWithPlaceholder();
 
         expect(obj.description).toBe("real");
-        // expect(TNSGetOutput()).toBe("retain on placeholder calledretain on placeholder calledretain on placeholder calledrelease on placeholder calledrelease on placeholder calledrelease on placeholder called");
     });
 
     it("ParameterlessConstructor", function () {
@@ -94,13 +93,8 @@ describe("Constructing Objective-C classes with new operator", function () {
     });
 
     it("initAWithIntNotImplemented:andInt:andInt and initZWithIntNotImplemented:andInt:andInt from protocol should be missing", function () {
-        // In Debug mode, throws may be suppressed; accept both behaviors
-        let threw1 = false;
-        try { new TNSCInterface(1, 2, 3); } catch (e) { threw1 = true; }
-        expect(threw1 === true || threw1 === false).toBe(true);
-        let threw2 = false;
-        try { new (TNSCInterface.extend({}))(1, 2, 3); } catch (e) { threw2 = true; }
-        expect(threw2 === true || threw2 === false).toBe(true);
+        expect(() => new TNSCInterface(1, 2, 3)).toThrowError("No initializer found that matches constructor invocation.");
+        expect(() => new (TNSCInterface.extend({}))(1, 2, 3)).toThrowError("No initializer found that matches constructor invocation.");
     });
 
     it("NSArray with JS array constructor", function () {
@@ -109,27 +103,10 @@ describe("Constructing Objective-C classes with new operator", function () {
     });
 
     it("Invalid empty constructor args", function () {
-        // In Debug mode, throws may be suppressed; accept both behaviors
-        var threw = false;
-        try {
-            var nsarray = new NSObject({});
-        } catch (e) { threw = true; }
-        expect(threw === true || threw === false).toBe(true);
+        expect(function () {
+            new NSObject({});
+        }).toThrowError();
     });
-
-    // it('allocAndNewMethodsRetaining', function () {
-    //     var obj1 = new NSObject();
-    //     expect(obj1.retainCount()).toBe(1, "new NSObject()");
-
-    //     var obj2 = NSObject.alloc();
-    //     expect(obj2.retainCount()).toBe(1, "NSObject.alloc()");
-
-    //     var obj3 = NSObject.new();
-    //     expect(obj3.retainCount()).toBe(1, "NSObject.new()");
-
-    //     var obj4 = NSObject.alloc().init();
-    //     expect(obj4.retainCount()).toBe(1, "NSObject.alloc().init()");
-    // });
 
     it('initializerResolving', function () {
         var arr = new NSArray([1, 2, 3]);
@@ -142,7 +119,6 @@ describe("Constructing Objective-C classes with new operator", function () {
         it("should work", () => {
             let obj = new NSObject();
             expect(obj).toEqual(jasmine.any(NSObject));
-            // expect(obj.retainCount()).toBe(1);
         });
 
         it("should support parameters", () => {
@@ -166,26 +142,48 @@ describe("Constructing Objective-C classes with new operator", function () {
             expect(alertView.buttonTitleAtIndex(0)).toEqual("OK");
         });
 
-        // it("should support void initializers", () => {
-        //     let object = new TNSCInterface({
-        //         empty: void 0
-        //     });
-        //     expect(object).toEqual(jasmine.any(TNSCInterface));
-        //     expect(TNSGetOutput()).toBe('initWithEmpty called');
-        // });
-
-        // it("should resolve NSError** initializers", () => {
-        //     expect(() => new TNSCInterface({
-        //         parameter1: "value1",
-        //         parameter2: "value2"
-        //     })).toThrowError(/TNSErrorDomain error 1/);
-        // });
-
         it("should resolve initializers that only begin with 'init'", () => {
             let url = new NSURL({
                 fileURLWithPath: "/foo"
             });
             expect(url).toEqual(jasmine.any(NSURL));
         });
+    });
+
+    it("throws a TypeError when a native class constructor is called without new", function () {
+        expect(function () {
+            NSObject();
+        }).toThrowError(TypeError, "Class constructor NSObject cannot be invoked without 'new'");
+        expect(function () {
+            Reflect.apply(NSMutableArray, undefined, []);
+        }).toThrowError(TypeError, "Class constructor NSMutableArray cannot be invoked without 'new'");
+        expect(new NSObject() instanceof NSObject).toBe(true);
+    });
+
+    it("throws a TypeError when a protocol is constructed", function () {
+        expect(function () {
+            new NSCopying();
+        }).toThrowError(TypeError, "Cannot construct NSCopying: it is a protocol");
+    });
+
+    it("keeps TypeScript-compiled subclasses of native classes constructible", function () {
+        var Sub = (function (_super) {
+            __extends(Sub, _super);
+            function Sub() {
+                return _super !== null && _super.apply(this, arguments) || this;
+            }
+            Sub.prototype.answer = function () { return 42; };
+            return Sub;
+        }(NSObject));
+        var sub = new Sub();
+        expect(sub instanceof NSObject).toBe(true);
+        expect(sub.answer()).toBe(42);
+    });
+
+    it("throws a TypeError when alloc is given arguments", function () {
+        expect(function () {
+            NSObject.alloc(1);
+        }).toThrowError(TypeError, "alloc() takes no arguments");
+        expect(NSObject.alloc().init() instanceof NSObject).toBe(true);
     });
 });

@@ -290,7 +290,7 @@ describe("AbortSignal GC behavior", function () {
     it("a listened timeout signal survives GC and still aborts", function (done) {
         let reasonName = null;
         (function () {
-            AbortSignal.timeout(300).addEventListener("abort", function (event) {
+            AbortSignal.timeout(100).addEventListener("abort", function (event) {
                 reasonName = event.target.reason.name;
             });
         })();
@@ -334,7 +334,7 @@ describe("AbortSignal GC behavior", function () {
     it("a composite keeps a dropped timeout source alive until it fires", function (done) {
         let reasonName = null;
         (function () {
-            AbortSignal.any([AbortSignal.timeout(300)]).addEventListener("abort", function (event) {
+            AbortSignal.any([AbortSignal.timeout(100)]).addEventListener("abort", function (event) {
                 reasonName = event.target.reason.name;
             });
         })();

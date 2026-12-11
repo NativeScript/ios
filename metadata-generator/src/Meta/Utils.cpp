@@ -1,5 +1,8 @@
 #include "Utils.h"
 
+#include <algorithm>
+#include <set>
+
 #include "TypeEntities.h"
 
 namespace Meta {
@@ -197,5 +200,37 @@ void Utils::getAllLinkLibraries(
            module->submodules().begin();
        it != module->submodules().end(); ++it)
     getAllLinkLibraries(*it, result);
+}
+
+static void collectExportedModules(
+    const clang::Module* module,
+    llvm::SmallVectorImpl<clang::Module*>& result) {
+  module->getExportedModules(result);
+  for (const clang::Module* submodule : module->submodules()) {
+    collectExportedModules(submodule, result);
+  }
+}
+
+std::vector<std::string> Utils::getReexportedTopLevelModules(
+    clang::Module* module) {
+  const clang::Module* root = module->getTopLevelModule();
+  std::set<const clang::Module*> visited{root};
+  std::vector<const clang::Module*> pending{root};
+  std::vector<std::string> result;
+  while (!pending.empty()) {
+    const clang::Module* current = pending.back();
+    pending.pop_back();
+    llvm::SmallVector<clang::Module*, 16> exported;
+    collectExportedModules(current, exported);
+    for (clang::Module* exportedModule : exported) {
+      const clang::Module* top = exportedModule->getTopLevelModule();
+      if (visited.insert(top).second) {
+        pending.push_back(top);
+        result.push_back(top->getFullModuleName());
+      }
+    }
+  }
+  std::sort(result.begin(), result.end());
+  return result;
 }
 }  // namespace Meta

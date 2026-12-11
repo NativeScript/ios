@@ -55,9 +55,20 @@ static std::mutex& PolicyThrowMutex() {
   static std::mutex* mutex = new std::mutex();
   return *mutex;
 }
-static std::unordered_map<v8::Isolate*, NSException * __strong>& PendingPolicyThrows() {
-  static auto* map = new std::unordered_map<v8::Isolate*, NSException * __strong>();
+// Built without ARC: the registry owns a reference to every exception it holds.
+static std::unordered_map<v8::Isolate*, NSException*>& PendingPolicyThrows() {
+  static auto* map = new std::unordered_map<v8::Isolate*, NSException*>();
   return *map;
+}
+
+static NSArray<UIWindow*>* AllSceneWindows() {
+  NSMutableArray<UIWindow*>* windows = [NSMutableArray array];
+  for (UIScene* scene in [UIApplication sharedApplication].connectedScenes) {
+    if ([scene isKindOfClass:[UIWindowScene class]]) {
+      [windows addObjectsFromArray:((UIWindowScene*)scene).windows];
+    }
+  }
+  return windows;
 }
 
 }  // namespace
@@ -85,8 +96,18 @@ NativeScriptException::NativeScriptException(const std::string& message) {
 
 NativeScriptException::NativeScriptException(Isolate* isolate, TryCatch& tc,
                                              const std::string& message) {
+  // A caught termination has no exception value, message or stack to read:
+  // V8 hands back a sentinel, and formatting it would run JS on an isolate
+  // that must not run any.
+  if (tc.HasTerminated()) {
+    this->javascriptException_ = nullptr;
+    this->message_ = message;
+    this->name_ = "NativeScriptException";
+    return;
+  }
   Local<Value> error = tc.Exception();
   this->javascriptException_ = new Persistent<Value>(isolate, tc.Exception());
+  this->isolate_ = isolate;
   this->message_ = GetErrorMessage(isolate, error, message);
   this->stackTrace_ = tns::GetSmartStackTrace(isolate, &tc, error);
   this->fullMessage_ = GetFullMessage(isolate, tc, this->message_);
@@ -103,6 +124,7 @@ NativeScriptException::NativeScriptException(Isolate* isolate, const std::string
       ->Set(context, ToV8String(isolate, "name"), ToV8String(isolate, this->name_))
       .FromMaybe(false);
   this->javascriptException_ = new Persistent<Value>(isolate, error);
+  this->isolate_ = isolate;
   this->message_ = GetErrorMessage(isolate, error, message);
   this->stackTrace_ = GetErrorStackTrace(isolate, Exception::GetStackTrace(error));
   this->fullMessage_ =
@@ -111,11 +133,28 @@ NativeScriptException::NativeScriptException(Isolate* isolate, const std::string
 NativeScriptException::NativeScriptException(Isolate* isolate, Local<Value> jsError,
                                              const std::string& message) {
   this->javascriptException_ = new Persistent<Value>(isolate, jsError);
+  this->isolate_ = isolate;
   this->message_ = message;
   this->name_ = "NativeScriptException";
 }
 
-NativeScriptException::~NativeScriptException() { delete this->javascriptException_; }
+NativeScriptException::~NativeScriptException() {
+  if (this->javascriptException_ == nullptr) {
+    return;
+  }
+  // Deleting a Persistent does not release its V8 handle. The exception can
+  // be caught after the Locker that ran the throwing code is gone (event
+  // loop tasks), so the handle is released under one.
+  if (Runtime::IsAlive(this->isolate_)) {
+    if (v8::Locker::IsLocked(this->isolate_)) {
+      this->javascriptException_->Reset();
+    } else {
+      v8::Locker locker(this->isolate_);
+      this->javascriptException_->Reset();
+    }
+  }
+  delete this->javascriptException_;
+}
 
 void NativeScriptException::OnUncaughtError(Local<v8::Message> message, Local<Value> error) {
   @try {
@@ -232,13 +271,19 @@ static void ScheduleDeferredThrow(Isolate* isolate, NSException* e) {
     return;
   }
   // bare entry: runs with no V8 scopes and outside the loop's exception
-  // guard, so the NSException unwinds into the runloop frame
-  loop->PostInternalBare([e]() { @throw e; });
+  // guard, so the NSException unwinds into the runloop frame. The task owns a
+  // reference: `e` is usually autoreleased, and the pool drains before it runs.
+  [e retain];
+  if (!loop->PostInternalBare([e]() { @throw [e autorelease]; })) {
+    [e release];
+  }
 }
 
 void NativeScriptException::DepositPendingPolicyThrow(Isolate* isolate, id exception) {
   std::lock_guard<std::mutex> lock(PolicyThrowMutex());
-  PendingPolicyThrows()[isolate] = (NSException*)exception;  // overwrites any prior entry
+  NSException*& slot = PendingPolicyThrows()[isolate];  // overwrites any prior entry
+  [slot release];
+  slot = [(NSException*)exception retain];
 }
 
 id NativeScriptException::ClaimPendingPolicyThrow(Isolate* isolate) {
@@ -249,7 +294,7 @@ id NativeScriptException::ClaimPendingPolicyThrow(Isolate* isolate) {
   }
   NSException* e = it->second;
   PendingPolicyThrows().erase(it);
-  return e;
+  return [e autorelease];
 }
 
 id NativeScriptException::ClaimPendingPolicyThrowIfEqual(Isolate* isolate, id expected) {
@@ -260,12 +305,16 @@ id NativeScriptException::ClaimPendingPolicyThrowIfEqual(Isolate* isolate, id ex
   }
   NSException* e = it->second;
   PendingPolicyThrows().erase(it);
-  return e;
+  return [e autorelease];
 }
 
 void NativeScriptException::OnIsolateTeardown(Isolate* isolate) {
   std::lock_guard<std::mutex> lock(PolicyThrowMutex());
-  PendingPolicyThrows().erase(isolate);
+  auto it = PendingPolicyThrows().find(isolate);
+  if (it != PendingPolicyThrows().end()) {
+    [it->second release];
+    PendingPolicyThrows().erase(it);
+  }
 }
 
 void NativeScriptException::ReportFatalTail(Isolate* isolate, Local<Value> error,
@@ -333,7 +382,7 @@ void NativeScriptException::ReportFatalTail(Isolate* isolate, Local<Value> error
   if (error->IsObject()) {
     auto errObject = error.As<Object>();
     auto fullMessageString = tns::ToV8String(isolate, "fullMessage");
-    if (errObject->HasOwnProperty(context, fullMessageString).ToChecked()) {
+    if (errObject->HasOwnProperty(context, fullMessageString).FromMaybe(false)) {
       // check if we have a "fullMessage" on the error, and log that instead - since it includes
       // more info about the exception.
       v8::Local<v8::Value> fullMessage_;
@@ -444,12 +493,19 @@ void NativeScriptException::ReportFatalTail(Isolate* isolate, Local<Value> error
       if (loop != nullptr) {
         // bare entry: clean, V8-scope-free frame, outside the loop's
         // exception guard
-        loop->PostInternalBare([isolate, fatal]() {
+        // The task holds `fatal` too, so no newer exception can reuse its
+        // address and pass the identity check.
+        [fatal retain];
+        bool posted = loop->PostInternalBare([isolate, fatal]() {
           id e = ClaimPendingPolicyThrowIfEqual(isolate, fatal);
+          [fatal release];
           if (e != nil) {
             @throw e;
           }
         });
+        if (!posted) {
+          [fatal release];
+        }
       }
     } else if (policy != "report") {
       static std::once_flag warnedPolicy;
@@ -570,6 +626,24 @@ static bool GiveWorkerOnErrorAChance(Isolate* isolate, Local<Context> context, L
   return !result.IsEmpty() && result->BooleanValue(isolate);
 }
 
+void PromiseRejectionTracker::DrainIfPending(Isolate* isolate) {
+  auto cache = Caches::Get(isolate);
+  // HasPending is an atomic read: OnReject can run on any thread holding the
+  // v8::Locker, so pending_ itself must only be touched under the lock below.
+  // The event loop runs v8 tasks before Runtime::Init creates the context.
+  if (cache == nullptr || cache->IsTearingDown() || !cache->HasContext() ||
+      cache->PromiseRejections == nullptr || !cache->PromiseRejections->HasPending()) {
+    return;
+  }
+
+  v8::Locker locker(isolate);
+  Isolate::Scope isolate_scope(isolate);
+  HandleScope handle_scope(isolate);
+  Local<Context> context = cache->GetContext();
+  Context::Scope context_scope(context);
+  cache->PromiseRejections->Drain(context);
+}
+
 void PromiseRejectionTracker::Drain(Local<Context> context) {
   if (draining_) {
     return;
@@ -675,7 +749,7 @@ void PromiseRejectionTracker::Drain(Local<Context> context) {
                   }
                   std::string reasonMessage = tns::ToString(isolate_, forwarded);
                   worker->PassUncaughtRejectionToMain(reasonMessage, "Worker script",
-                                                      forwardedStack, 1);
+                                                      forwardedStack, 1, true, forwarded);
                 }
               }
             }
@@ -705,6 +779,14 @@ void PromiseRejectionTracker::Drain(Local<Context> context) {
 }
 
 void NativeScriptException::ReThrowToV8(Isolate* isolate) {
+  // A materialized termination stays pending until the JS frames below
+  // unwind; throwing would replace it with an ordinary error. Only the V8
+  // signal counts here, not the runtime's termination-requested flag: while
+  // the request has not materialized, JS still runs, and an ordinary failure
+  // must still throw or the caller would continue with a bogus result.
+  if (isolate->IsExecutionTerminating()) {
+    return;
+  }
   @try {
     // The Isolate::Scope here is necessary because the Exception::Error method internally relies on
     // the Isolate::GetCurrent method which might return null if we do not use the proper scope
@@ -765,7 +847,7 @@ std::string NativeScriptException::GetErrorMessage(Isolate* isolate, Local<Value
   std::string errMessage;
   bool hasFullErrorMessage = false;
   auto v8FullMessage = tns::ToV8String(isolate, "fullMessage");
-  if (error->IsObject() && error.As<Object>()->Has(context, v8FullMessage).ToChecked()) {
+  if (error->IsObject() && error.As<Object>()->Has(context, v8FullMessage).FromMaybe(false)) {
     hasFullErrorMessage = true;
     Local<Value> errMsgVal;
     bool success = error.As<Object>()->Get(context, v8FullMessage).ToLocal(&errMsgVal);
@@ -1135,42 +1217,25 @@ static void RenderErrorModalUI(v8::Isolate* isolate, const std::string& title,
 
   UpdateDisplayedStackText(stackForModal);
 
-  bool alreadyShowing = isErrorDisplayShowing;
-
-  UIApplication* app = [UIApplication sharedApplication];
-  BOOL hasAnyWindows = NO;
-#if TARGET_OS_VISION
-  if (@available(iOS 13.0, *)) {
-    for (UIScene* scene in app.connectedScenes) {
-      if ([scene isKindOfClass:[UIWindowScene class]]) {
-        UIWindowScene* ws = (UIWindowScene*)scene;
-        if (ws.windows.count > 0) {
-          hasAnyWindows = YES;
-          break;
-        }
-      }
-    }
-  }
-#else
-  hasAnyWindows = app.windows.count > 0;
-#endif
-  if (!alreadyShowing && !hasAnyWindows && app.connectedScenes.count == 0) {
-    Log(@"Note: JavaScript error during boot.");
-    Log(@"================================");
-    Log(@"%s", stackForModal.c_str());
-    Log(@"================================");
-    Log(@"Please fix the error and save the file to auto reload the app.");
-    Log(@"================================");
-    return;
-  }
-
-  if (alreadyShowing) {
-    return;
-  }
-
-  isErrorDisplayShowing = true;
-
+  // UIKit reads and the isErrorDisplayShowing check-and-set must happen on the main thread.
   auto showSynchronously = ^{
+    if (isErrorDisplayShowing) {
+      return;
+    }
+
+    if (AllSceneWindows().count == 0 &&
+        [UIApplication sharedApplication].connectedScenes.count == 0) {
+      Log(@"Note: JavaScript error during boot.");
+      Log(@"================================");
+      Log(@"%s", stackForModal.c_str());
+      Log(@"================================");
+      Log(@"Please fix the error and save the file to auto reload the app.");
+      Log(@"================================");
+      return;
+    }
+
+    isErrorDisplayShowing = true;
+
     @try {
       // Log(@"[ShowErrorModal] On main thread - showing modal synchronously %s", message.c_str());
       ShowErrorModalSynchronously(title, message, stackForModal);
@@ -1198,21 +1263,7 @@ static void ShowErrorModalSynchronously(const std::string& title, const std::str
   UIApplication* sharedApp = [UIApplication sharedApplication];
 
   // If no windows exist, create a foundational window to establish the hierarchy
-  BOOL appHasWindows = NO;
-#if TARGET_OS_VISION
-  if (@available(iOS 13.0, *)) {
-    for (UIScene* scene in sharedApp.connectedScenes) {
-      if ([scene isKindOfClass:[UIWindowScene class]]) {
-        if (((UIWindowScene*)scene).windows.count > 0) {
-          appHasWindows = YES;
-          break;
-        }
-      }
-    }
-  }
-#else
-  appHasWindows = sharedApp.windows.count > 0;
-#endif
+  BOOL appHasWindows = AllSceneWindows().count > 0;
   if (!appHasWindows) {
     // Log(@"🚀 Bootstrap: No app windows exist - creating foundational window hierarchy");
 
@@ -1270,21 +1321,7 @@ static void ShowErrorModalSynchronously(const std::string& title, const std::str
       CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
 
       // Detailed window hierarchy inspection
-      BOOL appHasWindowsAfterBootstrap = NO;
-#if TARGET_OS_VISION
-      if (@available(iOS 13.0, *)) {
-        for (UIScene* scene in sharedApp.connectedScenes) {
-          if ([scene isKindOfClass:[UIWindowScene class]]) {
-            if (((UIWindowScene*)scene).windows.count > 0) {
-              appHasWindowsAfterBootstrap = YES;
-              break;
-            }
-          }
-        }
-      }
-#else
-      appHasWindowsAfterBootstrap = sharedApp.windows.count > 0;
-#endif
+      BOOL appHasWindowsAfterBootstrap = AllSceneWindows().count > 0;
       if (!appHasWindowsAfterBootstrap) {
         // Log(@"🚀 Bootstrap: 🚨 CRITICAL: Foundation window not in app.windows hierarchy!");
         // Log(@"🚀 Bootstrap: This indicates a fundamental iOS window system issue");
@@ -1564,22 +1601,7 @@ static void ShowErrorModalSynchronously(const std::string& title, const std::str
     [errorWindow bringSubviewToFront:errorViewController.view];
 
     // Verify the window is in the window hierarchy
-    NSArray<UIWindow*>* windows = nil;
-#if TARGET_OS_VISION
-    if (@available(iOS 13.0, *)) {
-      NSMutableArray<UIWindow*>* acc = [NSMutableArray array];
-      for (UIScene* scene in [UIApplication sharedApplication].connectedScenes) {
-        if ([scene isKindOfClass:[UIWindowScene class]]) {
-          [acc addObjectsFromArray:((UIWindowScene*)scene).windows];
-        }
-      }
-      windows = [acc copy];
-    } else {
-      windows = @[];
-    }
-#else
-    windows = [UIApplication sharedApplication].windows;
-#endif
+    NSArray<UIWindow*>* windows = AllSceneWindows();
     BOOL windowInHierarchy = [windows containsObject:errorWindow];
     // Log(@"Error window in app windows: %@", windowInHierarchy ? @"YES" : @"NO");
 

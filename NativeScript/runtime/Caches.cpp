@@ -12,7 +12,8 @@ namespace tns {
 Caches::Caches(Isolate* isolate, const int& isolateId)
     : PromiseRejections(std::make_unique<PromiseRejectionTracker>(isolate)),
       isolate_(isolate),
-      isolateId_(isolateId) {}
+      tearingDown_(isolateId == -1),
+      gateId_(isolateId) {}
 
 Caches::~Caches() {
   // Subsystem state may hold v8 handles and reference the core caches below;
@@ -24,12 +25,10 @@ Caches::~Caches() {
   this->CtorFuncTemplates.clear();
   this->CtorFuncs.clear();
   this->ProtocolCtorFuncs.clear();
-  this->StructConstructorFunctions.clear();
   this->PrimitiveInteropTypes.clear();
   this->CFunctions.clear();
 
   this->Instances.clear();
-  this->StructInstances.clear();
   this->PointerInstances.clear();
   this->cacheBoundObjects_.clear();
 }

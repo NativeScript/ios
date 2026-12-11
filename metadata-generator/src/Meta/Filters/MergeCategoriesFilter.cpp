@@ -10,6 +10,12 @@ static bool isCategory(Meta* meta)
     return meta->is(MetaType::Category);
 }
 
+static bool isInModuleOf(clang::Module* module,
+                         const InterfaceMeta& interface) {
+  return module != nullptr && interface.module != nullptr &&
+         module->getTopLevelModule() == interface.module->getTopLevelModule();
+}
+
 // We shouldn't define more than 1 property with the same name
 // Whenever an extension redefines a property from the interface
 // We should choose the one which will eventually win.
@@ -64,6 +70,13 @@ void MergeCategoriesFilter::filter(std::list<Meta*>& container)
 
             for (auto& protocol : category.protocols) {
                 interface.protocols.push_back(protocol);
+                auto recorded = interface.categoryProtocolModules.emplace(
+                    protocol, category.module);
+                if (!recorded.second &&
+                    !isInModuleOf(recorded.first->second, interface) &&
+                    isInModuleOf(category.module, interface)) {
+                  recorded.first->second = category.module;
+                }
             }
 
             mergedCategories++;

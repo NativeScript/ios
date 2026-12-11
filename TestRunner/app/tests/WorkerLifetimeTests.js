@@ -4,6 +4,19 @@
 // to it for. Once the worker ends — terminate() or its own close() — the root
 // is dropped and the wrapper becomes collectable.
 
+// Worker->parent messages and the end-of-worker notification run in post order
+// on the event loop's internal lane, as port drains do, so a round trip through
+// a fresh channel arrives after everything already queued there.
+function afterQueuedDeliveries(callback) {
+    const channel = new MessageChannel();
+    channel.port2.onmessage = function () {
+        channel.port1.close();
+        channel.port2.close();
+        callback();
+    };
+    channel.port1.postMessage(null);
+}
+
 describe("Worker lifetime", function () {
     const WORKER_COUNT = 4;
     const PAYLOAD_SIZE = 64;
@@ -136,7 +149,7 @@ describe("Worker lifetime", function () {
             });
         }
         spin();
-    });
+    }, 30000);
 
     it("an unreferenced live Worker still answers messages", function (done) {
         let reply = null;
@@ -155,37 +168,32 @@ describe("Worker lifetime", function () {
         });
     });
 
+    // The handlers reach the worker only through the WeakRef, so none of them
+    // keeps it alive.
+    function expectCollectedOnceEnded(ref, done) {
+        pollGC(function () { return ref.deref() === undefined; }, function () {
+            expect(ref.deref()).toBeUndefined();
+            done();
+        });
+    }
+
     it("a terminated Worker becomes collectable", function (done) {
         const ref = (function () {
             const worker = new Worker("./eventLoopEchoWorker.js");
+            worker.onmessage = function () { terminateWorker(ref); };
+            worker.addEventListener("nsworkerended", function () { expectCollectedOnceEnded(ref, done); });
             worker.postMessage("ping");
             return new WeakRef(worker);
         })();
-
-        setTimeout(function () {
-            terminateWorker(ref);
-            setTimeout(function () {
-                pollGC(function () { return ref.deref() === undefined; }, function () {
-                    expect(ref.deref()).toBeUndefined();
-                    done();
-                });
-            }, 100);
-        }, 150);
     });
 
     it("a Worker that closed itself becomes collectable", function (done) {
         const ref = (function () {
             const worker = new Worker("./workerLifetimeCloseWorker.js");
+            worker.addEventListener("nsworkerended", function () { expectCollectedOnceEnded(ref, done); });
             worker.postMessage("close");
             return new WeakRef(worker);
         })();
-
-        setTimeout(function () {
-            pollGC(function () { return ref.deref() === undefined; }, function () {
-                expect(ref.deref()).toBeUndefined();
-                done();
-            });
-        }, 300);
     });
 });
 
@@ -195,13 +203,17 @@ describe("node:worker_threads Worker exit", function () {
     it("emits 'exit' once when the worker closes itself", function (done) {
         const worker = new wt.Worker("~/tests/workerLifetimeCloseWorker.js");
         const codes = [];
-        worker.on("exit", function (code) { codes.push(code); });
+        worker.on("exit", function (code) {
+            codes.push(code);
+            if (codes.length === 1) {
+                // The thread is gone, so whatever else it posted is queued.
+                afterQueuedDeliveries(function () {
+                    expect(codes).toEqual([0]);
+                    done();
+                });
+            }
+        });
         worker.postMessage("go");
-
-        setTimeout(function () {
-            expect(codes).toEqual([0]);
-            done();
-        }, 800);
     });
 
     it("emits 'exit' once on terminate(), after the thread ended, and resolves then", function (done) {
@@ -209,23 +221,23 @@ describe("node:worker_threads Worker exit", function () {
         const codes = [];
         worker.on("exit", function (code) { codes.push(code); });
 
-        setTimeout(function () {
-            let resolved = null;
+        // Terminated once its echo shows the entry has run.
+        worker.on("message", function () {
             worker.terminate().then(function (code) {
-                resolved = code;
+                expect(code).toBe(0);
                 // 'exit' precedes the promise settling.
                 expect(codes).toEqual([0]);
-            });
-            setTimeout(function () {
-                expect(resolved).toBe(0);
-                expect(codes).toEqual([0]);
-                worker.terminate().then(function (code) {
-                    expect(code).toBe(0);
+                afterQueuedDeliveries(function () {
                     expect(codes).toEqual([0]);
-                    done();
+                    worker.terminate().then(function (code) {
+                        expect(code).toBe(0);
+                        expect(codes).toEqual([0]);
+                        done();
+                    });
                 });
-            }, 800);
-        }, 150);
+            });
+        });
+        worker.postMessage("ping");
     });
 });
 
@@ -236,7 +248,21 @@ describe("Worker teardown with a transferred port in flight", function () {
     it("ends a terminated worker whose dropped message sentinels a port it owns", function (done) {
         var worker = new Worker("./messaging/deadlockParent.js");
         var ended = false;
-        worker.addEventListener("nsworkerended", function () { ended = true; });
+        var finished = false;
+        var guard = null;
+        var finish = function () {
+            if (finished) {
+                return;
+            }
+            finished = true;
+            clearTimeout(guard);
+            expect(ended).toBe(true);
+            done();
+        };
+        worker.addEventListener("nsworkerended", function () {
+            ended = true;
+            finish();
+        });
         worker.onerror = function (event) {
             fail("worker error: " + event.message);
             return true;
@@ -244,15 +270,89 @@ describe("Worker teardown with a transferred port in flight", function () {
         worker.onmessage = function (event) {
             expect(event.data).toBe("ready");
             worker.terminate();
-            var deadline = Date.now() + 5000;
-            (function poll() {
-                if (ended || Date.now() > deadline) {
-                    expect(ended).toBe(true);
-                    done();
+            guard = setTimeout(finish, 5000);
+        };
+    });
+});
+
+// A worker that ends with a child still running terminates the child and then
+// disposes the child's Worker object, while the child's own thread is tearing
+// down: both threads are at the end of the child's native wrapper at once.
+describe("Worker teardown with a running child worker", function () {
+    const ROUNDS = 24;
+    let originalTimeout;
+    // The worker of the round in progress, and whether the spec is over: a
+    // spec that failed or timed out must not leave a worker running or start
+    // another round from a late event.
+    let active = null;
+    let finished = false;
+    beforeEach(function () {
+        originalTimeout = jasmine.DEFAULT_TIMEOUT_INTERVAL;
+        jasmine.DEFAULT_TIMEOUT_INTERVAL = 60000;
+        finished = false;
+    });
+    afterEach(function () {
+        jasmine.DEFAULT_TIMEOUT_INTERVAL = originalTimeout;
+        finished = true;
+        if (active !== null) {
+            active.terminate();
+            active = null;
+        }
+    });
+
+    it("ends the parent whether it is terminated or closes itself", function (done) {
+        function finish() {
+            if (!finished) {
+                finished = true;
+                done();
+            }
+        }
+        (function round(index) {
+            if (index === ROUNDS) {
+                finish();
+                return;
+            }
+            let childUp = false;
+            const worker = new Worker("./workerLifetimeNestedParent.js");
+            active = worker;
+            worker.onerror = function (event) {
+                if (finished) {
+                    return true;
+                }
+                expect("worker error: " + event.message).toBeNull();
+                finish();
+                return true;
+            };
+            worker.onmessage = function (event) {
+                if (finished) {
                     return;
                 }
-                setTimeout(poll, 50);
-            })();
-        };
+                // Anything else is the fixture reporting that its child failed.
+                expect(event.data).toBe("child up");
+                if (event.data !== "child up") {
+                    finish();
+                    return;
+                }
+                childUp = true;
+                if (index % 2 === 0) {
+                    worker.terminate();
+                } else {
+                    worker.postMessage("close");
+                }
+            };
+            worker.addEventListener("nsworkerended", function () {
+                if (finished) {
+                    return;
+                }
+                active = null;
+                // An end before the child was up did not exercise the teardown.
+                expect(childUp).toBe(true);
+                if (!childUp) {
+                    finish();
+                    return;
+                }
+                round(index + 1);
+            });
+        })(0);
     });
 });

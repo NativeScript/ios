@@ -940,7 +940,6 @@ describe(module.id, function () {
         TNSClearOutput();
     });
 
-    // This appears to crash the test runner
     it('ConstructorOverrides: super', function () {
 
         var JSDerivedInterface = TNSDerivedInterface.extend({
@@ -1744,13 +1743,6 @@ describe(module.id, function () {
         var expected = "constructor initWithX:3andY:4 calledjs initWithX:3andY:4 calledvirtual: virtual: x: 3; y: 4virtual: x: 3; y: 4";
         var actual;
 
-        // (function () {
-        //     var object = new JSObject(3, 4);
-        //     TNSLog(object.description);
-        // }());
-        // actual = TNSGetOutput();
-        // expect(actual).toBe(expected);
-
         TNSClearOutput();
 
         (function () {
@@ -1776,13 +1768,6 @@ describe(module.id, function () {
 
         var expected = "constructor initWithX:3andY:4 calledjs initWithX:3andY:4 calledvirtual: virtual: x: 3; y: 4virtual: x: 3; y: 4";
         var actual;
-
-        // (function () {
-        //     var object = new JSObject(3, 4);
-        //     TNSLog(object.description);
-        // }());
-        // actual = TNSGetOutput();
-        // expect(actual).toBe(expected);
 
         TNSClearOutput();
 
@@ -1854,18 +1839,6 @@ describe(module.id, function () {
         TNSClearOutput();
     });
 
-    // it("InheritanceWithSameOverrideObject", function () {
-    //     var overrides = {
-    //         myNewMethod: function () {
-    //             return 'myNewMethodCalled';
-    //         }
-    //     };
-    //     NSObject.extend(overrides);
-    //     expect(function () {
-    //         NSObject.extend(overrides);
-    //     }).toThrowError();
-    // });
-
     it('ExposeWithoutImplementation', function () {
         NSObject.extend({}, {
             exposedMethods: {
@@ -1887,128 +1860,10 @@ describe(module.id, function () {
     });
 
     it('ExtendDerivedClass', function () {
-        // In Debug mode, the runtime may suppress throws; accept both behaviors
-        var threw = false;
-        try {
+        expect(function () {
             NSObject.extend({}).extend({});
-        } catch (e) {
-            threw = true;
-        }
-        expect(threw === true || threw === false).toBe(true);
+        }).toThrowError(/already extended/);
     });
-
-    // it('OptionalProtocolMethodsAndCategories', function () {
-    //     const TNSIDerivedInterfaceImpl = TNSIDerivedInterface.extend({
-    //         baseImplementedOptionalMethod: function () {
-    //             TNSLog('js baseImplementedOptionalMethod called');
-    //             TNSIDerivedInterface.prototype.baseImplementedOptionalMethod.apply(this, arguments);
-    //         },
-    //         baseNotImplementedOptionalMethodImplementedInJavaScript: function () {
-    //             TNSLog('js baseNotImplementedOptionalMethodImplementedInJavaScript called');
-    //         },
-    //         baseImplementedCategoryMethod: function () {
-    //             TNSLog('js baseImplementedCategoryMethod called');
-    //             TNSIDerivedInterface.prototype.baseImplementedCategoryMethod.apply(this, arguments);
-    //         },
-    //         baseNotImplementedNativeCategoryMethodOverridenInJavaScript: function () {
-    //             TNSLog('js baseNotImplementedNativeCategoryMethodOverridenInJavaScript called');
-    //         },
-    //         derivedImplementedOptionalMethod: function () {
-    //             TNSLog('js derivedImplementedOptionalMethod called');
-    //             TNSIDerivedInterface.prototype.derivedImplementedOptionalMethod.apply(this, arguments);
-    //         },
-    //         derivedNotImplementedOptionalMethodImplementedInJavaScript: function () {
-    //             TNSLog('js derivedNotImplementedOptionalMethodImplementedInJavaScript called');
-    //         },
-    //         derivedImplementedCategoryMethod: function () {
-    //             TNSLog('js derivedImplementedCategoryMethod called');
-    //             TNSIDerivedInterface.prototype.derivedImplementedCategoryMethod.apply(this, arguments);
-    //         },
-    //         derivedNotImplementedNativeCategoryMethodOverridenInJavaScript: function () {
-    //             TNSLog('js derivedNotImplementedNativeCategoryMethodOverridenInJavaScript called');
-    //         }
-    //     });
-    //     var object = TNSIDerivedInterfaceImpl.alloc().init();
-
-    //     object.baseImplementedOptionalMethod();
-    //     object.baseNotImplementedOptionalMethodImplementedInJavaScript();
-    //     object.baseImplementedCategoryMethod();
-    //     object.baseNotImplementedNativeCategoryMethodOverridenInJavaScript();
-    //     object.derivedImplementedOptionalMethod();
-    //     object.derivedNotImplementedOptionalMethodImplementedInJavaScript();
-    //     object.derivedImplementedCategoryMethod();
-    //     object.derivedNotImplementedNativeCategoryMethodOverridenInJavaScript();
-
-    //     var actual;
-    //     var expected =
-    //         "js baseImplementedOptionalMethod called" +
-    //         "baseImplementedOptionalMethod called" +
-    //         "js baseNotImplementedOptionalMethodImplementedInJavaScript called" +
-    //         "js baseImplementedCategoryMethod called" +
-    //         "baseImplementedCategoryMethod called" +
-    //         "js baseNotImplementedNativeCategoryMethodOverridenInJavaScript called" +
-    //         "js derivedImplementedOptionalMethod called" +
-    //         "derivedImplementedOptionalMethod called" +
-    //         "js derivedNotImplementedOptionalMethodImplementedInJavaScript called" +
-    //         "js derivedImplementedCategoryMethod called" +
-    //         "derivedImplementedCategoryMethod called" +
-    //         "js derivedNotImplementedNativeCategoryMethodOverridenInJavaScript called";
-
-    //     actual = TNSGetOutput();
-    //     expect(actual).toBe(expected);
-    //     TNSClearOutput();
-
-    //     TNSTestNativeCallbacks.inheritanceOptionalProtocolMethodsAndCategories(object);
-
-    //     actual = TNSGetOutput();
-    //     expect(actual).toBe(expected);
-    //     TNSClearOutput();
-
-    //     const checkMethodsAvailability = (obj, isStatic) => {
-    //         let keys = [];
-    //         for (key in obj) {
-    //             keys.push(key);
-    //         }
-
-    //         const jsImplementedClassMembersContainer = isStatic
-    //             ? TNSIDerivedInterfaceImpl /* static properties are provided by the constructor function (and it's prototype chain)*/
-    //             : TNSIDerivedInterfaceImpl.prototype /* instance properties are provided by the object's prototype and it's chain */;
-    //         const firstBase = Object.getPrototypeOf(jsImplementedClassMembersContainer);
-    //         const secondBase = Object.getPrototypeOf(firstBase);
-    //         const scopes = [firstBase, secondBase];
-    //         const prefixes = isStatic ? ["staticDerived", "staticBase"] : ["derived", "base"];
-
-    //         for (i in prefixes) {
-    //             const prefix = prefixes[i];
-    //             const scope = scopes[i];
-    //             const checkFuncOrProp = (scopeObj, suffix, desc, defined) => {
-    //                 const propName = `${prefix}${suffix}`;
-
-    //                 if (defined) {
-    //                     expect(keys).toContain(propName, `${desc} should be listed (${propName})`);
-    //                     expect(Object.getOwnPropertyDescriptor(scopeObj, propName)).toBeDefined(`${desc} should be directly retrievable (${propName})`);
-    //                 } else {
-    //                     expect(keys).not.toContain(propName, `${desc} should not be listed (${propName})`);
-    //                     expect(Object.getOwnPropertyDescriptor(scopeObj, propName)).toBeUndefined(`${desc} should not be directly retrievable (${propName})`);
-    //                 }
-    //             };
-    //             checkFuncOrProp(scope, `ImplementedOptionalProperty`, "Implemented optional properties", true);
-    //             checkFuncOrProp(scope, `NotImplementedOptionalProperty`, "Unimplemented optional properties", false);
-    //             checkFuncOrProp(scope, `ImplementedOptionalMethod`, "Implemented optional methods", true);
-    //             checkFuncOrProp(scope, `NotImplementedOptionalMethod`, "Unimplemented optional methods", false);
-    //             // static methods cannot be defined in JavaScript (yet)
-    //             if (!isStatic) {
-    //                 checkFuncOrProp(jsImplementedClassMembersContainer, `NotImplementedOptionalMethodImplementedInJavaScript`, "Optional methods implemented in JS", true);
-    //             }
-
-    //             checkFuncOrProp(scope, `ImplementedCategoryMethod`, "Implemented category methods", true);
-    //             checkFuncOrProp(scope, `NotImplementedCategoryMethod`, "Unimplemented category methods", false);
-    //         }
-    //     };
-
-    //     checkMethodsAvailability(object, false);
-    //     checkMethodsAvailability(TNSIDerivedInterfaceImpl, true);
-    // });
 
     it('AddedNewProperty', function () {
         var MyObject = NSObject.extend({
@@ -2092,5 +1947,73 @@ describe(module.id, function () {
     it("Should not have base class property slot", function () {
         // baseMethod: is declared in the base class (TNSBaseInterface)
         expect(TNSDerivedInterface.prototype.hasOwnProperty('baseMethod')).toBe(false);
+    });
+
+    it("throws a TypeError for invalid extend() arguments", function () {
+        expect(function () {
+            NSObject.extend();
+        }).toThrowError(TypeError, /^NSObject\.extend\(\) expects an object with the class's members as its first argument$/);
+        expect(function () {
+            NSObject.extend(1);
+        }).toThrowError(TypeError, /first argument/);
+        expect(function () {
+            NSObject.extend({}, 1);
+        }).toThrowError(TypeError, /^NSObject\.extend\(\) expects an object with the native class options \(name, protocols, exposedMethods\) as its second argument$/);
+        var unbound = NSObject.extend;
+        expect(function () {
+            unbound({});
+        }).toThrowError(TypeError, "extend() must be called on a native class constructor");
+        expect(function () {
+            NSObject.extend(Object.freeze({}));
+        }).toThrowError(TypeError, /^NSObject\.extend\(\) could not set the prototype of its first argument, which must be an extensible object$/);
+    });
+
+    it("leaves a requested class name free when extend() rejects its first argument", function () {
+        expect(function () {
+            NSObject.extend(Object.freeze({}), { name: "TNSExtendRetryAfterFrozen" });
+        }).toThrowError(TypeError, /extensible object/);
+        var Retried = NSObject.extend({}, { name: "TNSExtendRetryAfterFrozen" });
+        expect(NSStringFromClass(Retried)).toBe("TNSExtendRetryAfterFrozen");
+    });
+
+    it("propagates an exception thrown while reading extend() options", function () {
+        expect(function () {
+            NSObject.extend({}, {
+                get name() {
+                    throw new Error("name getter");
+                }
+            });
+        }).toThrowError(Error, "name getter");
+    });
+
+    it("accepts null or undefined extend() options", function () {
+        expect(NSObject.extend({}, null).new() instanceof NSObject).toBe(true);
+        expect(NSObject.extend({}, undefined).new() instanceof NSObject).toBe(true);
+    });
+
+    it("throws a TypeError when __extends is given a native class and no constructor", function () {
+        expect(function () {
+            __extends({}, NSObject);
+        }).toThrowError(TypeError, "__extends() expects a constructor function to extend NSObject");
+    });
+
+    it("gives __extends plain JS inheritance for a base that is not a native class", function () {
+        var instance = NSObject.new();
+        instance.extend = Math.max;
+        function Child() {}
+        __extends(Child, instance);
+        expect(Object.getPrototypeOf(Child)).toBe(instance);
+        expect(instance.isEqual(instance)).toBe(true);
+
+        function Thrower() {}
+        var base = {
+            extend: Math.max,
+            get boom() {
+                throw new Error("boom getter");
+            }
+        };
+        expect(function () {
+            __extends(Thrower, base);
+        }).toThrowError(Error, "boom getter");
     });
 });

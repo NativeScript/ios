@@ -88,6 +88,9 @@ binary::MetaFileOffset binary::ModuleMeta::save(BinaryWriter& writer)
     binary::MetaFileOffset offset = writer.push_byte(this->_flags);
     writer.push_pointer(this->_name);
     writer.push_pointer(this->_libraries);
+    if (this->_flags & ModuleFlags::HasReexports) {
+      writer.push_pointer(this->_reexports);
+    }
     return offset;
 }
 

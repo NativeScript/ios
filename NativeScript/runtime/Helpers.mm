@@ -4,19 +4,28 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <execinfo.h>
+#include <mach-o/loader.h>
+#include <mach/machine.h>
 #include <objc/runtime.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <uuid/uuid.h>
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <vector>
 #include "Caches.h"
+#include "Checks.h"
 #include "ErrorEvents.h"
 #include "NativeScriptException.h"
+#include "ObjectManager.h"
 #include "Runtime.h"
 #include "RuntimeConfig.h"
 
@@ -60,44 +69,8 @@ bool tns::Exists(const char* fullPath) {
   return false;
 }
 
-Local<v8::String> tns::ReadModule(Isolate* isolate, const std::string& filePath) {
-  struct stat finfo;
-
-  int file = open(filePath.c_str(), O_RDONLY);
-  if (file < 0) {
-    throw NativeScriptException(isolate, "Cannot read module " + filePath);
-  }
-
-  fstat(file, &finfo);
-  long length = finfo.st_size;
-
-  char* newBuffer = new char[length + 128];
-  strcpy(newBuffer,
-         "(function(module, exports, require, __filename, __dirname) { ");  // 61 Characters
-  read(file, &newBuffer[61], length);
-  close(file);
-  length += 61;
-
-  // Add the closing "\n})"
-  newBuffer[length] = 10;
-  ++length;
-  newBuffer[length] = '}';
-  ++length;
-  newBuffer[length] = ')';
-  ++length;
-  newBuffer[length] = 0;
-
-  Local<v8::String> str =
-      v8::String::NewFromUtf8(isolate, newBuffer, NewStringType::kNormal, (int)length)
-          .ToLocalChecked();
-  delete[] newBuffer;
-
-  return str;
-}
-
-// The file readers below run on the main thread and on every worker's thread
-// at once (workers load shared modules and their code caches while starting),
-// so each call reads into storage of its own; no scratch buffer is shared.
+// Runs on the main thread and on every worker's thread at once, so each call
+// reads into storage of its own; no scratch buffer is shared.
 
 std::string tns::ReadText(const std::string& filePath) {
   FILE* file = fopen(filePath.c_str(), "rb");
@@ -120,102 +93,64 @@ std::string tns::ReadText(const std::string& filePath) {
   return result;
 }
 
-uint8_t* tns::ReadBinary(const std::string& path, long& length) {
-  length = 0;
-  FILE* file = fopen(path.c_str(), "rb");
-  if (!file) {
-    return nullptr;
+Local<Value> tns::UnwrapProxyOrThrow(Isolate* isolate, Local<Value> value) {
+  if (value.IsEmpty() || !value->IsProxy()) {
+    return value;
   }
-
-  fseek(file, 0, SEEK_END);
-  long fileLength = ftell(file);
-  rewind(file);
-  if (fileLength <= 0) {
-    fclose(file);
-    return nullptr;
+  Local<Value> target = tns::UnwrapProxy(value);
+  if (target.IsEmpty()) {
+    std::string message = "Cannot pass a revoked Proxy to native code";
+    throw NativeScriptException(
+        isolate, v8::Exception::TypeError(tns::ToV8String(isolate, message)), message);
   }
-
-  uint8_t* data = new uint8_t[fileLength];
-  size_t readBytes = fread(data, sizeof(uint8_t), fileLength, file);
-  fclose(file);
-  if (readBytes != static_cast<size_t>(fileLength)) {
-    delete[] data;
-    return nullptr;
-  }
-
-  length = fileLength;
-  return data;
+  return target;
 }
 
-bool tns::WriteBinary(const std::string& path, const void* data, long length,
-                      time_t modificationTime) {
-  // Written to a private temp file in the same directory, then renamed over the
-  // target: rename is atomic on the local file system, so a concurrent reader
-  // of `path` never observes a truncated or half-written file, and two writers
-  // racing on the same path leave whichever complete file landed last.
-  std::string tmpTemplate = path + ".XXXXXX";
-  std::vector<char> tmpPath(tmpTemplate.begin(), tmpTemplate.end());
-  tmpPath.push_back('\0');
-  int fd = mkstemp(tmpPath.data());
-  if (fd < 0) {
-    return false;
+Local<Value> tns::ProxyReadSource(Local<Value> original, Local<Value> target) {
+  if (original.IsEmpty() || !original->IsProxy() || target.IsEmpty() || !target->IsObject()) {
+    return target;
   }
-
-  bool ok = true;
-  const uint8_t* cursor = static_cast<const uint8_t*>(data);
-  long remaining = length;
-  while (remaining > 0) {
-    ssize_t written = write(fd, cursor, remaining);
-    if (written < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      ok = false;
-      break;
-    }
-    cursor += written;
-    remaining -= written;
+  if (target->IsArray()) {
+    return original;
   }
-
-  if (ok && modificationTime >= 0) {
-    struct timespec times[2];
-    times[0].tv_sec = time(nullptr);
-    times[0].tv_nsec = 0;
-    times[1].tv_sec = modificationTime;
-    times[1].tv_nsec = 0;
-    ok = futimens(fd, times) == 0;
+  if (target->IsFunction() || target->IsMap() || target->IsSet() || target->IsWeakMap() ||
+      target->IsWeakSet() || target->IsArrayBuffer() || target->IsArrayBufferView() ||
+      target->IsSharedArrayBuffer() || target->IsDate() || target->IsRegExp() ||
+      target->IsStringObject() || target->IsNumberObject() || target->IsBooleanObject() ||
+      target->IsBigIntObject() || target->IsSymbolObject() || target->IsPromise() ||
+      target.As<Object>()->InternalFieldCount() > 0) {
+    return target;
   }
+  return original;
+}
 
-  close(fd);
-
-  if (ok && rename(tmpPath.data(), path.c_str()) != 0) {
-    ok = false;
+Local<Context> tns::GetCreationContextOrCurrent(Isolate* isolate, const Local<Object>& obj) {
+  Local<Context> context;
+  if (obj->GetCreationContext(isolate).ToLocal(&context)) {
+    return context;
   }
-  if (!ok) {
-    unlink(tmpPath.data());
+  context = isolate->GetCurrentContext();
+  if (context.IsEmpty()) {
+    context = Caches::Get(isolate)->GetContext();
   }
-
-  return ok;
+  return context;
 }
 
 void tns::SetPrivateValue(const Local<Object>& obj, const Local<v8::String>& propName,
                           const Local<Value>& value) {
-  Local<Context> context;
-  bool success = obj->GetCreationContext(v8::Isolate::GetCurrent()).ToLocal(&context);
-  tns::Assert(success);
   Isolate* isolate = v8::Isolate::GetCurrent();
+  Local<Context> context = tns::GetCreationContextOrCurrent(isolate, obj);
   Local<Private> privateKey = Private::ForApi(isolate, propName);
 
+  bool success = false;
   if (!obj->SetPrivate(context, privateKey, value).To(&success) || !success) {
     tns::Assert(false, isolate);
   }
 }
 
 Local<Value> tns::GetPrivateValue(const Local<Object>& obj, const Local<v8::String>& propName) {
-  Local<Context> context;
-  bool success = obj->GetCreationContext(v8::Isolate::GetCurrent()).ToLocal(&context);
-  tns::Assert(success);
   Isolate* isolate = v8::Isolate::GetCurrent();
+  Local<Context> context = tns::GetCreationContextOrCurrent(isolate, obj);
   Local<Private> privateKey = Private::ForApi(isolate, propName);
 
   Maybe<bool> hasPrivate = obj->HasPrivate(context, privateKey);
@@ -243,10 +178,18 @@ bool tns::DeleteWrapperIfUnused(Isolate* isolate, const Local<Value>& obj, BaseD
   return false;
 }
 
-void tns::SetValue(Isolate* isolate, const Local<Object>& obj, BaseDataWrapper* value) {
-  if (obj.IsEmpty() || obj->IsNullOrUndefined()) {
+void tns::SetValue(Isolate* isolate, const Local<Object>& val, BaseDataWrapper* value) {
+  if (val.IsEmpty() || val->IsNullOrUndefined()) {
     return;
   }
+
+  // Wrapper state lives on the Proxy target so that it is found by the same
+  // identity GetValue resolves to.
+  Local<Value> target = tns::UnwrapProxy(val);
+  if (target.IsEmpty()) {
+    return;
+  }
+  Local<Object> obj = target.As<Object>();
 
   Local<External> ext = External::New(isolate, value, v8::kExternalPointerTypeTagDefault);
 
@@ -257,16 +200,42 @@ void tns::SetValue(Isolate* isolate, const Local<Object>& obj, BaseDataWrapper* 
   }
 }
 
+Local<Object> tns::SuperAliasReceiver(const Local<Object>& obj) {
+  if (obj->InternalFieldCount() < 2) {
+    return Local<Object>();
+  }
+  Local<Value> marker = obj->GetInternalField(1).As<v8::Value>();
+  if (marker.IsEmpty() || !marker->IsString()) {
+    return Local<Object>();
+  }
+  Local<Value> receiver = obj->GetInternalField(0).As<v8::Value>();
+  if (receiver.IsEmpty() || !receiver->IsObject() || receiver->IsExternal()) {
+    return Local<Object>();
+  }
+  return receiver.As<Object>();
+}
+
 tns::BaseDataWrapper* tns::GetValue(Isolate* isolate, const Local<Value>& val) {
   if (val.IsEmpty() || val->IsNullOrUndefined() || !val->IsObject()) {
     return nullptr;
   }
 
   Local<Object> obj = val.As<Object>();
+  if (obj->IsProxy()) {
+    Local<Value> target = tns::UnwrapProxy(obj);
+    if (target.IsEmpty()) {
+      return nullptr;
+    }
+    obj = target.As<Object>();
+  }
   if (obj->InternalFieldCount() > 0) {
     Local<Value> field = obj->GetInternalField(0).As<v8::Value>();
-    if (field.IsEmpty() || field->IsNullOrUndefined() || !field->IsExternal()) {
+    if (field.IsEmpty() || field->IsNullOrUndefined()) {
       return nullptr;
+    }
+    if (!field->IsExternal()) {
+      Local<Object> receiver = SuperAliasReceiver(obj);
+      return receiver.IsEmpty() ? nullptr : GetValue(isolate, receiver);
     }
 
     return static_cast<BaseDataWrapper*>(
@@ -438,6 +407,35 @@ void tns::InitializeLogCategoriesFromEnvironment() {
   }
 }
 
+bool tns::IsDevNull(int fd) {
+  struct stat target;
+  struct stat devNull;
+  return fstat(fd, &target) == 0 && stat("/dev/null", &devNull) == 0 &&
+         S_ISCHR(target.st_mode) && target.st_rdev == devNull.st_rdev;
+}
+
+// A console attached to the app would show the headers, so they also need stdout
+// to go nowhere, as it does when the CLI launches the app.
+int tns::LogFormat() {
+  if (RuntimeConfig.ApplicationPath.empty()) {
+    return 0;
+  }
+
+  static const int format = [] {
+    id value = Runtime::GetAppConfigValue("logFormat");
+    if (![value isKindOfClass:[NSNumber class]] || !IsDevNull(STDOUT_FILENO)) {
+      return 0;
+    }
+    return std::clamp([value intValue], 0, kNewestLogFormat);
+  }();
+  return format;
+}
+
+uint32_t tns::NextLogMessageId() {
+  static std::atomic<uint32_t> lastMessageId{0};
+  return lastMessageId.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
 void tns::EmitDebugLog(LogCategory category, const char* format, ...) {
   va_list ap;
   va_start(ap, format);
@@ -464,23 +462,51 @@ void tns::EmitDebugLog(LogCategory category, const char* format, ...) {
   va_end(ap);
 }
 
-tns::BaseDataWrapper* tns::GetValueOrReport(Isolate* isolate, const Local<Value>& val,
-                                            const char* operation) {
-  BaseDataWrapper* wrapper = tns::GetValue(isolate, val);
-  if (wrapper != nullptr) {
-    return wrapper;
+const char* tns::ReleasedReasonMessage(ReleasedReason reason) {
+  switch (reason) {
+    case tns::ReleasedReason::kCollected:
+      return "The native object was released when its wrapper was garbage collected";
+    case tns::ReleasedReason::kExplicit:
+      return "The native object was released by __releaseNativeCounterpart";
+    case tns::ReleasedReason::kTeardown:
+      return "The native object was released at runtime teardown";
+    case tns::ReleasedReason::kDeallocated:
+      return "The native object was deallocated after lending this receiver to JS from -dealloc";
+    case tns::ReleasedReason::kNone:
+      break;
   }
+  return "The native object has been released or is not a valid native object";
+}
 
-  std::string message =
-      std::string("The native object has been released or is not a valid native object (") +
-      operation + ")";
+namespace {
 
-  if (GetReleasedObjectPolicy() == ReleasedObjectPolicy::kThrow) {
+// Shared by GetValueOrReport and ReportReleasedObject: one message format, one
+// event, one deduplication marker.
+bool ApplyReleasedObjectPolicy(Isolate* isolate, const Local<Value>& val, const char* text,
+                               const char* operation, bool canThrow) {
+  if (tns::ObjectManager::LifetimeStats* stats = tns::ObjectManager::GetLifetimeStats(isolate)) {
+    stats->releasedAccesses++;
+  }
+  std::string message = std::string(text) + " (" + operation + ")";
+
+  if (canThrow && tns::GetReleasedObjectPolicy() == tns::ReleasedObjectPolicy::kThrow) {
     isolate->ThrowException(v8::Exception::ReferenceError(tns::ToV8String(isolate, message)));
-    return nullptr;
+    return false;
   }
 
   Local<Context> context = isolate->GetCurrentContext();
+  std::optional<Context::Scope> contextScope;
+  if (context.IsEmpty() && val->IsObject()) {
+    // Collection adapters convert elements from native callbacks that may not
+    // have entered a context.
+    context = tns::GetCreationContextOrCurrent(isolate, val.As<Object>());
+    if (!context.IsEmpty()) {
+      contextScope.emplace(context);
+    }
+  }
+  if (context.IsEmpty()) {
+    return true;
+  }
   if (val->IsObject()) {
     // One report per husk object: a released buffer touched in a tight loop
     // must not flood the event queue.
@@ -488,7 +514,7 @@ tns::BaseDataWrapper* tns::GetValueOrReport(Isolate* isolate, const Local<Value>
         Private::ForApi(isolate, tns::ToV8String(isolate, "ns:releasedAccessReported"));
     Local<Object> obj = val.As<Object>();
     if (obj->HasPrivate(context, reported).FromMaybe(false)) {
-      return nullptr;
+      return true;
     }
     obj->SetPrivate(context, reported, v8::True(isolate)).FromMaybe(false);
   }
@@ -498,15 +524,141 @@ tns::BaseDataWrapper* tns::GetValueOrReport(Isolate* isolate, const Local<Value>
   auto* report =
       new ReleasedAccessReport{isolate, v8::Global<v8::Value>(isolate, error), operation};
   isolate->EnqueueMicrotask(DispatchReleasedAccessMicrotask, report);
+  return true;
+}
+
+std::atomic<int> wrapperLifetimeWarnings_{-1};
+
+}  // namespace
+
+tns::BaseDataWrapper* tns::GetValueOrReport(Isolate* isolate, const Local<Value>& val,
+                                            const char* operation) {
+  BaseDataWrapper* wrapper = tns::GetValue(isolate, val);
+  if (wrapper != nullptr) {
+    return wrapper;
+  }
+  ApplyReleasedObjectPolicy(isolate, val, ReleasedReasonMessage(GetReleasedReason(val)), operation,
+                            true);
   return nullptr;
 }
 
+namespace {
+
+constexpr int kReleasedReasonCount = static_cast<int>(tns::ReleasedReason::kDeallocated);
+
+struct ReleasedMarkers {
+  v8::Eternal<v8::Symbol> reasons[kReleasedReasonCount];
+};
+
+}  // namespace
+
+void tns::InitReleasedMarkers(Isolate* isolate) {
+  ReleasedMarkers* markers = Caches::StateFor<ReleasedMarkers>(isolate);
+  if (markers == nullptr) {
+    return;
+  }
+  for (int i = 0; i < kReleasedReasonCount; i++) {
+    if (markers->reasons[i].IsEmpty()) {
+      markers->reasons[i].Set(isolate,
+                              v8::Symbol::New(isolate, tns::ToV8String(isolate, "ns:released")));
+    }
+  }
+}
+
+void tns::MarkReleased(Isolate* isolate, const Local<Object>& obj, ReleasedReason reason) {
+  Local<Value> target = tns::UnwrapProxy(obj);
+  ReleasedMarkers* markers = Caches::ExistingStateFor<ReleasedMarkers>(isolate);
+  int index = static_cast<int>(reason) - 1;
+  if (markers != nullptr && index >= 0 && index < kReleasedReasonCount &&
+      !markers->reasons[index].IsEmpty() && !target.IsEmpty() && target->IsObject() &&
+      target.As<Object>()->InternalFieldCount() > 0) {
+    target.As<Object>()->SetInternalField(0, markers->reasons[index].Get(isolate));
+    return;
+  }
+  // Wrappers kept in the `metadata` private have no field for the marker; they
+  // are only cleared, and read as plain objects afterwards.
+  tns::DeleteValue(isolate, obj);
+}
+
+tns::ReleasedReason tns::GetReleasedReason(const Local<Value>& val) {
+  Local<Value> target = tns::UnwrapProxy(val);
+  if (target.IsEmpty() || !target->IsObject()) {
+    return ReleasedReason::kNone;
+  }
+  Local<Object> obj = target.As<Object>();
+  if (obj->InternalFieldCount() < 1) {
+    return ReleasedReason::kNone;
+  }
+  Local<Value> field = obj->GetInternalField(0).As<v8::Value>();
+  if (field.IsEmpty()) {
+    return ReleasedReason::kNone;
+  }
+  if (field->IsObject()) {
+    Local<Object> receiver = SuperAliasReceiver(obj);
+    return receiver.IsEmpty() ? ReleasedReason::kNone : GetReleasedReason(receiver);
+  }
+  if (!field->IsSymbol()) {
+    return ReleasedReason::kNone;
+  }
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  ReleasedMarkers* markers = Caches::ExistingStateFor<ReleasedMarkers>(isolate);
+  if (markers == nullptr) {
+    return ReleasedReason::kNone;
+  }
+  for (int i = 0; i < kReleasedReasonCount; i++) {
+    if (!markers->reasons[i].IsEmpty() && markers->reasons[i].Get(isolate) == field) {
+      return static_cast<ReleasedReason>(i + 1);
+    }
+  }
+  return ReleasedReason::kNone;
+}
+
+void tns::ThrowReleasedObject(Isolate* isolate, ReleasedReason reason,
+                              const std::string& operation) {
+  if (tns::ObjectManager::LifetimeStats* stats = tns::ObjectManager::GetLifetimeStats(isolate)) {
+    stats->releasedAccesses++;
+  }
+  std::string message = std::string(ReleasedReasonMessage(reason)) + " (" + operation + ")";
+  throw NativeScriptException(
+      isolate, v8::Exception::ReferenceError(tns::ToV8String(isolate, message)), message);
+}
+
+bool tns::ReportReleasedObject(Isolate* isolate, const Local<Value>& val, ReleasedReason reason,
+                               const char* operation, bool canThrow) {
+  return ApplyReleasedObjectPolicy(isolate, val, ReleasedReasonMessage(reason), operation,
+                                   canThrow);
+}
+
+bool tns::WrapperLifetimeWarningsEnabled() {
+  int value = wrapperLifetimeWarnings_.load(std::memory_order_relaxed);
+  if (value >= 0) {
+    return value != 0;
+  }
+  bool enabled = RuntimeConfig.IsDebug;
+  id config = Runtime::GetAppConfigValue("wrapperLifetime");
+  if ([config isKindOfClass:[NSDictionary class]]) {
+    id warnings = ((NSDictionary*)config)[@"warnings"];
+    if ([warnings isKindOfClass:[NSNumber class]]) {
+      enabled = [warnings boolValue];
+    }
+  }
+  int expected = -1;
+  wrapperLifetimeWarnings_.compare_exchange_strong(expected, enabled ? 1 : 0,
+                                                   std::memory_order_relaxed);
+  return wrapperLifetimeWarnings_.load(std::memory_order_relaxed) != 0;
+}
+
+void tns::SetWrapperLifetimeWarnings(bool enabled) {
+  wrapperLifetimeWarnings_.store(enabled ? 1 : 0, std::memory_order_relaxed);
+}
+
 void tns::DeleteValue(Isolate* isolate, const Local<Value>& val) {
-  if (val.IsEmpty() || val->IsNullOrUndefined() || !val->IsObject()) {
+  Local<Value> target = tns::UnwrapProxy(val);
+  if (target.IsEmpty() || target->IsNullOrUndefined() || !target->IsObject()) {
     return;
   }
 
-  Local<Object> obj = val.As<Object>();
+  Local<Object> obj = target.As<Object>();
   if (obj->InternalFieldCount() > 0) {
     obj->SetInternalField(0, v8::Undefined(isolate));
     return;
@@ -518,12 +670,10 @@ void tns::DeleteValue(Isolate* isolate, const Local<Value>& val) {
     return;
   }
 
-  Local<Context> context;
-  bool success = obj->GetCreationContext(v8::Isolate::GetCurrent()).ToLocal(&context);
-  tns::Assert(success, isolate);
+  Local<Context> context = tns::GetCreationContextOrCurrent(isolate, obj);
   Local<Private> privateKey = Private::ForApi(isolate, metadataKey);
 
-  success = obj->DeletePrivate(context, privateKey).FromMaybe(false);
+  bool success = obj->DeletePrivate(context, privateKey).FromMaybe(false);
   tns::Assert(success, isolate);
 }
 
@@ -537,18 +687,21 @@ std::vector<Local<Value>> tns::ArgsToVector(const FunctionCallbackInfo<Value>& i
 }
 
 bool tns::IsArrayOrArrayLike(Isolate* isolate, const Local<Value>& value) {
-  if (value->IsArray()) {
-    return true;
-  }
-
-  if (!value->IsObject()) {
+  Local<Value> target = tns::UnwrapProxy(value);
+  if (target.IsEmpty()) {
     return false;
   }
 
-  Local<Object> obj = value.As<Object>();
-  Local<Context> context;
-  bool success = obj->GetCreationContext(v8::Isolate::GetCurrent()).ToLocal(&context);
-  tns::Assert(success, isolate);
+  if (target->IsArray()) {
+    return true;
+  }
+
+  if (!target->IsObject()) {
+    return false;
+  }
+
+  Local<Object> obj = target.As<Object>();
+  Local<Context> context = tns::GetCreationContextOrCurrent(isolate, obj);
   return obj->Has(context, ToV8String(isolate, "length")).FromMaybe(false);
 }
 
@@ -714,36 +867,103 @@ std::string tns::ReplaceAll(const std::string source, std::string find, std::str
   return result;
 }
 
+namespace {
+
+const char* ImageArch(const struct mach_header* header) {
+  switch (header->cputype) {
+    case CPU_TYPE_ARM64:
+      return (header->cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E ? "arm64e" : "arm64";
+    case CPU_TYPE_X86_64:
+      return "x86_64";
+    default:
+      return "?";
+  }
+}
+
+// Same spelling as `dwarfdump --uuid`, so a log line can be matched to its dSYM by eye.
+std::string ImageUUID(const struct mach_header* header) {
+  if (header->magic != MH_MAGIC_64) {
+    return "?";
+  }
+  const uint8_t* cursor = reinterpret_cast<const uint8_t*>(header) + sizeof(struct mach_header_64);
+  for (uint32_t i = 0; i < header->ncmds; i++) {
+    const struct load_command* command = reinterpret_cast<const struct load_command*>(cursor);
+    if (command->cmd == LC_UUID) {
+      uuid_string_t uuid;
+      uuid_unparse_upper(reinterpret_cast<const struct uuid_command*>(command)->uuid, uuid);
+      return uuid;
+    }
+    cursor += command->cmdsize;
+  }
+  return "?";
+}
+
+const char* ImageName(const char* path) {
+  const char* slash = strrchr(path, '/');
+  return slash != nullptr ? slash + 1 : path;
+}
+
+}  // namespace
+
+// Frames use the crash-report layout (`image address load_address + offset`) and end with
+// the images' load addresses and UUIDs, so `atos` can resolve them against the dSYM. The
+// symbol name is only dladdr's nearest exported symbol: the release framework has no local
+// symbols, so for internal functions it names the wrong function.
 void tns::LogBacktrace(int skip) {
   void* callstack[128];
   const int nMaxFrames = sizeof(callstack) / sizeof(callstack[0]);
+  const int addressWidth = int(2 + sizeof(void*) * 2);
   char buf[1024];
   int nFrames = backtrace(callstack, nMaxFrames);
   char** symbols = backtrace_symbols(callstack, nFrames);
+  std::vector<Dl_info> images;
 
   for (int i = skip; i < nFrames; i++) {
     Dl_info info;
-    if (dladdr(callstack[i], &info) && info.dli_sname) {
-      char* demangled = NULL;
+    if (!dladdr(callstack[i], &info) || info.dli_fbase == nullptr || info.dli_fname == nullptr) {
+      snprintf(buf, sizeof(buf), "%-3d %*p %s\n", i, addressWidth, callstack[i],
+               symbols != nullptr ? symbols[i] : "");
+      Log(@"%s", buf);
+      continue;
+    }
+
+    bool seen = false;
+    for (const Dl_info& image : images) {
+      seen = seen || image.dli_fbase == info.dli_fbase;
+    }
+    if (!seen) {
+      images.push_back(info);
+    }
+
+    int written = snprintf(buf, sizeof(buf), "%-3d %-30s %*p %p + %zu", i,
+                           ImageName(info.dli_fname), addressWidth, callstack[i], info.dli_fbase,
+                           size_t((char*)callstack[i] - (char*)info.dli_fbase));
+    if (info.dli_sname != nullptr && written > 0 && size_t(written) < sizeof(buf)) {
+      char* demangled = nullptr;
       int status = -1;
       if (info.dli_sname[0] == '_') {
-        demangled = abi::__cxa_demangle(info.dli_sname, NULL, 0, &status);
+        demangled = abi::__cxa_demangle(info.dli_sname, nullptr, nullptr, &status);
       }
-      snprintf(buf, sizeof(buf), "%-3d %*p %s + %zd\n", i, int(2 + sizeof(void*) * 2), callstack[i],
-               status == 0           ? demangled
-               : info.dli_sname == 0 ? symbols[i]
-                                     : info.dli_sname,
+      snprintf(buf + written, sizeof(buf) - written, " %s + %zd",
+               status == 0 ? demangled : info.dli_sname,
                (char*)callstack[i] - (char*)info.dli_saddr);
       free(demangled);
-    } else {
-      snprintf(buf, sizeof(buf), "%-3d %*p %s\n", i, int(2 + sizeof(void*) * 2), callstack[i],
-               symbols[i]);
     }
-    Log(@"%s", buf);
+    Log(@"%s\n", buf);
   }
   free(symbols);
   if (nFrames == nMaxFrames) {
     Log(@"[truncated]");
+  }
+
+  if (!images.empty()) {
+    Log(@"Binary images:");
+    for (const Dl_info& image : images) {
+      const struct mach_header* header = static_cast<const struct mach_header*>(image.dli_fbase);
+      snprintf(buf, sizeof(buf), "%p %s %s <%s> %s\n", image.dli_fbase, ImageName(image.dli_fname),
+               ImageArch(header), ImageUUID(header).c_str(), image.dli_fname);
+      Log(@"%s", buf);
+    }
   }
 }
 
@@ -934,45 +1154,44 @@ bool tns::LiveSync(Isolate* isolate) {
   return true;
 }
 
-void tns::Assert(bool condition, Isolate* isolate, std::string const& reason) {
-  if (!RuntimeConfig.IsDebug) {
-    assert(condition);
-    return;
+void tns::Fatal(const char* location, const std::string& message) {
+  // A check failing while this reports (say, inside the JS stack walk) must
+  // not recurse.
+  static thread_local bool reporting = false;
+  if (reporting) {
+    abort();
   }
+  reporting = true;
 
-  if (condition) {
-    return;
-  }
-
-  if (isolate == nullptr) {
-    Runtime* runtime = Runtime::GetCurrentRuntime();
-    if (runtime != nullptr) {
-      isolate = runtime->GetIsolate();
-    }
-  }
-
-  if (isolate == nullptr) {
-    Log(@"====== Assertion failed ======");
-    if (!reason.empty()) {
-      Log(@"Reason: %s", reason.c_str());
-    }
-    Log(@"Native stack trace:");
-    LogBacktrace();
-    assert(false);
-    return;
-  }
-
-  Log(@"====== Assertion failed ======");
+  Log(@"====== Fatal error ======");
+  Log(@"Location: %s", location != nullptr ? location : "<unknown location>");
+  Log(@"Message: %s", message.c_str());
   Log(@"Native stack trace:");
   LogBacktrace();
 
-  Log(@"JavaScript stack trace:");
-  std::string stack = tns::GetStackTrace(isolate);
-  Log(@"%s", stack.c_str());
-  assert(false);
+  // Reading the JS stack needs the isolate entered on this thread.
+  if (Isolate* isolate = v8::Isolate::TryGetCurrent()) {
+    HandleScope handleScope(isolate);
+    Log(@"JavaScript stack trace:");
+    std::string stack = tns::GetStackTrace(isolate);
+    Log(@"%s", stack.c_str());
+  }
+
+  // abort(), not assert(): this must stop the process whether or not NDEBUG
+  // is defined.
+  abort();
 }
 
-void tns::StopExecutionAndLogStackTrace(v8::Isolate* isolate) { Assert(false, isolate); }
+void tns::Assert(bool condition, Isolate* isolate, std::string const& reason, const char* file,
+                 int line) {
+  (void)isolate;
+  if (condition) [[likely]] {
+    return;
+  }
+  std::string location =
+      std::string(file != nullptr ? file : "<unknown location>") + ":" + std::to_string(line);
+  tns::Fatal(location.c_str(), reason.empty() ? "assertion failed" : reason);
+}
 
 namespace tns {
 Local<v8::FunctionTemplate> NewFunctionTemplate(v8::Isolate* isolate, v8::FunctionCallback callback,

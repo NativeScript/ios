@@ -1,29 +1,147 @@
 #include "ArgConverter.h"
 #include <Foundation/Foundation.h>
+#include <algorithm>
+#include <optional>
 #include <sstream>
+#include "ClassBuilder.h"
 #include "DictionaryAdapter.h"
+#include "ExternalMemory.h"
 #include "Helpers.h"
 #include "Interop.h"
 #include "NSExceptionSupport.h"
 #include "NativeScriptException.h"
 #include "ObjectManager.h"
 #include "Runtime.h"
-#include "RuntimeConfig.h"
+#include "WrapperLifetime.h"
+#include "WrapperLifetimeCanary.h"
 
 using namespace v8;
 using namespace std;
 
 namespace tns {
 
-void ArgConverter::Init(Local<Context> context, NamedPropertyGetterCallback structPropertyGetter,
-                        NamedPropertySetterCallbackV2 structPropertySetter) {
+namespace {
+
+// -allowsWeakReference answers NO once deallocation has begun, and for the
+// rare classes that refuse weak references altogether. Runs before `obj` has
+// a cached wrapper, so nothing here may be a message a JS class implements:
+// it would re-enter MethodCallback for the same object.
+bool IsDeallocating(id obj) {
+  static SEL allowsWeakReference = sel_registerName("allowsWeakReference");
+  Class nativeClass = ClassBuilder::FindNativeClass(object_getClass(obj));
+  // class_getMethodImplementation answers the forwarding IMP for a selector
+  // the class lacks.
+  if (!class_respondsToSelector(nativeClass, allowsWeakReference)) {
+    return false;
+  }
+  IMP imp = class_getMethodImplementation(nativeClass, allowsWeakReference);
+  return !((BOOL (*)(id, SEL))imp)(obj, allowsWeakReference);
+}
+
+// Clang's method family rule: optional leading underscores, then the family
+// name, then the end of the selector's first piece or anything but a
+// lowercase letter.
+bool InMethodFamily(SEL selector, const char* family) {
+  const char* name = sel_getName(selector);
+  while (*name == '_') {
+    name++;
+  }
+  size_t length = strlen(family);
+  return strncmp(name, family, length) == 0 && (name[length] < 'a' || name[length] > 'z');
+}
+
+bool IsKVOSubclassOf(Class klass, Class base) {
+  static const char prefix[] = "NSKVONotifying_";
+  return class_getSuperclass(klass) == base &&
+         strncmp(class_getName(klass), prefix, sizeof(prefix) - 1) == 0;
+}
+
+// Canary mode: constructors of wrappers that carry the canary handlers, per
+// CanaryKind (kNone has none).
+struct CanaryWrapperConstructors {
+  static constexpr size_t kKinds = 3;
+  // The empty instance's, for canaries.
+  std::unique_ptr<Persistent<v8::Function>> emptyInstance[kKinds];
+  // Shaped like a native class constructor's instances, whose template is
+  // configured for one kind only (WrapperLifetimeCanary::NativeInstancesKind).
+  std::unique_ptr<Persistent<v8::Function>> constructedInstance[kKinds];
+};
+
+}  // namespace
+
+NativeCallbackSelf::NativeCallbackSelf(Local<Context> context, id self)
+    : isolate_(v8::Isolate::GetCurrent()) {
+  auto cache = Caches::Get(isolate_);
+  auto it = cache->Instances.find(self);
+  if (it != cache->Instances.end() && it->second->IsEmpty()) {
+    // A dead wrapper whose release is queued (WrapperLifetime): rebuild below.
+    cache->Instances.erase(it);
+    it = cache->Instances.end();
+  }
+  if (it != cache->Instances.end()) {
+    receiver_ = it->second->Get(isolate_).As<Object>();
+    WrapperLifetime::EscapeValue(isolate_, receiver_);
+  } else {
+    receiver_ = ArgConverter::WrapNativeCallbackSelf(context, self, &borrowed_);
+  }
+}
+
+// The object is gone once the native call returns, so a borrowed receiver JS
+// kept must read as released.
+NativeCallbackSelf::~NativeCallbackSelf() {
+  if (borrowed_ != nullptr && tns::GetValue(isolate_, receiver_) == borrowed_) {
+    tns::MarkReleased(isolate_, receiver_, tns::ReleasedReason::kDeallocated);
+    delete borrowed_;
+  }
+}
+
+void ArgConverter::Init(Local<Context> context) {
   Isolate* isolate = v8::Isolate::GetCurrent();
   auto cache = Caches::Get(isolate);
   cache->EmptyObjCtorFunc = std::make_unique<Persistent<v8::Function>>(
-      isolate, ArgConverter::CreateEmptyInstanceFunction(context));
-  cache->EmptyStructCtorFunc = std::make_unique<Persistent<v8::Function>>(
-      isolate, ArgConverter::CreateEmptyInstanceFunction(context, structPropertyGetter,
-                                                         structPropertySetter));
+      isolate, ArgConverter::CreateEmptyInstanceFunction(context, CanaryKind::kNone));
+  if (GetWrapperLifetimeMode() != WrapperLifetimeMode::kCanary) {
+    return;
+  }
+  CanaryWrapperConstructors* canary = Caches::StateFor<CanaryWrapperConstructors>(isolate);
+  if (canary == nullptr) {
+    return;
+  }
+  for (CanaryKind kind : {CanaryKind::kPlain, CanaryKind::kExtended}) {
+    size_t index = static_cast<size_t>(kind);
+    canary->emptyInstance[index] = std::make_unique<Persistent<v8::Function>>(
+        isolate, ArgConverter::CreateEmptyInstanceFunction(context, kind));
+    Local<FunctionTemplate> constructedTemplate = FunctionTemplate::New(isolate);
+    constructedTemplate->InstanceTemplate()->SetInternalFieldCount(1);
+    WrapperLifetimeCanary::ConfigureInstanceTemplate(constructedTemplate->InstanceTemplate(), kind);
+    Local<v8::Function> constructedFunc;
+    tns::Assert(constructedTemplate->GetFunction(context).ToLocal(&constructedFunc), isolate);
+    canary->constructedInstance[index] =
+        std::make_unique<Persistent<v8::Function>>(isolate, constructedFunc);
+  }
+}
+
+Persistent<v8::Function>* ArgConverter::EmptyInstanceFunction(Isolate* isolate, CanaryKind kind) {
+  if (kind != CanaryKind::kNone) {
+    CanaryWrapperConstructors* canary =
+        Caches::ExistingStateFor<CanaryWrapperConstructors>(isolate);
+    size_t index = static_cast<size_t>(kind);
+    tns::Assert(canary != nullptr && canary->emptyInstance[index] != nullptr, isolate);
+    return canary->emptyInstance[index].get();
+  }
+  return Caches::Get(isolate)->EmptyObjCtorFunc.get();
+}
+
+[[noreturn]] static void ThrowInvalidReceiver(Isolate* isolate, Class klass, const MethodMeta* meta,
+                                              const std::string& receiverDescription) {
+  const char* selectorStr = meta ? meta->selectorAsString() : "<unknown>";
+  const char* jsNameStr = meta ? meta->jsName() : "<unknown>";
+  const char* classNameStr = klass ? class_getName(klass) : "<unknown>";
+  std::string message = std::string("Cannot call method '") + jsNameStr + "' on " +
+                        receiverDescription + " (class: " + classNameStr +
+                        ", selector: " + selectorStr + ").";
+  throw NativeScriptException(isolate, v8::Exception::TypeError(tns::ToV8String(isolate, message)),
+                              message);
 }
 
 Local<Value> ArgConverter::Invoke(Local<Context> context, Class klass, Local<Object> receiver,
@@ -33,25 +151,22 @@ Local<Value> ArgConverter::Invoke(Local<Context> context, Class klass, Local<Obj
   Class allocKlass = nil;
   bool instanceMethod = !receiver.IsEmpty();
   bool callSuper = false;
+  WrapperLifetime::DrainAtCallEntry(isolate);
   if (instanceMethod) {
     BaseDataWrapper* wrapper = tns::GetValue(isolate, receiver);
+    WrapperLifetime::Escape(wrapper);
 
     if (wrapper == nullptr) {
-      // During fast view churn like HMR in development, JS objects can outlive their
-      // native wrappers briefly. In Debug, throw a catchable JS error instead of crashing.
-      // In Release, assert so crash reporting can capture unexpected cases.
-      if (RuntimeConfig.IsDebug) {
-        const char* selectorStr = meta ? meta->selectorAsString() : "<unknown>";
+      tns::ReleasedReason releasedReason = tns::GetReleasedReason(receiver);
+      if (releasedReason != tns::ReleasedReason::kNone) {
         const char* jsNameStr = meta ? meta->jsName() : "<unknown>";
-        const char* classNameStr = klass ? class_getName(klass) : "<unknown>";
-        std::string errMsg = std::string("Cannot call method '") + jsNameStr +
-                             "' on a disposed native object (class: " + classNameStr +
-                             ", selector: " + selectorStr +
-                             "). This can happen during HMR or fast view churn.";
-        throw NativeScriptException(isolate, errMsg);
-      } else {
-        tns::Assert(false, isolate);
+        tns::ThrowReleasedObject(isolate, releasedReason,
+                                 std::string("method '") + jsNameStr + "' receiver");
       }
+      ThrowInvalidReceiver(isolate, klass, meta,
+                           receiver->InternalFieldCount() > 0
+                               ? "a receiver that has no native object"
+                               : "a receiver that is not a native object");
     }
 
     if (wrapper->Type() == WrapperType::ObjCAllocObject) {
@@ -66,18 +181,9 @@ Local<Value> ArgConverter::Invoke(Local<Context> context, Class klass, Local<Obj
       // For extended classes we will call the base method
       callSuper = isMethodCallback && it != cache->ClassPrototypes.end();
     } else {
-      if (RuntimeConfig.IsDebug) {
-        const char* selectorStr = meta ? meta->selectorAsString() : "<unknown>";
-        const char* jsNameStr = meta ? meta->jsName() : "<unknown>";
-        const char* classNameStr = klass ? class_getName(klass) : "<unknown>";
-        std::string errMsg = std::string("Unexpected receiver wrapper type ") +
-                             std::to_string((int)wrapper->Type()) + " for method '" + jsNameStr +
-                             "' (class: " + classNameStr + ", selector: " + selectorStr +
-                             "). This can happen during HMR or fast view churn.";
-        throw NativeScriptException(isolate, errMsg);
-      } else {
-        tns::Assert(false, isolate);
-      }
+      ThrowInvalidReceiver(isolate, klass, meta,
+                           "a receiver that is not a native object instance (wrapper type " +
+                               std::to_string((int)wrapper->Type()) + ")");
     }
   }
 
@@ -111,33 +217,32 @@ Local<Value> ArgConverter::Invoke(Local<Context> context, Class klass, Local<Obj
   }
 
   if (allocKlass != nil) {
-    // The +1 belongs to the initializer invoked below, which consumes it. Nothing
-    // between here and that call may throw, or the reference is lost.
+    // The +1 belongs to the initializer invoked below, which consumes it. If
+    // converting the arguments throws, CallFunction releases it instead.
     target = [allocKlass alloc];
   }
 
-  ObjCMethodCall methodCall(context, meta, target, klass, args, callSuper);
+  ObjCMethodCall methodCall(context, meta, target, klass, args, callSuper, allocKlass != nil);
   return Interop::CallFunction(methodCall);
 }
 
 Local<Value> ArgConverter::ConvertArgument(Local<Context> context, BaseDataWrapper* wrapper,
-                                           bool skipGCRegistration,
                                            const std::vector<std::string>& additionalProtocols) {
   Isolate* isolate = v8::Isolate::GetCurrent();
   if (wrapper == nullptr) {
     return Null(isolate);
   }
 
-  Local<Value> result =
-      CreateJsWrapper(context, wrapper, Local<Object>(), skipGCRegistration, additionalProtocols);
+  Local<Value> result = CreateJsWrapper(context, wrapper, Local<Object>(), additionalProtocols);
   return result;
 }
 
 Local<Private> ArgConverter::GetEscapeExceptionBrand(Isolate* isolate) {
   auto cache = Caches::Get(isolate);
   // Caches::Get never returns null — after isolate removal it returns a dummy
-  // cache — so validity is the real liveness check before touching V8 state.
-  if (cache == nullptr || !cache->IsValid()) {
+  // cache, which reads as tearing down — so the flag is the real liveness check
+  // before touching V8 state.
+  if (cache == nullptr || cache->IsTearingDown()) {
     return Local<Private>();
   }
   if (cache->EscapeExceptionBrand == nullptr) {
@@ -290,13 +395,13 @@ id ArgConverter::HandleBoundaryException(Local<Context> context, TryCatch& tc) {
 
 void ArgConverter::MethodCallback(ffi_cif* cif, void* retValue, void** argValues, void* userData) {
   MethodCallbackWrapper* data = static_cast<MethodCallbackWrapper*>(userData);
+  // Owned by this call, which gives it up on every path unless it answers it.
+  id consumedArgument =
+      data->consumedArgumentIndex_ < 0
+          ? nil
+          : *static_cast<id*>(argValues[data->initialParamIndex_ + data->consumedArgumentIndex_]);
 
   Isolate* isolate = data->isolateWrapper_.Isolate();
-
-  if (!data->isolateWrapper_.IsValid()) {
-    memset(retValue, 0, cif->rtype->size);
-    return;
-  }
 
   // Declared before all V8 scopes: an ObjC exception must never unwind through a
   // live V8 scope (Locker/HandleScope/Context::Scope). A branded escape caught
@@ -305,6 +410,16 @@ void ArgConverter::MethodCallback(ffi_cif* cif, void* retValue, void** argValues
   NSException* __strong pendingThrow = nil;
 
   {
+    // Outlives the Locker: a runtime torn down while this thread waits for the
+    // lock cannot dispose the isolate before the wait is over. Free when this
+    // thread has already entered the isolate.
+    IsolatePin pin = data->isolateWrapper_.Pin();
+    if (!pin || !data->isolateWrapper_.IsValid()) {
+      memset(retValue, 0, cif->rtype->size);
+      [consumedArgument release];
+      return;
+    }
+
     v8::Locker locker(isolate);
     // Checked again with the isolate locked: a runtime being destroyed holds
     // this lock while it removes its caches, so the check above can pass and
@@ -313,6 +428,7 @@ void ArgConverter::MethodCallback(ffi_cif* cif, void* retValue, void** argValues
     // what makes this second look reliable.
     if (!data->isolateWrapper_.IsValid()) {
       memset(retValue, 0, cif->rtype->size);
+      [consumedArgument release];
       return;
     }
     Isolate::Scope isolate_scope(isolate);
@@ -349,18 +465,12 @@ void ArgConverter::MethodCallback(ffi_cif* cif, void* retValue, void** argValues
       }
     }
 
-    Local<Object> thiz = context->Global();
+    // Blocks and C function pointers have no receiver.
+    std::optional<NativeCallbackSelf> receiver;
     if (data->initialParamIndex_ > 1) {
-      id self_ = *static_cast<const id*>(argValues[0]);
-      auto it = cache->Instances.find(self_);
-      if (it != cache->Instances.end()) {
-        thiz = it->second->Get(data->isolateWrapper_.Isolate()).As<Object>();
-      } else {
-        ObjCDataWrapper* wrapper = new ObjCDataWrapper(self_);
-        thiz = ArgConverter::CreateJsWrapper(context, wrapper, Local<Object>(), true).As<Object>();
-        tns::DeleteWrapperIfUnused(isolate, thiz, wrapper);
-      }
+      receiver.emplace(context, *static_cast<const id*>(argValues[0]));
     }
+    Local<Object> thiz = receiver ? receiver->Get() : context->Global();
 
     Local<Value> result;
     Local<v8::Function> callback = poCallback->Get(isolate).As<v8::Function>();
@@ -434,10 +544,19 @@ void ArgConverter::MethodCallback(ffi_cif* cif, void* retValue, void** argValues
       if (!success) {
         memset(retValue, 0, cif->rtype->size);
       } else {
-        ArgConverter::SetValue(context, retValue, result, data->typeEncoding_);
+        bool writtenUnowned = ArgConverter::SetValue(context, retValue, cif->rtype->size, result,
+                                                     data->typeEncoding_);
+        ArgConverter::RetainOwnedResult(data->returnOwnership_, argValues, retValue, writtenUnowned,
+                                        consumedArgument);
       }
     } else {
       memset(retValue, 0, cif->rtype->size);
+    }
+
+    // A wrapper JS made for the consumed argument holds a reference of its own.
+    if (consumedArgument != nil && !(Interop::IsObjectEncoding(data->typeEncoding_) &&
+                                     *static_cast<id*>(retValue) == consumedArgument)) {
+      [consumedArgument release];
     }
   }  // all V8 scopes destruct here
 
@@ -446,16 +565,54 @@ void ArgConverter::MethodCallback(ffi_cif* cif, void* retValue, void** argValues
   }
 }
 
-void ArgConverter::SetValue(Local<Context> context, void* retValue, Local<Value> value,
-                            const TypeEncoding* typeEncoding) {
-  if (typeEncoding->type == BinaryTypeEncodingType::VoidEncoding) {
+// An owned result SetValue wrote at +0 gets a reference of its own, except a
+// receiver answered in place of itself: that is the reference the caller
+// passed in. The receiver is never released when another object is answered
+// instead: a super initializer that substituted it already did, and nothing
+// here can tell that case apart.
+void ArgConverter::RetainOwnedResult(NativeReturnOwnership ownership, void** argValues,
+                                     void* retValue, bool writtenUnowned, id consumedArgument) {
+  if (ownership == NativeReturnOwnership::Unowned || !writtenUnowned) {
     return;
   }
 
-  if (value.IsEmpty() || value->IsNullOrUndefined()) {
-    void* nullPtr = nullptr;
-    *(ffi_arg*)retValue = (unsigned long)nullPtr;
+  id returned = *static_cast<id*>(retValue);
+  if (returned == nil || returned == consumedArgument ||
+      (ownership == NativeReturnOwnership::ReplacesReceiver &&
+       returned == *static_cast<id*>(argValues[0]))) {
     return;
+  }
+
+  [returned retain];
+}
+
+NativeReturnOwnership ArgConverter::ReturnOwnership(SEL selector, const MethodMeta* meta) {
+  bool isInitializer = meta != nullptr ? meta->isInitializer() : InMethodFamily(selector, "init");
+  if (Interop::ConsumesReceiver(selector, isInitializer)) {
+    return NativeReturnOwnership::ReplacesReceiver;
+  }
+
+  bool owned = meta != nullptr
+                   ? meta->ownsReturnedCocoaObject()
+                   : InMethodFamily(selector, "copy") || InMethodFamily(selector, "mutableCopy") ||
+                         InMethodFamily(selector, "new") || Interop::ReturnsRetained(selector);
+  return owned ? NativeReturnOwnership::Owned : NativeReturnOwnership::Unowned;
+}
+
+bool ArgConverter::SetValue(Local<Context> context, void* retValue, size_t returnSize,
+                            Local<Value> value, const TypeEncoding* typeEncoding) {
+  if (typeEncoding->type == BinaryTypeEncodingType::VoidEncoding) {
+    return false;
+  }
+
+  // Runs inside an ffi closure, where a C++ throw cannot propagate; a revoked
+  // proxy returns nil. libffi sizes the return slot to at least ffi_arg even
+  // for narrower types, and the full slot must be written.
+  Local<Value> original = value;
+  value = tns::UnwrapProxy(value);
+  if (value.IsEmpty() || value->IsNullOrUndefined()) {
+    memset(retValue, 0, std::max(returnSize, sizeof(ffi_arg)));
+    return false;
   }
 
   Isolate* isolate = v8::Isolate::GetCurrent();
@@ -466,52 +623,52 @@ void ArgConverter::SetValue(Local<Context> context, void* retValue, Local<Value>
   if (tns::IsBool(value)) {
     bool boolValue = value.As<v8::Boolean>()->Value();
     *(ffi_arg*)retValue = (bool)boolValue;
-    return;
+    return false;
   } else if (tns::IsNumber(value)) {
     double numValue = tns::ToNumber(isolate, value);
     switch (type) {
       case BinaryTypeEncodingType::UShortEncoding: {
         *static_cast<unsigned short*>(retValue) = (unsigned short)numValue;
-        return;
+        return false;
       }
       case BinaryTypeEncodingType::ShortEncoding: {
         *static_cast<short*>(retValue) = (short)numValue;
-        return;
+        return false;
       }
       case BinaryTypeEncodingType::UIntEncoding: {
         *static_cast<unsigned int*>(retValue) = (unsigned int)numValue;
-        return;
+        return false;
       }
       case BinaryTypeEncodingType::IntEncoding: {
         *static_cast<int*>(retValue) = (int)numValue;
-        return;
+        return false;
       }
       case BinaryTypeEncodingType::ULongEncoding: {
         *static_cast<unsigned long*>(retValue) = (unsigned long)numValue;
-        return;
+        return false;
       }
       case BinaryTypeEncodingType::LongEncoding: {
         *static_cast<long*>(retValue) = (long)numValue;
-        return;
+        return false;
       }
       case BinaryTypeEncodingType::ULongLongEncoding: {
         *static_cast<unsigned long long*>(retValue) = (unsigned long long)numValue;
-        return;
+        return false;
       }
       case BinaryTypeEncodingType::LongLongEncoding: {
         *static_cast<long long*>(retValue) = (long long)numValue;
-        return;
+        return false;
       }
       case BinaryTypeEncodingType::FloatEncoding: {
         *static_cast<float*>(retValue) = (float)numValue;
-        return;
+        return false;
       }
       case BinaryTypeEncodingType::DoubleEncoding: {
         *static_cast<double*>(retValue) = numValue;
-        return;
+        return false;
       }
       default:
-        return;
+        return false;
     }
   } else if (value->IsString()) {
     if (type == BinaryTypeEncodingType::IdEncoding ||
@@ -522,7 +679,7 @@ void ArgConverter::SetValue(Local<Context> context, void* retValue, Local<Value>
       auto ref = CFBridgingRetain(data);
       *(CFTypeRef*)retValue = ref;
       CFRelease(ref);
-      return;
+      return true;
     }
   } else if (value->IsObject()) {
     if (type == BinaryTypeEncodingType::InterfaceDeclarationReference ||
@@ -531,17 +688,27 @@ void ArgConverter::SetValue(Local<Context> context, void* retValue, Local<Value>
       BaseDataWrapper* baseWrapper = tns::GetValue(isolate, value);
       if (baseWrapper != nullptr && baseWrapper->Type() == WrapperType::ObjCObject) {
         ObjCDataWrapper* wrapper = static_cast<ObjCDataWrapper*>(baseWrapper);
+        WrapperLifetime::Escape(wrapper);
         id data = wrapper->Data();
         memset(retValue, 0, sizeof(id));
         *static_cast<id __strong*>(retValue) = data;
-        return;
+        return true;
       } else {
-        id adapter = [[DictionaryAdapter alloc] initWithJSObject:value.As<Object>()
-                                                         isolate:isolate];
+        // Native code receives this value outside any JS frame, so a released
+        // wrapper is reported (never thrown) and returned as nil.
+        tns::ReleasedReason releasedReason = tns::GetReleasedReason(value);
+        if (releasedReason != tns::ReleasedReason::kNone) {
+          tns::ReportReleasedObject(isolate, value, releasedReason, "method return value", false);
+          memset(retValue, 0, sizeof(id));
+          return false;
+        }
+        id adapter = [[DictionaryAdapter alloc]
+            initWithJSObject:tns::ProxyReadSource(original, value).As<Object>()
+                     isolate:isolate];
         memset(retValue, 0, sizeof(id));
         *static_cast<id __strong*>(retValue) = adapter;
         // CFAutorelease(adapter);
-        return;
+        return false;
       }
     } else if (type == BinaryTypeEncodingType::StructDeclarationReference) {
       BaseDataWrapper* baseWrapper = tns::GetValue(isolate, value);
@@ -550,27 +717,30 @@ void ArgConverter::SetValue(Local<Context> context, void* retValue, Local<Value>
         const Meta* meta = ArgConverter::GetMeta(structName);
         tns::Assert(meta != nullptr && meta->type() == MetaType::Struct, isolate);
         const StructMeta* structMeta = static_cast<const StructMeta*>(meta);
-        StructInfo structInfo = FFICall::GetStructInfo(structMeta);
+        const StructInfo& structInfo = FFICall::GetStructInfo(structMeta);
         Interop::InitializeStruct(context, retValue, structInfo.Fields(), value);
-        return;
+        return false;
       } else if (baseWrapper->Type() == WrapperType::Struct) {
         StructWrapper* structWrapper = static_cast<StructWrapper*>(baseWrapper);
         size_t size = structWrapper->StructInfo().FFIType()->size;
         void* data = structWrapper->Data();
         memcpy(retValue, data, size);
-        return;
+        return false;
       }
     }
   }
 
   // TODO: Handle other return types, i.e. assign the retValue parameter from the v8 result
   tns::Assert(false, isolate);
+  return false;
 }
 
 void ArgConverter::ConstructObject(Local<Context> context, const FunctionCallbackInfo<Value>& info,
-                                   Class klass, const InterfaceMeta* interfaceMeta) {
+                                   Class klass, const InterfaceMeta* interfaceMeta,
+                                   CanaryKind thisKind) {
   Isolate* isolate = v8::Isolate::GetCurrent();
   tns::Assert(klass != nullptr, isolate);
+  WrapperLifetime::DrainAtCallEntry(isolate);
 
   id result = nil;
   // A Caches::Instances entry owns exactly one reference to the object it maps
@@ -617,23 +787,57 @@ void ArgConverter::ConstructObject(Local<Context> context, const FunctionCallbac
   auto cache = Caches::Get(isolate);
   auto poInstance = ArgConverter::FindCachedInstance(isolate, cache, result);
   if (poInstance != nullptr) {
+    // Read before the release below: when it drops a DictionaryAdapter's last
+    // reference, the adapter's -dealloc resets this handle.
+    Local<Value> cached = poInstance->Get(isolate);
     // An initializer that answered with an already wrapped object (a singleton,
     // a tagged pointer, a cached cluster instance) leaves us holding a +1 the
     // existing entry has no use for.
-    if (resultIsOwned) {
+    if (Interop::ReleasesCachedOwnedReturn(resultIsOwned, OwnedReturnReceiver::AllocatedForCall)) {
       [result release];
     }
-    info.GetReturnValue().Set(poInstance->Get(isolate));
+    info.GetReturnValue().Set(cached);
   } else {
     ObjCDataWrapper* wrapper = new ObjCDataWrapper(result);
     Local<Object> thiz = info.This();
     Local<Context> context = cache->GetContext();
+    CanaryKind kind = thisKind;
+    CanaryKind resultKind = WrapperLifetimeCanary::KindOf(result);
+    if (resultKind != CanaryKind::kNone && resultKind != kind) {
+      // A canary needs handlers `this` was built without: returning another
+      // object makes it the result of `new`, and `this` after super().
+      CanaryWrapperConstructors* canary = Caches::StateFor<CanaryWrapperConstructors>(isolate);
+      size_t index = static_cast<size_t>(resultKind);
+      tns::Assert(canary != nullptr && canary->constructedInstance[index] != nullptr, isolate);
+      Local<Object> replacement =
+          NewEmptyInstance(context, canary->constructedInstance[index].get());
+      bool success;
+      if (!replacement->SetPrototype(context, thiz->GetPrototype()).To(&success) || !success) {
+        tns::Assert(false, isolate);
+      }
+      thiz = replacement;
+      info.GetReturnValue().Set(thiz);
+      kind = resultKind;
+    }
     tns::SetValue(isolate, thiz, wrapper);
     std::shared_ptr<Persistent<Value>> poThiz = ObjectManager::Register(context, thiz);
     cache->Instances.emplace(result, poThiz);
-    if (!resultIsOwned) {
+    // An initializer can answer with an existing object whose release is still
+    // waiting (see CreateJsWrapper).
+    bool tookOver = ObjectManager::TakeDeferredRelease(isolate, result);
+    if (tookOver && resultIsOwned) {
+      [result release];
+    } else if (!tookOver && !resultIsOwned) {
       [result retain];
     }
+    if (tookOver) {
+      // Only releases of objects that first reached JS on the runtime's
+      // thread are ever queued.
+      wrapper->SetBornOnRuntimeThread();
+      ObjectManager::ProtectIfNativelyRetained(isolate, result, wrapper);
+    }
+    WrapperLifetime::Adopt(isolate, wrapper, poThiz, result, kind);
+    ExternalMemory::ChargeEstimatedSize(isolate, thiz);
   }
 }
 
@@ -647,7 +851,9 @@ const MethodMeta* ArgConverter::FindInitializer(Local<Context> context, Class kl
   std::vector<Local<Value>> initializerArgs;
   std::string constructorTokens;
   if (info.Length() == 1 && info[0]->IsObject() && tns::GetValue(isolate, info[0]) == nullptr) {
-    initializerArgs = GetInitializerArgs(info[0].As<Object>(), constructorTokens);
+    Local<Value> initializer = tns::UnwrapProxyOrThrow(isolate, info[0]);
+    initializerArgs = GetInitializerArgs(tns::ProxyReadSource(info[0], initializer).As<Object>(),
+                                         constructorTokens);
   }
 
   std::shared_ptr<Caches> cache = Caches::Get(isolate);
@@ -729,6 +935,8 @@ bool ArgConverter::CanInvoke(Local<Context> context, const MethodMeta* candidate
 
 bool ArgConverter::CanInvoke(Local<Context> context, const TypeEncoding* typeEncoding,
                              Local<Value> arg) {
+  // A revoked proxy matches anything so marshalling reports it as such.
+  arg = tns::UnwrapProxy(arg);
   if (arg.IsEmpty() || arg->IsNullOrUndefined()) {
     return true;
   }
@@ -807,32 +1015,33 @@ std::vector<Local<Value>> ArgConverter::GetInitializerArgs(Local<Object> obj,
                                                            std::string& constructorTokens) {
   std::vector<Local<Value>> args;
   constructorTokens = "";
-  Local<Context> context;
-  bool success = obj->GetCreationContext(v8::Isolate::GetCurrent()).ToLocal(&context);
-  tns::Assert(success);
   Isolate* isolate = v8::Isolate::GetCurrent();
+  Local<Context> context = tns::GetCreationContextOrCurrent(isolate, obj);
   Local<v8::Array> properties;
-  if (obj->GetOwnPropertyNames(context).ToLocal(&properties)) {
-    std::stringstream ss;
-    for (uint32_t i = 0; i < properties->Length(); i++) {
-      Local<Value> propertyName;
-      if (properties->Get(context, i).ToLocal(&propertyName)) {
-        std::string name = tns::ToString(isolate, propertyName);
-        ss << name << ":";
-        Local<Value> propertyValue;
-        bool ok = obj->Get(context, propertyName).ToLocal(&propertyValue);
-        tns::Assert(ok, isolate);
-        args.push_back(propertyValue);
-      }
-    }
-    constructorTokens = ss.str();
+  TryCatch tc(isolate);
+  if (!obj->GetOwnPropertyNames(context).ToLocal(&properties)) {
+    throw NativeScriptException(isolate, tc, "Cannot read initializer object");
   }
+  std::stringstream ss;
+  for (uint32_t i = 0; i < properties->Length(); i++) {
+    Local<Value> propertyName;
+    if (properties->Get(context, i).ToLocal(&propertyName)) {
+      std::string name = tns::ToString(isolate, propertyName);
+      ss << name << ":";
+      Local<Value> propertyValue;
+      if (!obj->Get(context, propertyName).ToLocal(&propertyValue)) {
+        throw NativeScriptException(isolate, tc, "Cannot read initializer object");
+      }
+      args.push_back(propertyValue);
+    }
+  }
+  constructorTokens = ss.str();
 
   return args;
 }
 
 Local<Value> ArgConverter::CreateJsWrapper(Local<Context> context, BaseDataWrapper* wrapper,
-                                           Local<Object> receiver, bool skipGCRegistration,
+                                           Local<Object> receiver,
                                            const std::vector<std::string>& additionalProtocols) {
   Isolate* isolate = v8::Isolate::GetCurrent();
 
@@ -840,35 +1049,15 @@ Local<Value> ArgConverter::CreateJsWrapper(Local<Context> context, BaseDataWrapp
     return Null(isolate);
   }
 
-  if (wrapper->Type() == WrapperType::Struct) {
-    if (receiver.IsEmpty()) {
-      std::shared_ptr<Persistent<Value>> poStruct = CreateEmptyStruct(context);
-      receiver = poStruct->Get(isolate).As<Object>();
-    }
-
-    StructWrapper* structWrapper = static_cast<StructWrapper*>(wrapper);
-    StructInfo structInfo = structWrapper->StructInfo();
-    auto cache = Caches::Get(isolate);
-    Local<v8::Function> structCtorFunc = cache->StructCtorInitializer(context, structInfo);
-    Local<Value> proto;
-    bool success =
-        structCtorFunc->Get(context, tns::ToV8String(isolate, "prototype")).ToLocal(&proto);
-
-    if (success && !proto.IsEmpty()) {
-      success = receiver->SetPrototype(context, proto).FromMaybe(false);
-      tns::Assert(success, isolate);
-    }
-
-    tns::SetValue(isolate, receiver, structWrapper);
-
-    return receiver;
-  }
+  // Struct objects come from Interop::StructToValue or a struct constructor,
+  // never from here: their shape and lifetime are per struct type.
+  tns::Assert(wrapper->Type() != WrapperType::Struct, isolate);
 
   if (wrapper->Type() == WrapperType::ObjCAllocObject) {
     ObjCAllocDataWrapper* allocDataWrapper = static_cast<ObjCAllocDataWrapper*>(wrapper);
     Class klass = allocDataWrapper->Klass();
 
-    std::shared_ptr<Persistent<Value>> poValue = CreateEmptyObject(context, false);
+    std::shared_ptr<Persistent<Value>> poValue = CreateEmptyObject(context, CanaryKind::kNone);
     receiver = poValue->Get(isolate).As<Object>();
 
     const Meta* meta = FindMeta(klass);
@@ -908,14 +1097,34 @@ Local<Value> ArgConverter::CreateJsWrapper(Local<Context> context, BaseDataWrapp
   auto cache = Caches::Get(isolate);
   if (receiver.IsEmpty()) {
     auto it = cache->Instances.find(target);
+    if (it != cache->Instances.end() && it->second->IsEmpty()) {
+      // The wrapper died and its release is still queued (WrapperLifetime);
+      // the queue entry keeps its own retain, so a new wrapper starts over.
+      cache->Instances.erase(it);
+      it = cache->Instances.end();
+    }
     if (it != cache->Instances.end()) {
       receiver = it->second->Get(isolate).As<Object>();
+      WrapperLifetime::EscapeValue(isolate, receiver);
     } else {
-      std::shared_ptr<Persistent<Value>> poValue = CreateEmptyObject(context, skipGCRegistration);
+      CanaryKind kind = WrapperLifetimeCanary::KindOf(target);
+      std::shared_ptr<Persistent<Value>> poValue = CreateEmptyObject(context, kind);
       receiver = poValue->Get(isolate).As<Object>();
       tns::SetValue(isolate, receiver, wrapper);
       cache->Instances.emplace(target, poValue);
-      [target retain];
+      // An extended class reads its retain count to decide whether native
+      // code owns the object, so a pending release is taken over, not stacked.
+      if (!ObjectManager::TakeDeferredRelease(isolate, target)) {
+        [target retain];
+      } else if (wrapper->Type() == WrapperType::ObjCObject) {
+        ObjCDataWrapper* objcWrapper = static_cast<ObjCDataWrapper*>(wrapper);
+        objcWrapper->SetBornOnRuntimeThread();
+        ObjectManager::ProtectIfNativelyRetained(isolate, target, objcWrapper);
+      }
+      if (wrapper->Type() == WrapperType::ObjCObject) {
+        WrapperLifetime::Adopt(isolate, static_cast<ObjCDataWrapper*>(wrapper), poValue, target,
+                               kind);
+      }
     }
   } else {
     tns::SetValue(isolate, receiver, wrapper);
@@ -925,6 +1134,11 @@ Local<Value> ArgConverter::CreateJsWrapper(Local<Context> context, BaseDataWrapp
   const Meta* meta = FindMeta(klass, typeEncoding);
   if (meta != nullptr) {
     auto it = cache->ClassPrototypes.find(std::string_view(object_getClassName(target)));
+    // A key-value observed object is an instance of a notifying subclass,
+    // which has no prototype of its own.
+    if (it == cache->ClassPrototypes.end() && IsKVOSubclassOf(object_getClass(target), klass)) {
+      it = cache->ClassPrototypes.find(std::string_view(class_getName(klass)));
+    }
     if (it != cache->ClassPrototypes.end()) {
       // for debugging rlv cell handling:
       // NSString* message = [NSString stringWithFormat:@"ArgConverter::CreateJsWrapper FindMeta:
@@ -972,22 +1186,52 @@ std::shared_ptr<Persistent<Value>> ArgConverter::FindCachedInstance(
   if (it == cache->Instances.end()) {
     return nullptr;
   }
+  if (it->second->IsEmpty()) {
+    // A dead wrapper whose release is queued (WrapperLifetime).
+    cache->Instances.erase(it);
+    return nullptr;
+  }
 
   BaseDataWrapper* wrapper = tns::GetValue(isolate, it->second->Get(isolate));
+  WrapperLifetime::Escape(wrapper);
   if (wrapper != nullptr && wrapper->Type() == WrapperType::ObjCObject) {
     Class expected = static_cast<ObjCDataWrapper*>(wrapper)->Klass();
     // A KVO-style isa swizzle replaces the class in place but keeps -class
-    // answering the original, so only an address that now belongs to a
-    // different object fails both comparisons. Dropping such an entry turns a
-    // wrapper that would otherwise be handed out with the wrong prototype into
-    // a plain cache miss, which rebuilds it correctly.
-    if (expected != nil && object_getClass(target) != expected && [target class] != expected) {
+    // answering the original, and a wrapper made while the object was
+    // key-value observed recorded the notifying subclass, which the object
+    // leaves when its last observer goes. So only an address that now belongs
+    // to a different object fails all three comparisons. Dropping such an
+    // entry turns a wrapper that would otherwise be handed out with the wrong
+    // prototype into a plain cache miss, which rebuilds it correctly.
+    Class current = object_getClass(target);
+    if (expected != nil && current != expected && [target class] != expected &&
+        !IsKVOSubclassOf(expected, current)) {
       cache->Instances.erase(it);
       return nullptr;
     }
   }
 
   return it->second;
+}
+
+Local<Object> ArgConverter::WrapCallbackSelf(Local<Context> context, id self) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  auto cache = Caches::Get(isolate);
+  auto it = cache->Instances.find(self);
+  if (it != cache->Instances.end() && it->second->IsEmpty()) {
+    // A dead wrapper whose release is queued (WrapperLifetime).
+    cache->Instances.erase(it);
+    it = cache->Instances.end();
+  }
+  if (it != cache->Instances.end()) {
+    Local<Object> existing = it->second->Get(isolate).As<Object>();
+    WrapperLifetime::EscapeValue(isolate, existing);
+    return existing;
+  }
+  ObjCDataWrapper* wrapper = new ObjCDataWrapper(self);
+  Local<Object> result = CreateJsWrapper(context, wrapper, Local<Object>()).As<Object>();
+  tns::DeleteWrapperIfUnused(isolate, result, wrapper);
+  return result;
 }
 
 const Meta* ArgConverter::FindMeta(Class klass, const TypeEncoding* typeEncoding) {
@@ -1076,23 +1320,58 @@ const ProtocolMeta* ArgConverter::FindProtocolMeta(Protocol* protocol) {
   return protocolMeta;
 }
 
-std::shared_ptr<Persistent<Value>> ArgConverter::CreateEmptyObject(Local<Context> context,
-                                                                   bool skipGCRegistration) {
+Local<Object> ArgConverter::WrapNativeCallbackSelf(Local<Context> context, id self,
+                                                   ObjCDataWrapper** borrowed) {
   Isolate* isolate = v8::Isolate::GetCurrent();
-  Persistent<v8::Function>* ctorFunc = Caches::Get(isolate)->EmptyObjCtorFunc.get();
-  tns::Assert(ctorFunc != nullptr, isolate);
-  return ArgConverter::CreateEmptyInstance(context, ctorFunc, skipGCRegistration);
+  auto cache = Caches::Get(isolate);
+  ObjCDataWrapper* wrapper = new ObjCDataWrapper(self);
+
+  if (IsDeallocating(self)) {
+    // Called from -dealloc: a retain cannot keep the object alive, so the
+    // wrapper is neither cached nor owning, and the caller detaches it.
+    wrapper->MarkBorrowed();
+    // Its writes reach the object's JS state through the canary handlers.
+    CanaryKind kind = WrapperLifetimeCanary::KindOf(self);
+    Local<Object> receiver = NewEmptyInstance(context, EmptyInstanceFunction(isolate, kind));
+    CreateJsWrapper(context, wrapper, receiver);
+    WrapperLifetimeCanary::Hydrate(isolate, receiver, kind);
+    *borrowed = wrapper;
+    return receiver;
+  }
+
+  Local<Object> result = CreateJsWrapper(context, wrapper, Local<Object>()).As<Object>();
+  if (tns::DeleteWrapperIfUnused(isolate, result, wrapper)) {
+    return result;
+  }
+  // Native code usually still holds the object (it is mid-initialization or
+  // owned by whoever called in), and its JS state must outlive this call: the
+  // handle stays strong until the Instances entry is the object's only owner.
+  // A wrapper a lifetime mode roots or makes a canary keeps the mode's own
+  // lifetime instead.
+  if (wrapper->LifetimeState() != nullptr) {
+    if (ObjectWeakCallbackState* state = WrapperLifetime::Relinquish(wrapper)) {
+      ObjectManager::ManageOwnership(isolate, wrapper, state);
+    }
+    return result;
+  }
+  auto it = cache->Instances.find(self);
+  if (it != cache->Instances.end() && it->second->IsWeak()) {
+    ObjectManager::ManageOwnership(isolate, wrapper,
+                                   it->second->ClearWeak<ObjectWeakCallbackState>());
+  }
+  return result;
 }
 
-std::shared_ptr<Persistent<Value>> ArgConverter::CreateEmptyStruct(Local<Context> context) {
+std::shared_ptr<Persistent<Value>> ArgConverter::CreateEmptyObject(Local<Context> context,
+                                                                   CanaryKind kind) {
   Isolate* isolate = v8::Isolate::GetCurrent();
-  Persistent<v8::Function>* ctorFunc = Caches::Get(isolate)->EmptyStructCtorFunc.get();
+  Persistent<v8::Function>* ctorFunc = EmptyInstanceFunction(isolate, kind);
   tns::Assert(ctorFunc != nullptr, isolate);
   return ArgConverter::CreateEmptyInstance(context, ctorFunc);
 }
 
-std::shared_ptr<Persistent<Value>> ArgConverter::CreateEmptyInstance(
-    Local<Context> context, Persistent<v8::Function>* ctorFunc, bool skipGCRegistration) {
+Local<Object> ArgConverter::NewEmptyInstance(Local<Context> context,
+                                             Persistent<v8::Function>* ctorFunc) {
   Isolate* isolate = v8::Isolate::GetCurrent();
   Local<v8::Function> emptyCtorFunc = ctorFunc->Get(isolate);
   Local<Value> value;
@@ -1100,33 +1379,25 @@ std::shared_ptr<Persistent<Value>> ArgConverter::CreateEmptyInstance(
       !value->IsObject()) {
     tns::Assert(false, isolate);
   }
-  Local<Object> result = value.As<Object>();
-
-  std::shared_ptr<Persistent<Value>> poValue;
-  if (!skipGCRegistration) {
-    poValue = ObjectManager::Register(context, result);
-  } else {
-    poValue = std::make_shared<Persistent<Value>>(isolate, result);
-  }
-
-  return poValue;
+  return value.As<Object>();
 }
 
-Local<v8::Function> ArgConverter::CreateEmptyInstanceFunction(
-    Local<Context> context, NamedPropertyGetterCallback propertyGetter,
-    NamedPropertySetterCallbackV2 propertySetter) {
+std::shared_ptr<Persistent<Value>> ArgConverter::CreateEmptyInstance(
+    Local<Context> context, Persistent<v8::Function>* ctorFunc) {
+  Local<Object> result = NewEmptyInstance(context, ctorFunc);
+  return ObjectManager::Register(context, result);
+}
+
+Local<v8::Function> ArgConverter::CreateEmptyInstanceFunction(Local<Context> context,
+                                                              CanaryKind kind) {
   Isolate* isolate = v8::Isolate::GetCurrent();
   Local<FunctionTemplate> emptyInstanceCtorFuncTemplate = FunctionTemplate::New(isolate, nullptr);
   Local<ObjectTemplate> instanceTemplate = emptyInstanceCtorFuncTemplate->InstanceTemplate();
   instanceTemplate->SetInternalFieldCount(2);
 
-  if (propertyGetter != nullptr || propertySetter != nullptr) {
-    NamedPropertyHandlerConfiguration config(propertyGetter, propertySetter);
-    instanceTemplate->SetHandler(config);
-  }
-
   instanceTemplate->SetHandler(IndexedPropertyHandlerConfiguration(IndexedPropertyGetterCallback,
                                                                    IndexedPropertySetterCallback));
+  WrapperLifetimeCanary::ConfigureInstanceTemplate(instanceTemplate, kind);
 
   Local<v8::Function> emptyInstanceCtorFunc;
   if (!emptyInstanceCtorFuncTemplate->GetFunction(context).ToLocal(&emptyInstanceCtorFunc)) {
@@ -1159,8 +1430,10 @@ Intercepted ArgConverter::IndexedPropertyGetterCallback(uint32_t index,
 
   std::shared_ptr<Caches> cache = Caches::Get(isolate);
   auto it = cache->Instances.find(obj);
-  if (it != cache->Instances.end()) {
-    args.GetReturnValue().Set(it->second->Get(isolate));
+  if (it != cache->Instances.end() && !it->second->IsEmpty()) {
+    Local<Value> existing = it->second->Get(isolate);
+    WrapperLifetime::EscapeValue(isolate, existing);
+    args.GetReturnValue().Set(existing);
     return v8::Intercepted::kYes;
   }
 

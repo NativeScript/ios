@@ -25,10 +25,10 @@ else
 fi
 
 rm -rf ./dist
-./update_version.sh
 ./build_metadata_generator.sh
 ./build_nativescript.sh --no-catalyst --no-iphone --no-sim --no-vision --tvos
 ./build_tklivesync.sh --no-catalyst --no-iphone --no-sim --no-vision --tvos
+./build_leak_probe.sh --no-catalyst --no-iphone --no-sim --no-vision --tvos
 ./prepare_dSYMs.sh
 ./build_spm_artifacts.sh tvos
 ./build_npm_tvos.sh "$@"

@@ -7,25 +7,22 @@ using namespace v8;
 
 namespace tns {
 
-void SymbolIterator::Set(Local<Context> context, Local<Value> object) {
-  Isolate* isolate = v8::Isolate::GetCurrent();
-
-  Local<v8::Function> iterator;
-  bool success = v8::Function::New(
-                     context,
-                     [](const FunctionCallbackInfo<Value>& args) {
-                       Isolate* isolate = args.GetIsolate();
-                       Local<Context> context = isolate->GetCurrentContext();
-                       Local<Value> object = args.Data();
-                       Local<Object> result = CreateIteratorObject(context, object);
-                       args.GetReturnValue().Set(result);
-                     },
-                     object)
-                     .ToLocal(&iterator);
-  tns::Assert(success, isolate);
-
-  Local<Value> symbolIteratorKey = Symbol::GetIterator(isolate);
-  success = object.As<Object>()->Set(context, symbolIteratorKey, iterator).FromMaybe(false);
+void SymbolIterator::Install(Isolate* isolate, Local<ObjectTemplate> prototypeTemplate) {
+  prototypeTemplate->Set(
+      Symbol::GetIterator(isolate),
+      FunctionTemplate::New(isolate, [](const FunctionCallbackInfo<Value>& args) {
+        Isolate* isolate = args.GetIsolate();
+        // Like Array.prototype[Symbol.iterator], it needs its array as `this`.
+        BaseDataWrapper* wrapper = tns::GetValue(isolate, args.This());
+        if (wrapper == nullptr || wrapper->Type() != WrapperType::ObjCObject ||
+            ![static_cast<ObjCDataWrapper*>(wrapper)->Data() isKindOfClass:[NSArray class]]) {
+          isolate->ThrowException(Exception::TypeError(tns::ToV8String(
+              isolate, "NSArray.prototype[Symbol.iterator] called on a non-NSArray")));
+          return;
+        }
+        Local<Context> context = isolate->GetCurrentContext();
+        args.GetReturnValue().Set(CreateIteratorObject(context, args.This()));
+      }));
 }
 
 Local<Object> SymbolIterator::CreateIteratorObject(Local<Context> context, Local<Value> object) {

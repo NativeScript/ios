@@ -6,7 +6,8 @@ declare module "ns:module" {
    * resolved on demand.
    *
    * A key ending in `/` maps a whole subtree and its target must end in `/`
-   * too; longest match wins. The map is validated in full before it is
+   * too; longest match wins. A module loaded over `http(s)` can use a bare
+   * specifier only through this map. The map is validated in full before it is
    * installed — an invalid map throws a `TypeError` out of
    * {@link configureLoader} and leaves the previously installed map in place.
    */
@@ -61,7 +62,12 @@ declare module "ns:module" {
   export interface LoaderConfig {
     /** Replaces the whole map. */
     importMap?: ImportMap;
-    /** URL substrings identifying modules that are always re-fetched, never cached. */
+    /**
+     * URL substrings identifying modules that are re-requested on every import
+     * instead of being reused from the module registry. While the HTTP cache
+     * is on, the request still goes through it, so the server's caching
+     * headers decide whether it reaches the network.
+     */
     volatilePatterns?: string[];
     canonicalization?: CanonicalizationConfig;
   }
@@ -79,9 +85,10 @@ declare module "ns:module" {
   export function configureLoader(config: LoaderConfig): void;
 
   /**
-   * Evicts the given URLs (canonicalized) from the module registry and marks
-   * them bust-next-fetch, so the next network fetch bypasses every HTTP
-   * cache layer.
+   * Evicts the given URLs (canonicalized) from the module registry, so the
+   * next import of each requests it again. While the HTTP cache is on, that
+   * request goes through it: the server's caching headers decide whether it
+   * reaches the network.
    *
    * Throws `TypeError` if `urls` is not an array or holds a non-string, naming
    * the offending index.
@@ -93,6 +100,30 @@ declare module "ns:module" {
    * full-reload eviction sets).
    */
   export function getLoadedModuleUrls(): string[];
+
+  /**
+   * Turns the loader's HTTP cache on or off for the whole process: every
+   * isolate, workers included. While it is off, module fetches neither read
+   * from nor write to the cache, and every request carries
+   * `Cache-Control: no-cache` and `Pragma: no-cache`. Fetches already in
+   * flight are unaffected. A DevTools frontend that disabled the cache through
+   * `Network.setCacheDisabled` keeps it off whatever this sets.
+   *
+   * Overrides the starting state set by the `--nativescript-no-module-cache`
+   * launch argument or the `moduleHttpCache` app config key.
+   *
+   * Throws `TypeError` if `enabled` is not a boolean.
+   */
+  export function setHttpCacheEnabled(enabled: boolean): void;
+
+  /**
+   * Empties the loader's HTTP cache for every origin, for the whole process.
+   * The next fetch of any module goes to the server, in this launch and in
+   * later ones. The app's own HTTP cache is not touched.
+   *
+   * Throws `Error` if the cache could not be removed from disk.
+   */
+  export function clearHttpCache(): void;
 
   /**
    * A `require` that resolves against the directory of `filenameOrURL` — a
@@ -157,9 +188,10 @@ declare module "ns:module" {
     options?: PumpingRequireOptions,
   ): (specifier: string) => any;
 
-  // Debug builds additionally carry `canonicalizeHttpUrlKey(url)`, a pure
-  // test diagnostic; release builds omit the member entirely. It is
-  // deliberately not declared here: it is not public API, and declaring it
-  // unconditionally would misrepresent release builds, where feature checks
-  // must observe it as absent.
+  // Debug builds additionally carry `canonicalizeHttpUrlKey(url)` and
+  // `remoteUrlMatchesAllowlist(url, entries)`, pure test diagnostics; release
+  // builds omit both members entirely. They are deliberately not declared
+  // here: they are not public API, and declaring them unconditionally would
+  // misrepresent release builds, where feature checks must observe them as
+  // absent.
 }

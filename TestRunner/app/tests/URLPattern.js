@@ -10,16 +10,6 @@ describe("URLPattern", function () {
     expect(exceptionCaught).toBe(true);
   });
 
-  it("does not throw on valid URLPattern", function () {
-    var exceptionCaught = false;
-    try {
-      const pattern = new URLPattern("https://example.com/books/:id");
-    } catch (e) {
-      exceptionCaught = true;
-    }
-    expect(exceptionCaught).toBe(false);
-  });
-
   it("parses simple pattern", function () {
     const pattern = new URLPattern("https://example.com/books/:id");
     expect(pattern.protocol).toBe("https");
@@ -44,6 +34,17 @@ describe("URLPattern", function () {
     const pattern = new URLPattern("https://google.com", null);
     expect(pattern.protocol).toBe("https");
     expect(pattern.hostname).toBe("google.com");
+  });
+
+  it("accepts non-ASCII group names", function () {
+    const pattern = new URLPattern({ pathname: "/:caf\u00E9/:\u540D\u524D" });
+    const result = pattern.exec({ pathname: "/a/b" });
+    expect(result.pathname.groups["caf\u00E9"]).toBe("a");
+    expect(result.pathname.groups["\u540D\u524D"]).toBe("b");
+  });
+
+  it("rejects a group name that does not start with an identifier start", function () {
+    expect(() => new URLPattern({ pathname: "/:\u0663x" })).toThrowError(TypeError);
   });
 
   it("test() matches a URL against a pattern with a capture group", function () {

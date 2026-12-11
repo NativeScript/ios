@@ -1,11 +1,9 @@
+const { raisesGlobalErrors } = require("../Infrastructure/Jasmine/globalErrorSpy");
+
 /**
  TODO: Revisit thread handling with promises regarding these tests
  */
 describe("Promise scheduling", function () {
-    it("should be executed", function(done) {
-        Promise.resolve().then(done);
-    });
-
     it("the 'then' callback should be executed on the same thread on which the Promise was created", done => {
         const expectedHash = NSThread.currentThread.hash;
         const expectedResult = {
@@ -27,27 +25,6 @@ describe("Promise scheduling", function () {
         });
     });
 
-    it("the 'then' callback (with onRejected handler) should be executed on the same thread on which the Promise was created", done => {
-        const expectedHash = NSThread.currentThread.hash;
-        const expectedResult = {
-            message: "ok"
-        };
-
-        new Promise((resolve, reject) => {
-            let queue = NSOperationQueue.alloc().init();
-            queue.addOperationWithBlock(() => resolve(expectedResult));
-        }).then(res => {
-            expect(res).toBe(expectedResult);
-            expect(NSThread.currentThread.hash).toBe(expectedHash);
-        }, e => {
-            expect(true).toBe(false, "The catch callback of the promise was called");
-            done();
-        }).finally(() => {
-            expect(NSThread.currentThread.hash).toBe(expectedHash);
-            done();
-        });
-    });
-
     it("the 'catch' callback should be executed on the same thread on which the Promise was created", done => {
         const expectedHash = NSThread.currentThread.hash;
         const expectedError = new Error("oops");
@@ -61,40 +38,6 @@ describe("Promise scheduling", function () {
         }).catch(e => {
             expect(e).toBe(expectedError);
             expect(NSThread.currentThread.hash).toBe(expectedHash);
-        }).finally(() => {
-            expect(NSThread.currentThread.hash).toBe(expectedHash);
-            done();
-        });
-    });
-
-    it("the 'catch' callback (with onRejected handler) should be executed on the same thread on which the Promise was created", done => {
-        const expectedHash = NSThread.currentThread.hash;
-        const expectedError = new Error("oops");
-
-        new Promise((resolve, reject) => {
-            let queue = NSOperationQueue.alloc().init();
-            queue.addOperationWithBlock(() => reject(expectedError));
-        }).then(res => {
-            expect(true).toBe(false, "The then callback of the promise was called");
-            done();
-        }, e => {
-            expect(e).toBe(expectedError);
-            expect(NSThread.currentThread.hash).toBe(expectedHash);
-        }).finally(() => {
-            expect(NSThread.currentThread.hash).toBe(expectedHash);
-            done();
-        });
-    });
-
-    it("the 'finally' callback should be executed on the same thread on which the Promise was created", done => {
-        const expectedHash = NSThread.currentThread.hash;
-        const expectedResult = {
-            message: "ok"
-        };
-
-        new Promise((resolve, reject) => {
-            let queue = NSOperationQueue.alloc().init();
-            queue.addOperationWithBlock(() => resolve(expectedResult));
         }).finally(() => {
             expect(NSThread.currentThread.hash).toBe(expectedHash);
             done();
@@ -127,6 +70,37 @@ describe("Promise scheduling", function () {
         }).finally(() => {
             expect(NSThread.currentThread.hash).toBe(expectedHash);
             expect(actualValues).toEqual(expectedValues);
+            done();
+        });
+    });
+
+    it("settles promises resolved back-to-back on a background thread in resolution order", done => {
+        const expectedHash = NSThread.currentThread.hash;
+        const count = 5;
+        const resolvers = [];
+        const order = [];
+        const settled = [];
+        for (let i = 0; i < count; i++) {
+            settled.push(new Promise((resolve, reject) => {
+                resolvers.push(i % 2 === 0 ? () => resolve(i) : () => reject(i));
+            }).then(value => {
+                expect(NSThread.currentThread.hash).toBe(expectedHash);
+                order.push(value);
+            }, reason => {
+                expect(NSThread.currentThread.hash).toBe(expectedHash);
+                order.push(reason);
+            }));
+        }
+
+        const queue = NSOperationQueue.alloc().init();
+        queue.addOperationWithBlock(() => {
+            for (let i = count - 1; i >= 0; i--) {
+                resolvers[i]();
+            }
+        });
+
+        Promise.all(settled).then(() => {
+            expect(order).toEqual([4, 3, 2, 1, 0]);
             done();
         });
     });
@@ -186,6 +160,13 @@ describe("unhandled rejections", function () {
         })();
     }
 
+    // The spec's own rejection must be the only global error raised while it
+    // ran; anything else the spy caught would otherwise pass unnoticed.
+    function expectOnlyGlobalError(globalErrorSpy, reason) {
+        expect(globalErrorSpy.calls.count()).toBe(1);
+        expect(globalErrorSpy.calls.argsFor(0)[0]).toBe(reason);
+    }
+
     // Wait a couple of runloop turns to confirm the hook did NOT fire.
     function afterQuietTurns(cb) {
         setTimeout(function () {
@@ -193,15 +174,16 @@ describe("unhandled rejections", function () {
         }, 20);
     }
 
-    it("reports an unhandled Promise.reject", function (done) {
+    it("reports an unhandled Promise.reject", raisesGlobalErrors(function (done, globalErrorSpy) {
         const reason = new Error("unhandled-promise-reject");
         Promise.reject(reason);
         afterDrain(function () {
             expect(reported.length).toBeGreaterThan(0);
             expect(reported[0]).toBe(reason);
+            expectOnlyGlobalError(globalErrorSpy, reason);
             done();
         });
-    });
+    }));
 
     it("does not report when .catch is attached synchronously in the same turn", function (done) {
         const p = Promise.reject(new Error("handled-same-turn"));
@@ -212,7 +194,7 @@ describe("unhandled rejections", function () {
         });
     });
 
-    it("reports an uncaught throw from an async function", function (done) {
+    it("reports an uncaught throw from an async function", raisesGlobalErrors(function (done, globalErrorSpy) {
         const reason = new Error("async-function-throw");
         (async () => {
             throw reason;
@@ -220,11 +202,12 @@ describe("unhandled rejections", function () {
         afterDrain(function () {
             expect(reported.length).toBeGreaterThan(0);
             expect(reported[0]).toBe(reason);
+            expectOnlyGlobalError(globalErrorSpy, reason);
             done();
         });
-    });
+    }));
 
-    it("reports an unhandled rejection thrown from a .then callback", function (done) {
+    it("reports an unhandled rejection thrown from a .then callback", raisesGlobalErrors(function (done, globalErrorSpy) {
         const reason = new Error("then-callback-throw");
         Promise.resolve().then(() => {
             throw reason;
@@ -232,11 +215,12 @@ describe("unhandled rejections", function () {
         afterDrain(function () {
             expect(reported.length).toBeGreaterThan(0);
             expect(reported[0]).toBe(reason);
+            expectOnlyGlobalError(globalErrorSpy, reason);
             done();
         });
-    });
+    }));
 
-    it("ignores a late .catch attached after the rejection was already reported", function (done) {
+    it("ignores a late .catch attached after the rejection was already reported", raisesGlobalErrors(function (done, globalErrorSpy) {
         const reason = new Error("late-catch");
         const p = Promise.reject(reason);
         afterDrain(function () {
@@ -246,8 +230,9 @@ describe("unhandled rejections", function () {
             p.catch(function () {});
             afterQuietTurns(function () {
                 expect(reported.length).toBe(1);
+                expectOnlyGlobalError(globalErrorSpy, reason);
                 done();
             });
         });
-    });
+    }));
 });

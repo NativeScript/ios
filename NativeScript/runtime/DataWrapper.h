@@ -10,6 +10,7 @@
 
 #include "Common.h"
 #include "ConcurrentQueue.h"
+#include "ExternalMemory.h"
 #include "Metadata.h"
 #include "libffi.h"
 
@@ -18,6 +19,11 @@ class WorkerInspectorClient;
 }
 
 namespace tns {
+
+// Whether the calling thread is the one `isolate`'s runtime runs on (its event
+// loop's thread). JS can also run on other threads, any that take the
+// isolate's Locker. Several runtimes may share a thread. Defined in Runtime.mm.
+bool OnRuntimeThreadOf(v8::Isolate* isolate);
 
 class PrimitiveDataWrapper;
 struct ObjectWeakCallbackState;
@@ -109,13 +115,13 @@ struct StructField {
               const TypeEncoding* encoding)
       : offset_(offset), ffiType_(ffiType), name_(name), encoding_(encoding) {}
 
-  ptrdiff_t Offset() { return this->offset_; }
+  ptrdiff_t Offset() const { return this->offset_; }
 
-  ffi_type* FFIType() { return this->ffiType_; }
+  ffi_type* FFIType() const { return this->ffiType_; }
 
-  std::string Name() { return this->name_; }
+  const std::string& Name() const { return this->name_; }
 
-  const TypeEncoding* Encoding() { return this->encoding_; }
+  const TypeEncoding* Encoding() const { return this->encoding_; }
 
  private:
   ptrdiff_t offset_;
@@ -124,17 +130,24 @@ struct StructField {
   const TypeEncoding* encoding_;
 };
 
+// Owned by FFICall's process-wide struct-info cache and immutable once
+// built, so every consumer (wrappers, call sites) holds a pointer or
+// reference into that cache instead of a copy. Non-copyable to keep it that
+// way: a copy would make the wrappers' pointers dangle.
 struct StructInfo {
  public:
   StructInfo(std::string name, ffi_type* ffiType,
              std::vector<StructField> fields)
-      : name_(name), ffiType_(ffiType), fields_(fields) {}
+      : name_(std::move(name)), ffiType_(ffiType), fields_(std::move(fields)) {}
 
-  std::string Name() const { return this->name_; }
+  StructInfo(const StructInfo&) = delete;
+  StructInfo& operator=(const StructInfo&) = delete;
+
+  const std::string& Name() const { return this->name_; }
 
   ffi_type* FFIType() const { return this->ffiType_; }
 
-  std::vector<StructField> Fields() { return this->fields_; }
+  const std::vector<StructField>& Fields() const { return this->fields_; }
 
  private:
   std::string name_;
@@ -156,8 +169,15 @@ class BaseDataWrapper {
 
   void GcUnprotect() { this->gcProtected_ = false; }
 
+  ExternalMemoryCharge* ExternalCharge() { return this->externalCharge_.get(); }
+
+  void SetExternalCharge(std::unique_ptr<ExternalMemoryCharge> charge) {
+    this->externalCharge_ = std::move(charge);
+  }
+
  private:
   bool gcProtected_;
+  std::unique_ptr<ExternalMemoryCharge> externalCharge_;
 };
 
 class EnumDataWrapper : public BaseDataWrapper {
@@ -296,41 +316,50 @@ class PrimitiveDataWrapper : public BaseDataWrapper {
 
 class StructTypeWrapper : public BaseDataWrapper {
  public:
-  StructTypeWrapper(StructInfo structInfo) : structInfo_(structInfo) {}
+  StructTypeWrapper(const struct StructInfo& structInfo)
+      : structInfo_(&structInfo) {}
 
   const WrapperType Type() { return WrapperType::StructType; }
 
-  const StructInfo StructInfo() { return this->structInfo_; }
+  const struct StructInfo& StructInfo() const { return *this->structInfo_; }
 
  private:
-  struct StructInfo structInfo_;
+  const struct StructInfo* structInfo_;
 };
 
+enum class StructStorage {
+  // The struct object owns a copy of the bytes.
+  kCopy,
+  // The struct object aliases bytes owned by whatever its parent field holds.
+  kAlias,
+};
+
+// Constructed in place at the start of the ArrayBuffer backing store held in
+// kStorageField (followed by the bytes, for kCopy) and destroyed by the store's
+// deleter, so struct objects need no finalizer. V8 may run that deleter on a
+// background thread, and never runs it at process exit: the destructor must
+// not touch V8 or the isolate, and nothing may depend on it running. That
+// ArrayBuffer must never reach JS (copy the bytes instead): a detach or
+// transfer would pull the wrapper out from under the struct object.
 class StructWrapper : public StructTypeWrapper {
  public:
-  StructWrapper(struct StructInfo structInfo, void* data,
-                std::shared_ptr<v8::Persistent<v8::Value>> parent)
-      : StructTypeWrapper(structInfo),
-        data_(data),
-        childCount_(0),
-        parent_(parent) {}
+  // Internal fields of a struct object after the wrapper (field 0). The parent
+  // field holds whatever keeps aliased bytes alive: a view's parent struct
+  // object, or the Pointer object a pointer-backed struct was built over. From
+  // kFirstViewField on, one slot per struct-typed field caches its view.
+  static constexpr int kParentField = 1;
+  static constexpr int kStorageField = 2;
+  static constexpr int kFirstViewField = 3;
+
+  StructWrapper(const struct StructInfo& structInfo, void* data)
+      : StructTypeWrapper(structInfo), data_(data) {}
 
   const WrapperType Type() { return WrapperType::Struct; }
 
   void* Data() const { return this->data_; }
 
-  std::shared_ptr<v8::Persistent<v8::Value>> Parent() { return this->parent_; }
-
-  void IncrementChildren() { this->childCount_++; }
-
-  void DecrementChildren() { this->childCount_--; }
-
-  int ChildCount() { return this->childCount_; }
-
  private:
   void* data_;
-  int childCount_;
-  std::shared_ptr<v8::Persistent<v8::Value>> parent_;
 };
 
 class ObjCAllocDataWrapper : public BaseDataWrapper {
@@ -370,9 +399,11 @@ class UnmanagedTypeWrapper : public BaseDataWrapper {
 class ObjCDataWrapper : public BaseDataWrapper {
  public:
   ObjCDataWrapper(id data, const TypeEncoding* typeEncoding = nullptr)
-      : data_(data),
+      : bornOnRuntimeThread_(OnRuntimeThreadOf(v8::Isolate::TryGetCurrent())),
+        data_(data),
         typeEncoding_(typeEncoding),
         klass_(object_getClass(data)) {}
+  ~ObjCDataWrapper();
 
   const WrapperType Type() { return WrapperType::ObjCObject; }
 
@@ -385,6 +416,11 @@ class ObjCDataWrapper : public BaseDataWrapper {
   bool IsAdapterClaim() { return this->adapterClaim_; }
   void MarkAdapterClaim() { this->adapterClaim_ = true; }
 
+  // Whether the object first reached JS on its runtime's thread, the stand-in
+  // for "belongs to that thread": its native release must happen there too.
+  bool BornOnRuntimeThread() { return this->bornOnRuntimeThread_; }
+  void SetBornOnRuntimeThread() { this->bornOnRuntimeThread_ = true; }
+
   const TypeEncoding* TypeEncoding() { return this->typeEncoding_; }
 
   // The class Data() had when this wrapper was built. Data() alone cannot tell
@@ -392,8 +428,31 @@ class ObjCDataWrapper : public BaseDataWrapper {
   // anything keyed on the raw pointer needs this to detect a recycled slot.
   Class Klass() { return this->klass_; }
 
+  // Set for a wrapper whose handle ObjectManager::ReconcileOwnership keeps
+  // strong while native code also retains the object, and weak once the
+  // Instances entry is its only owner. The handle's finalizer state, needed to
+  // re-arm it after a strong period.
+  ObjectWeakCallbackState* OwnershipState() { return this->ownershipState_; }
+  void SetOwnershipState(ObjectWeakCallbackState* state) { this->ownershipState_ = state; }
+
+  // Registration state of a wrapper adopted by WrapperLifetime; null otherwise.
+  // A wrapper has at most one of OwnershipState and LifetimeState.
+  ObjectWeakCallbackState* LifetimeState() { return this->lifetimeState_; }
+  void SetLifetimeState(ObjectWeakCallbackState* state) {
+    this->lifetimeState_ = state;
+  }
+
+  // A wrapper that holds no reference to its object (one made for an object
+  // already deallocating), so nothing may release on its behalf.
+  bool IsBorrowed() { return this->borrowed_; }
+  void MarkBorrowed() { this->borrowed_ = true; }
+
  private:
   bool adapterClaim_ = false;
+  bool borrowed_ = false;
+  bool bornOnRuntimeThread_;
+  ObjectWeakCallbackState* ownershipState_ = nullptr;
+  ObjectWeakCallbackState* lifetimeState_ = nullptr;
   id data_;
   const tns::TypeEncoding* typeEncoding_;
   Class klass_;
@@ -464,7 +523,10 @@ class AnonymousFunctionWrapper : public BaseDataWrapper {
 class BlockWrapper : public BaseDataWrapper {
  public:
   BlockWrapper(void* block, const TypeEncoding* typeEncoding, bool ownsBlock)
-      : block_(block), typeEncoding_(typeEncoding), ownsBlock_(ownsBlock) {}
+      : block_(block),
+        typeEncoding_(typeEncoding),
+        ownsBlock_(ownsBlock),
+        bornOnRuntimeThread_(OnRuntimeThreadOf(v8::Isolate::TryGetCurrent())) {}
 
   const WrapperType Type() { return WrapperType::Block; }
 
@@ -474,10 +536,14 @@ class BlockWrapper : public BaseDataWrapper {
 
   bool OwnsBlock() { return this->ownsBlock_; }
 
+  // See ObjCDataWrapper::BornOnRuntimeThread.
+  bool BornOnRuntimeThread() { return this->bornOnRuntimeThread_; }
+
  private:
   void* block_;
   const TypeEncoding* typeEncoding_;
   bool ownsBlock_;
+  bool bornOnRuntimeThread_;
 };
 
 class FunctionReferenceTypeWrapper : public BaseDataWrapper {
@@ -550,33 +616,47 @@ class WorkerWrapper : public BaseDataWrapper {
   void CreateInspector(v8::Isolate* isolate, const std::string& scriptPath);
   void DestroyInspector();
 
+  // `func` runs on the worker thread: it creates the worker's runtime, hands
+  // the isolate to PublishIsolate once the runtime is initialized, and runs
+  // the entry script.
   void Start(std::shared_ptr<v8::Persistent<v8::Value>> poWorker,
-             std::function<v8::Isolate*()> func,
+             std::function<void()> func,
              std::optional<int> qualityOfService = std::nullopt);
-  void CallOnErrorHandlers(v8::TryCatch& tc);
+  // Worker thread, once the runtime is initialized and before the entry script
+  // runs. From here Terminate() reaches V8: it interrupts whatever JS the
+  // worker runs, the entry script included, and flags the module pumps so a
+  // parked graph stops waiting. A terminate() that landed earlier is honored by
+  // the caller checking IsTerminating() right after this, before any app code.
+  void PublishIsolate(v8::Isolate* isolate);
+  // Both reporters take the isolate from their caller, which is running on
+  // it: they are reachable while the entry script is still evaluating.
+  void CallOnErrorHandlers(v8::Isolate* isolate, v8::TryCatch& tc);
   // Reports a rejected entry-evaluation promise. A rejection carries a reason
   // rather than a TryCatch, so it cannot go through CallOnErrorHandlers, but it
   // follows the same web order: the worker scope's `onerror` first, then — only
   // if that did not handle it — the parent's Worker error event.
-  void ReportEntryEvaluationRejection(v8::Local<v8::Context> context,
+  void ReportEntryEvaluationRejection(v8::Isolate* isolate,
+                                      v8::Local<v8::Context> context,
                                       v8::Local<v8::Value> reason);
   void PassUncaughtExceptionFromWorkerToMain(v8::Local<v8::Context> context,
                                              v8::TryCatch& tc,
                                              bool async = true);
-  // Overload to pass a pre-built error payload when a TryCatch isn't available
-  // Note: this overload accepts only primitive types to avoid passing V8
-  // handles across isolates/threads.
-  void PassUncaughtExceptionFromWorkerToMain(const std::string& message,
-                                             const std::string& source,
-                                             const std::string& stackTrace,
-                                             int lineNumber, bool async = true);
+  // Overload to pass a pre-built error payload when a TryCatch isn't available.
+  // `thrown` is the value the worker threw, when there is one: its name and
+  // message are read here, on the worker's isolate, for the parent to rebuild
+  // the error from. Without it the parent's error is an Error carrying
+  // `message`. Only strings cross to the parent's isolate.
+  void PassUncaughtExceptionFromWorkerToMain(
+      const std::string& message, const std::string& source,
+      const std::string& stackTrace, int lineNumber, bool async = true,
+      v8::Local<v8::Value> thrown = v8::Local<v8::Value>());
   // Forwards a drained unhandled promise rejection to the main isolate's
   // worker.onerror, guarded against teardown. Shares marshaling with the
   // exception overload above.
-  void PassUncaughtRejectionToMain(const std::string& message,
-                                   const std::string& source,
-                                   const std::string& stackTrace,
-                                   int lineNumber, bool async = true);
+  void PassUncaughtRejectionToMain(
+      const std::string& message, const std::string& source,
+      const std::string& stackTrace, int lineNumber, bool async = true,
+      v8::Local<v8::Value> thrown = v8::Local<v8::Value>());
   void PostMessage(std::shared_ptr<worker::Message> message);
   // WHATWG parity: the worker's implicit port message queue starts disabled;
   // Worker.mm calls this once the entry script has finished evaluating
@@ -595,11 +675,6 @@ class WorkerWrapper : public BaseDataWrapper {
   // used to name the cap in the message forwarded to the parent.
   void WatchHeapLimit(v8::Isolate* isolate, const std::string& scriptPath,
                       std::optional<size_t> maxOldGenerationSizeBytes);
-  // Whether the heap cap was hit. The worker startup path checks this to stop
-  // before running anything else in an isolate V8 is terminating.
-  inline bool HeapLimitExceeded() const {
-    return heapLimitExceeded_.load(std::memory_order_acquire);
-  }
   // The JS Worker object is a GC root from a successful start until the worker
   // ends, so a running worker is reachable the way a browser's is rather than
   // depending on its finalizer to keep it. Both of these run on the main
@@ -616,25 +691,55 @@ class WorkerWrapper : public BaseDataWrapper {
 
   const WrapperType Type();
   const int Id();
-  const inline bool isDisposed() { return isDisposed_; }
   const bool IsRunning();
   const bool IsClosing();
+  // Set by Terminate() from any thread, by the near-heap-limit callback, and by
+  // the worker thread itself once a close() takes effect. One-way.
+  const bool IsTerminating();
   const int WorkerId();
   const inline v8::Isolate* GetMainIsolate() { return mainIsolate_; }
   // The only route from the worker thread to the parent: see mainLoop_.
   std::weak_ptr<EventLoop> MainLoop() const { return mainLoop_; }
-  const inline v8::Isolate* GetWorkerIsolate() { return workerIsolate_; }
-  const inline void MakeWeak() { isWeak_ = true; }
-  const inline bool IsWeak() { return isWeak_; }
+
+  // Deletion is decided by who still holds the wrapper. The parent's Worker
+  // object holds it from construction; Start() adds the worker thread. Each
+  // side lets go exactly once, with a compare-and-swap out of Holders::Both,
+  // so exactly one of them finds itself the last holder and deletes.
+  //
+  // Parent's thread, during the final disposal of the parent isolate. Returns
+  // true when the worker thread is already done with the wrapper (or never
+  // had it), which leaves the delete to the caller; false when the worker
+  // thread still uses it and deletes it when it ends.
+  bool ReleaseFromParent();
+  // Parent's thread, from the Worker object's finalizer. True when the worker
+  // thread is done with the wrapper (or never had it), so the caller may
+  // delete; nothing changes when false.
+  bool HeldByParentOnly() const;
+  // Worker thread, as its last touch of the wrapper and after it removed the
+  // wrapper's Caches::Workers entry. Deletes the wrapper when the parent has
+  // already let go; otherwise the parent may delete it from here on.
+  void ReleaseFromWorkerThread();
 
  private:
+  enum class Holders : uint8_t { Parent, Both, WorkerThread };
+
   v8::Isolate* mainIsolate_;
+  // Written by the worker thread only: published by PublishIsolate once the
+  // worker's runtime is initialized and before its entry script runs,
+  // withdrawn before the runtime is deleted. Any other thread reads and uses
+  // it under workerIsolateMutex_. Null while the runtime is being set up, so a
+  // Terminate() in that window cannot interrupt the builtins Runtime::Init
+  // evaluates; the startup function checks the terminating flag right after
+  // publishing instead.
   v8::Isolate* workerIsolate_;
+  std::mutex workerIsolateMutex_;
   std::atomic<bool> isRunning_;
   std::atomic<bool> isClosing_;
   std::atomic<bool> isTerminating_;
+  // The worker thread has started tearing down. Worker thread only; who
+  // deletes the wrapper is holders_, not this.
   std::atomic<bool> isDisposed_;
-  std::atomic<bool> isWeak_;
+  std::atomic<Holders> holders_;
   // False until the entry script has finished evaluating (EnableMessageQueue);
   // DrainPendingTasks leaves the queue untouched while disabled.
   std::atomic<bool> messagesEnabled_;
@@ -655,10 +760,11 @@ class WorkerWrapper : public BaseDataWrapper {
   // thread) and DestroyInspector() (worker thread) agree on liveness.
   v8_inspector::WorkerInspectorClient* inspector_ = nullptr;
   std::mutex inspectorMutex_;
-  // The worker isolate as seen from the heap-limit callback. Separate from
-  // workerIsolate_, which BackgroundLooper only publishes once the entry script
-  // has finished evaluating — the point at which a heap cap is most likely to
-  // be hit is inside that entry.
+  // The isolate the near-heap-limit callback is armed on. Worker thread only.
+  // Kept apart from workerIsolate_ because the callback is armed before the
+  // isolate is published and can fire during Runtime::Init, and because
+  // removing a callback V8 never had registered is fatal: non-null here means
+  // exactly "armed, remove at teardown".
   v8::Isolate* heapLimitIsolate_ = nullptr;
   std::string heapLimitMessage_;
   std::string heapLimitSource_;
@@ -674,16 +780,18 @@ class WorkerWrapper : public BaseDataWrapper {
   bool workerObjectRooted_ = false;
   // Cleared by the destructor, so a task posted from the worker thread can tell
   // whether this wrapper still exists once it reaches the main isolate. The
-  // wrapper is only ever destroyed with that isolate locked, which is what the
-  // task takes before reading this.
+  // parent deletes the wrapper with that isolate locked, which is what the task
+  // takes before reading this. The worker thread only deletes it after the
+  // parent's final disposal, which follows the shutdown of the loop such a
+  // task would run on.
   std::shared_ptr<std::atomic<WorkerWrapper*>> selfRef_;
 
-  void BackgroundLooper(std::function<v8::Isolate*()> func);
+  void BackgroundLooper(std::function<void()> func);
   void DrainPendingTasks();
   void ForwardErrorPayloadToMain(const std::string& message,
                                  const std::string& source,
                                  const std::string& stackTrace, int lineNumber,
-                                 bool async);
+                                 bool async, v8::Local<v8::Value> thrown);
 };
 
 }  // namespace tns

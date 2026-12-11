@@ -127,23 +127,38 @@ describe("URL.searchParams caching", function () {
     expect(sp.get("a")).toBe(null);
   });
 
-  it("does not expose its cache as an enumerable property", function () {
+  it("does not add enumerable properties to the url", function () {
+    function forInKeys(object) {
+      const keys = [];
+      for (const key in object) {
+        keys.push(key);
+      }
+      return keys;
+    }
+
     const url = new URL("https://example.com/?a=1");
+    const ownBefore = Object.keys(url);
+    const forInBefore = forInKeys(url);
+
     UNUSED(url.searchParams);
     url.search = "?b=2";
     UNUSED(url.searchParams);
 
-    const keys = Object.keys(url);
-    expect(keys.indexOf("_searchParams")).toBe(-1);
-    expect(keys.indexOf("_searchParamsSource")).toBe(-1);
+    expect(Object.keys(url)).toEqual(ownBefore);
+    expect(forInKeys(url)).toEqual(forInBefore);
+  });
 
-    const serialized = JSON.stringify(url);
-    expect(serialized.indexOf("_searchParams")).toBe(-1);
-    expect(serialized.indexOf("_searchParamsSource")).toBe(-1);
+  it("deletes only the matching pair when given a value", function () {
+    const url = new URL("https://x.test/?a=1&a=2");
+    url.searchParams.delete("a", "1");
+    expect(url.search).toBe("?a=2");
+    expect(url.searchParams.getAll("a")).toEqual(["2"]);
+  });
 
-    for (const key in url) {
-      expect(key).not.toBe("_searchParams");
-      expect(key).not.toBe("_searchParamsSource");
-    }
+  it("deletes every pair of the name when given no value", function () {
+    const url = new URL("https://x.test/?a=1&a=2");
+    url.searchParams.delete("a");
+    expect(url.search).toBe("");
+    expect(url.searchParams.getAll("a")).toEqual([]);
   });
 });

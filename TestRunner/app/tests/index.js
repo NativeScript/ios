@@ -92,9 +92,10 @@ global.__JUnitSaveResults = function (text) {
     attemptReport(1);
 };
 
-global.__approot = NSString.stringWithString(NSBundle.mainBundle.bundlePath).stringByResolvingSymlinksInPath;
+// resourcePath, not bundlePath: a Mac Catalyst bundle keeps app/ under Contents/Resources.
+global.__approot = NSString.stringWithString(NSBundle.mainBundle.resourcePath).stringByResolvingSymlinksInPath;
 
-require("../Infrastructure/Jasmine/jasmine-2.0.1/boot");
+var jasmineBoot = require("../Infrastructure/Jasmine/boot");
 
 require("./Marshalling/Primitives/Function");
 require("./Marshalling/Primitives/Static");
@@ -107,29 +108,44 @@ require("./Marshalling/RecordTests");
 require("./Marshalling/VectorTests");
 require("./Marshalling/MatrixTests");
 require("./Marshalling/NSStringTests");
-//import "./Marshalling/TypesTests";
 require("./Marshalling/PointerTests");
 require("./Marshalling/ReferenceTests");
 require("./Marshalling/FunctionPointerTests");
 require("./Marshalling/EnumTests");
 require("./Marshalling/ProtocolTests");
 //
-// import "./Inheritance/ConstructorResolutionTests";
 require("./Inheritance/InheritanceTests");
 require("./Inheritance/ProtocolImplementationTests");
 require("./Inheritance/TypeScriptTests");
 //
 require("./MethodCallsTests");
 require("./StaleWrapperCacheTests");
-//import "./FunctionsTests";
 require("./VersionDiffTests");
 require("./ObjCConstructors");
 //
 require("./MetadataTests");
 //
 require("./ApiTests");
+require("./SuperAliasTests");
+require("./ProtocolBindingTests");
+require("./ProxyReceiverTests");
+require("./InvalidReceiverTests");
 require("./NsRuntimeTests");
+require("./NsWorkerThreadsTests");
+require("./NsInspectorTests");
+require("./NsUrlTests");
+require("./NsInteropTests");
+require("./NsNativeTests");
 require("./GCFinalizerTests");
+require("./NativeCallbackSelfTests");
+require("./JSAccessorEncodingTests");
+require("./JSAccessorReceiverTests");
+require("./WrapperLifetimeTests");
+require("./WrapperLifetimeModesTests");
+require("./WrapperLifetimeWeakCollectionsTests");
+require("./WrapperLifetimeLeaksTests");
+require("./NativeMemberGuardTests");
+require("./BlockCacheRaceTests");
 require("./WorkerConcurrentStartupTests");
 require("./WorkerOptionsTests");
 require("./WorkerResourceLimitsTests");
@@ -153,6 +169,15 @@ require("./URLPattern");
 // HTTP ESM Loader tests
 require("./HttpEsmLoaderTests");
 
+// What import() settles with, per importer kind and specifier shape
+require("./DynamicImportTests");
+
+// Module keys, script origins and import.meta strings
+require("./ModuleIdentityTests");
+
+// File modules of 32 KiB or more load and compile off the JS thread
+require("./FileModuleLoadTests");
+
 // Remote Module Security tests
 require("./RemoteModuleSecurityTests");
 
@@ -164,6 +189,10 @@ require("./EsmInteropTests");
 
 // ns:module / node:module createRequire and the pumping require
 require("./CreateRequireTests");
+
+// require() through the runtime-common CommonJS core: module objects,
+// require.resolve / require.main, formats and worker entry names
+require("./RequireCoreTests");
 
 // Loader defects found by the Android parity port (NativeScript/ios#443)
 require("./LoaderHardeningTests");
@@ -199,6 +228,15 @@ require("./ExtendedClassNamingTests");
 // Worker wrapper reachability across GC (strong while running, collectable after)
 require("./WorkerLifetimeTests");
 
+// terminate() landing inside a worker's entry script
+require("./WorkerTerminateTests");
+
+// interop.setExternalSize and the runtime's own external memory charges
+require("./ExternalMemoryTests");
+
+// The runtime's launch-time JIT decision on Mac Catalyst
+require("./CatalystJitTests");
+
 // Tests common for all runtimes (git submodule of NativeScript/common-runtime-tests-app).
 require("../shared/index").runAllTests();
 
@@ -206,6 +244,6 @@ require("../shared/index").runAllTests();
 // These can be turned on manually to verify if needed anytime
 //require("./sdks/MusicKit");
 
-execute();
+jasmineBoot.execute();
 
 UIApplicationMain(0, null, null, null);

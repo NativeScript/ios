@@ -7,6 +7,7 @@
 #include "Constants.h"
 #include "DictionaryAdapter.h"
 #include "ExtVector.h"
+#include "ExternalMemory.h"
 #include "Helpers.h"
 #include "NSDataAdapter.h"
 #include "NativeScriptException.h"
@@ -16,9 +17,9 @@
 #include "Reference.h"
 #include "Runtime.h"
 #include "RuntimeConfig.h"
-#include "SymbolIterator.h"
 #include "SymbolLoader.h"
 #include "UnmanagedType.h"
+#include "WrapperLifetime.h"
 #include "robin_hood.h"
 
 using namespace v8;
@@ -44,38 +45,93 @@ Interop::JSBlock::JSBlockDescriptor Interop::JSBlock::kJSBlockDescriptor = {
             // resetting it never touches the finalizer drain's bookkeeping,
             // and a foreign-thread Locker into the block's own isolate is
             // legitimate now that extended class names are worker-scoped.
-            if (wrapper->isolateWrapper_.IsValid()) {
-              Isolate* isolate = wrapper->isolateWrapper_.Isolate();
-              v8::Locker locker(isolate);
-              // Re-checked under the lock: ~Runtime holds it while it tears the
-              // isolate's caches down, so the check above can predate that.
-              if (wrapper->isolateWrapper_.IsValid()) {
-                Isolate::Scope isolate_scope(isolate);
-                HandleScope handle_scope(isolate);
-                Local<Value> callback = wrapper->callback_->Get(isolate);
-                if (!callback.IsEmpty() && callback->IsObject()) {
-                  // The callback's slot is the cache's owner, so only a wrapper
-                  // still sitting in it is ours to free.
-                  if (tns::GetValue(isolate, callback) == blockWrapper) {
-                    tns::DeleteValue(isolate, callback);
-                  } else {
-                    blockWrapper = nullptr;
+            // A thread holding another isolate's Locker is the exception: it
+            // gets here when that isolate was handed this block, and it
+            // deadlocks if this isolate is waiting for that Locker in turn.
+            // Blocks shared between isolates carry that risk.
+            //
+            // The teardown flag is not the test here: the slot stays reachable
+            // once teardown has begun, by JS still running under the Locker
+            // and by the teardown's own walk of registered objects. Until the
+            // gate closes, the wrapper is only freed once the slot is cleared.
+            {
+              IsolatePin pin = wrapper->isolateWrapper_.Pin();
+              if (pin) {
+                Isolate* isolate = wrapper->isolateWrapper_.Isolate();
+                v8::Locker locker(isolate);
+                if (!wrapper->isolateWrapper_.IsTornDown()) {
+                  Isolate::Scope isolate_scope(isolate);
+                  HandleScope handle_scope(isolate);
+                  Local<Value> callback = wrapper->callback_->Get(isolate);
+                  if (!callback.IsEmpty() && callback->IsObject()) {
+                    // The slot may hold another wrapper by now; only our own is
+                    // cleared from it.
+                    if (tns::GetValue(isolate, callback) == blockWrapper) {
+                      tns::DeleteValue(isolate, callback);
+                    }
                   }
+                  // Unconditional: an already-detached callback still owns its
+                  // node, and dropping the persistent without a reset would leave
+                  // that node rooted forever.
+                  wrapper->callback_->Reset();
                 }
-                // Unconditional: an already-detached callback still owns its
-                // node, and dropping the persistent without a reset would leave
-                // that node rooted forever.
-                wrapper->callback_->Reset();
               }
             }
-            // Outside the isolate guard: once the isolate is gone the cache
-            // slot is unreachable and nothing else can free the wrapper.
+            // Outside the gate: once the teardown is done the cache slot is
+            // unreachable and nothing else can free the wrapper.
             delete blockWrapper;
             delete wrapper;
             ffi_closure_free(block->ffiClosure);
             block->~JSBlock();
           }
         }};
+
+// libclosure's flags layout (Block_private.h): bit 0 is set once the last
+// release has started disposing the block, bits 1-15 hold the refcount, and a
+// saturated refcount latches the block alive.
+static constexpr int32_t kBlockDeallocating = 0x0001;
+static constexpr int32_t kBlockRefcountMask = 0xfffe;
+
+bool Interop::IsJSBlock(const void* block) {
+  return static_cast<const JSBlock*>(block)->descriptor == &JSBlock::kJSBlockDescriptor;
+}
+
+Local<Value> Interop::JSBlockCallback(Isolate* isolate, const void* block) {
+  const JSBlock* jsBlock = static_cast<const JSBlock*>(block);
+  // Dispose frees the callback wrapper after it releases the Locker, so only
+  // a block not yet disposing is read; one that starts disposing now waits
+  // for the caller's Locker before it touches the wrapper.
+  if (!IsJSBlock(block) ||
+      (__atomic_load_n(&jsBlock->flags, __ATOMIC_ACQUIRE) & kBlockDeallocating) != 0) {
+    return Local<Value>();
+  }
+  MethodCallbackWrapper* wrapper = static_cast<MethodCallbackWrapper*>(jsBlock->userData);
+  if (wrapper == nullptr || wrapper->isolateWrapper_.Isolate() != isolate ||
+      wrapper->callback_ == nullptr || wrapper->callback_->IsEmpty()) {
+    return Local<Value>();
+  }
+  return wrapper->callback_->Get(isolate);
+}
+
+// libclosure's increment ignores the deallocating bit, so Block_copy would hand
+// out a block whose dispose is already waiting for the isolate's Locker and
+// which libclosure frees right after. This CASes the same word libclosure does.
+bool Interop::TryRetainJSBlock(JSBlock* block) {
+  volatile int32_t* flags = &block->flags;
+  int32_t old = __atomic_load_n(flags, __ATOMIC_RELAXED);
+  while (true) {
+    if ((old & kBlockDeallocating) || (old & kBlockRefcountMask) == 0) {
+      return false;
+    }
+    if ((old & kBlockRefcountMask) == kBlockRefcountMask) {
+      return true;
+    }
+    if (__atomic_compare_exchange_n(flags, &old, old + 2, true, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_RELAXED)) {
+      return true;
+    }
+  }
+}
 
 std::pair<IMP, ffi_closure*> Interop::CreateMethodInternal(const uint8_t initialParamIndex,
                                                            const uint8_t argsCount,
@@ -137,6 +193,50 @@ Local<Value> Interop::CallFunction(ObjCMethodCall& methodCall) {
   return Interop::CallFunctionInternal(methodCall);
 }
 
+bool Interop::ConsumesReceiver(SEL selector, bool isInitializer) {
+  return isInitializer || selector == @selector(awakeAfterUsingCoder:);
+}
+
+// -[NSKeyedUnarchiverDelegate unarchiver:didDecodeObject:] is the only SDK
+// method with an NS_RELEASES_ARGUMENT parameter; it also returns retained.
+static int ConsumedArgumentIndex(SEL selector) {
+  return selector == @selector(unarchiver:didDecodeObject:) ? 1 : -1;
+}
+
+bool Interop::ConsumesArgument(SEL selector, int index) {
+  return index >= 0 && index == ConsumedArgumentIndex(selector);
+}
+
+int Interop::ConsumedObjectArgumentIndex(SEL selector, const TypeEncoding* typeEncoding,
+                                         int paramsCount) {
+  int index = ConsumedArgumentIndex(selector);
+  if (index < 0 || index >= paramsCount) {
+    return -1;
+  }
+  for (int i = 0; i <= index; i++) {
+    typeEncoding = typeEncoding->next();
+  }
+  return IsObjectEncoding(typeEncoding) ? index : -1;
+}
+
+bool Interop::IsObjectEncoding(const TypeEncoding* typeEncoding) {
+  BinaryTypeEncodingType type = typeEncoding->type;
+  return type == BinaryTypeEncodingType::IdEncoding ||
+         type == BinaryTypeEncodingType::InterfaceDeclarationReference ||
+         type == BinaryTypeEncodingType::InstanceTypeEncoding;
+}
+
+bool Interop::ReturnsRetained(SEL selector) { return ConsumesArgument(selector, 1); }
+
+// Balanced only while every owned result other than a consumed receiver
+// reaches here at +1, JS-implemented methods included: MethodCallback retains
+// what a JS implementation answers at +0, and for initializers anything but
+// the receiver. AllocatedForCall does not check that the result is the
+// receiver, so narrowing that retain makes this over-release.
+bool Interop::ReleasesCachedOwnedReturn(bool ownsReturnedObject, OwnedReturnReceiver receiver) {
+  return ownsReturnedObject && receiver != OwnedReturnReceiver::Consumed;
+}
+
 id Interop::CallInitializer(Local<Context> context, const MethodMeta* methodMeta, id target,
                             Class clazz, V8Args& args) {
   const TypeEncoding* typeEncoding = methodMeta->encodings()->first();
@@ -152,7 +252,13 @@ id Interop::CallInitializer(Local<Context> context, const MethodMeta* methodMeta
 
   Interop::SetValue(call.ArgumentBuffer(0), target);
   Interop::SetValue(call.ArgumentBuffer(1), selector);
-  Interop::SetFFIParams(context, typeEncoding, &call, argsCount, initialParameterIndex, args);
+  try {
+    Interop::SetFFIParams(context, typeEncoding, &call, argsCount, initialParameterIndex, args);
+  } catch (...) {
+    // `target` was allocated for this initializer, which would have consumed it.
+    [target release];
+    throw;
+  }
 
   ffi_call(parametrizedCall->Cif, FFI_FN(functionPointer), call.ResultBuffer(), call.ArgsArray());
 
@@ -216,9 +322,49 @@ class ValueCache {
   IsOfType _isObject = UNDEFINED;
 };
 
+// Array.prototype.slice over `object`, so a Proxy's length and element reads
+// go through its traps. False when a read throws (the exception is left
+// pending) or the result is not an Array.
+static bool SnapshotArrayLike(Isolate* isolate, Local<Object> object, Local<v8::Array>& result) {
+  Local<v8::Function> sliceFunc;
+  auto cache = Caches::Get(isolate);
+  Persistent<v8::Function>* poSliceFunc = cache->SliceFunc.get();
+
+  if (poSliceFunc != nullptr) {
+    sliceFunc = poSliceFunc->Get(isolate);
+  } else {
+    std::string source = "Array.prototype.slice";
+    Local<Context> context = isolate->GetCurrentContext();
+    Local<Script> script;
+    if (!Script::Compile(context, tns::ToV8String(isolate, source)).ToLocal(&script)) {
+      tns::Assert(false, isolate);
+    }
+    tns::Assert(!script.IsEmpty(), isolate);
+
+    Local<Value> tempSliceFunc;
+    if (!script->Run(context).ToLocal(&tempSliceFunc)) {
+      tns::Assert(false, isolate);
+    }
+
+    tns::Assert(tempSliceFunc->IsFunction(), isolate);
+    sliceFunc = tempSliceFunc.As<v8::Function>();
+    cache->SliceFunc = std::make_unique<Persistent<v8::Function>>(isolate, sliceFunc);
+  }
+
+  Local<Context> context = tns::GetCreationContextOrCurrent(isolate, object);
+  Local<Value> value;
+  if (!sliceFunc->Call(context, object, 0, nullptr).ToLocal(&value) || !value->IsArray()) {
+    return false;
+  }
+  result = value.As<v8::Array>();
+  return true;
+}
+
 void Interop::WriteTypeValue(Local<Context> context, BaseDataWrapper* typeWrapper, void* dest,
                              Local<Value> arg) {
   Isolate* isolate = v8::Isolate::GetCurrent();
+  Local<Value> original = arg;
+  arg = tns::UnwrapProxyOrThrow(isolate, arg);
   ValueCache argHelper(arg);
   bool isEmptyOrUndefined = arg.IsEmpty() || arg->IsNullOrUndefined();
   bool success = false;
@@ -226,7 +372,7 @@ void Interop::WriteTypeValue(Local<Context> context, BaseDataWrapper* typeWrappe
   if (typeWrapper->Type() == WrapperType::StructType) {
     if (isEmptyOrUndefined) {
       StructTypeWrapper* structTypeWrapper = static_cast<StructTypeWrapper*>(typeWrapper);
-      StructInfo structInfo = structTypeWrapper->StructInfo();
+      const StructInfo& structInfo = structTypeWrapper->StructInfo();
 
       memset(dest, 0, structInfo.FFIType()->size);
       success = true;
@@ -243,8 +389,9 @@ void Interop::WriteTypeValue(Local<Context> context, BaseDataWrapper* typeWrappe
       } else {
         // Create the structure using the struct initializer syntax
         StructTypeWrapper* structTypeWrapper = static_cast<StructTypeWrapper*>(typeWrapper);
-        StructInfo structInfo = structTypeWrapper->StructInfo();
-        Interop::InitializeStruct(context, dest, structInfo.Fields(), arg.As<Object>());
+        const StructInfo& structInfo = structTypeWrapper->StructInfo();
+        Interop::InitializeStruct(context, dest, structInfo.Fields(),
+                                  tns::ProxyReadSource(original, arg));
         success = true;
       }
     }
@@ -258,7 +405,11 @@ void Interop::WriteTypeValue(Local<Context> context, BaseDataWrapper* typeWrappe
 void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncoding, void* dest,
                          Local<Value> arg) {
   Isolate* isolate = v8::Isolate::GetCurrent();
-  ExecuteWriteValueDebugValidationsIfInDebug(context, typeEncoding, dest, arg);
+  // Classification and native-wrapper lookups use the Proxy target, whose type
+  // and internal fields a Proxy hides; JS-backed reads go through `source`.
+  Local<Value> original = arg;
+  arg = tns::UnwrapProxyOrThrow(isolate, arg);
+  Local<Value> source = tns::ProxyReadSource(original, arg);
   ValueCache argHelper(arg);
   if (arg.IsEmpty() || arg->IsNullOrUndefined()) {
     ffi_type* ffiType = FFICall::GetArgumentType(typeEncoding, true);
@@ -285,25 +436,16 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
     Interop::SetValue(dest, sel_registerName(str.c_str()));
   } else if (typeEncoding->type == BinaryTypeEncodingType::CStringEncoding) {
     if (arg->IsString()) {
-      const char* value = nullptr;
-      Local<v8::String> strArg = arg.As<v8::String>();
-      if (strArg->IsExternalOneByte()) {
-        const v8::String::ExternalOneByteStringResource* resource =
-            strArg->GetExternalOneByteStringResource();
-        value = resource->data();
-      } else {
-        v8::String::Utf8Value utf8Value(isolate, arg);
-        value = strdup(*utf8Value);
-        // The external string only ties the strdup'd buffer's lifetime to the
-        // GC; it is never read as a string, and its one-byte (Latin-1) content
-        // matches the UTF-8 buffer only for ASCII. Length is the buffer's byte
-        // count, excluding the NUL.
-        OneByteStringResource* resource =
-            new OneByteStringResource(value, (size_t)utf8Value.length());
-        bool success = v8::String::NewExternalOneByte(isolate, resource).ToLocal(&arg);
-        tns::Assert(success, isolate);
-      }
-      Interop::SetValue(dest, value);
+      // Always copy: an external one-byte string's resource (e.g. one made by
+      // node_api_create_external_string_latin1) holds Latin-1 with no NUL
+      // terminator, so its data can't be handed to native code as a C string.
+      OneByteStringResource* resource =
+          OneByteStringResource::NewUtf8Copy(isolate, arg.As<v8::String>());
+      // The external string only ties the copy's lifetime to the GC; it is
+      // never read as a string.
+      bool success = v8::String::NewExternalOneByte(isolate, resource).ToLocal(&arg);
+      tns::Assert(success, isolate);
+      Interop::SetValue(dest, resource->data());
     } else {
       BaseDataWrapper* wrapper = tns::GetValue(isolate, arg);
       if (wrapper == nullptr) {
@@ -432,7 +574,7 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
             ArgConverter::GetMeta(innerType->details.declarationReference.name.valuePtr());
         tns::Assert(meta != nullptr && meta->type() == MetaType::Struct, isolate);
         const StructMeta* structMeta = static_cast<const StructMeta*>(meta);
-        StructInfo structInfo = FFICall::GetStructInfo(structMeta);
+        const StructInfo& structInfo = FFICall::GetStructInfo(structMeta);
         // TODO: How to free this?
         // this is used when you have js obj and wants to pass the data as a struct ponter
         // (MyStruct*) we create a new MyStruct with a snapshot of the jsObject and pass that in but
@@ -443,7 +585,7 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
         // wrapper should be treated as a nullptr, except when deating with
         // StructDeclarationReference
         data = malloc(structInfo.FFIType()->size);
-        Interop::InitializeStruct(context, data, structInfo.Fields(), arg);
+        Interop::InitializeStruct(context, data, structInfo.Fields(), source);
       } else {
         if (wrapper == nullptr) {
           bool isArrayBuffer = false;
@@ -538,11 +680,22 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
     if (baseWrapper != nullptr && baseWrapper->Type() == WrapperType::Block) {
       BlockWrapper* wrapper = static_cast<BlockWrapper*>(baseWrapper);
       // The callee takes the block at +0 and copies it if it needs to keep it,
-      // so the copy that keeps it alive across the call must be balanced: the
-      // JSBlock dispose helper owns the ffi closure and the callback wrapper
+      // so the reference that keeps it alive across the call must be balanced:
+      // the JSBlock dispose helper owns the ffi closure and the callback wrapper
       // and only runs once the last reference goes away.
-      blockPtr = CFAutorelease(Block_copy(wrapper->Block()));
-    } else {
+      if (wrapper->OwnsBlock()) {
+        // A native block, or another isolate's JS block; the wrapper's own
+        // Block_copy keeps it alive.
+        blockPtr = CFAutorelease(Block_copy(wrapper->Block()));
+      } else if (TryRetainJSBlock(static_cast<JSBlock*>(wrapper->Block()))) {
+        // Reading the block is safe even when its last release raced ahead:
+        // until the isolate's teardown closes its gate, dispose clears this
+        // slot under the Locker this thread holds, before libclosure frees
+        // the block.
+        blockPtr = CFAutorelease(wrapper->Block());
+      }
+    }
+    if (blockPtr == nullptr) {
       std::shared_ptr<Persistent<Value>> poCallback =
           std::make_shared<Persistent<Value>>(isolate, arg);
       MethodCallbackWrapper* userData =
@@ -558,7 +711,6 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
     Interop::SetValue(dest, blockPtr);
   } else if (argHelper.isObject() &&
              typeEncoding->type == BinaryTypeEncodingType::StructDeclarationReference) {
-    Local<Object> obj = arg.As<Object>();
     BaseDataWrapper* wrapper = tns::GetValue(isolate, arg);
     if (wrapper != nullptr) {
       if (wrapper->Type() == WrapperType::Struct) {
@@ -582,19 +734,18 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
       const Meta* meta = ArgConverter::GetMeta(structName);
       tns::Assert(meta != nullptr && meta->type() == MetaType::Struct, isolate);
       const StructMeta* structMeta = static_cast<const StructMeta*>(meta);
-      StructInfo structInfo = FFICall::GetStructInfo(structMeta);
-      Interop::InitializeStruct(context, dest, structInfo.Fields(), obj);
+      const StructInfo& structInfo = FFICall::GetStructInfo(structMeta);
+      Interop::InitializeStruct(context, dest, structInfo.Fields(), source);
     }
   } else if (argHelper.isObject() &&
              typeEncoding->type == BinaryTypeEncodingType::AnonymousStructEncoding) {
-    Local<Object> obj = arg.As<Object>();
     BaseDataWrapper* wrapper = tns::GetValue(isolate, arg);
     if (wrapper != nullptr && wrapper->Type() == WrapperType::Struct) {
       size_t fieldsCount = typeEncoding->details.anonymousRecord.fieldsCount;
       const TypeEncoding* fieldEncoding =
           typeEncoding->details.anonymousRecord.getFieldsEncodings();
       const String* fieldNames = typeEncoding->details.anonymousRecord.getFieldNames();
-      StructInfo structInfo = FFICall::GetStructInfo(fieldsCount, fieldEncoding, fieldNames);
+      const StructInfo& structInfo = FFICall::GetStructInfo(fieldsCount, fieldEncoding, fieldNames);
 
       StructWrapper* structWrapper = static_cast<StructWrapper*>(wrapper);
       void* data = structWrapper->Data();
@@ -607,8 +758,8 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
       const TypeEncoding* fieldEncoding =
           typeEncoding->details.anonymousRecord.getFieldsEncodings();
       const String* fieldNames = typeEncoding->details.anonymousRecord.getFieldNames();
-      StructInfo structInfo = FFICall::GetStructInfo(fieldsCount, fieldEncoding, fieldNames);
-      Interop::InitializeStruct(context, dest, structInfo.Fields(), obj);
+      const StructInfo& structInfo = FFICall::GetStructInfo(fieldsCount, fieldEncoding, fieldNames);
+      Interop::InitializeStruct(context, dest, structInfo.Fields(), source);
     }
   } else if (arg->IsFunction() && typeEncoding->type == BinaryTypeEncodingType::ProtocolEncoding) {
     Local<Object> obj = arg.As<Object>();
@@ -638,7 +789,7 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
     Interop::SetValue(dest, data);
   } else if (typeEncoding->type == BinaryTypeEncodingType::ConstantArrayEncoding) {
     if (arg->IsArray()) {
-      Local<v8::Array> array = arg.As<v8::Array>();
+      Local<v8::Array> array = Interop::ToArray(source.As<Object>());
       Local<Context> context = isolate->GetCurrentContext();
       const TypeEncoding* innerType = typeEncoding->details.constantArray.getInnerType();
       ffi_type* ffiType = FFICall::GetArgumentType(innerType);
@@ -687,6 +838,7 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
         Interop::SetValue(dest, data);
       } else if (wrapper->Type() == WrapperType::ObjCObject) {
         ObjCDataWrapper* objCDataWrapper = static_cast<ObjCDataWrapper*>(wrapper);
+        WrapperLifetime::Escape(objCDataWrapper);
         id data = objCDataWrapper->Data();
         Interop::SetValue(dest, data);
       } else if (wrapper->Type() == WrapperType::ObjCClass) {
@@ -697,6 +849,19 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
         tns::Assert(false, isolate);
       }
 
+      return;
+    }
+
+    // A wrapper whose native object was released must never reach native code
+    // as a DictionaryAdapter standing in for it.
+    tns::ReleasedReason releasedReason = tns::GetReleasedReason(obj);
+    if (releasedReason != tns::ReleasedReason::kNone) {
+      if (tns::GetReleasedObjectPolicy() == tns::ReleasedObjectPolicy::kThrow) {
+        tns::ThrowReleasedObject(isolate, releasedReason, "native argument");
+      }
+      tns::ReportReleasedObject(isolate, obj, releasedReason, "native argument", false);
+      id none = nil;
+      Interop::SetValue(dest, none);
       return;
     }
 
@@ -713,12 +878,13 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
       Interop::SetValue(dest, CFBridgingRelease(adapter));
       // CFAutorelease(adapter);
     } else if (tns::IsArrayOrArrayLike(isolate, obj)) {
-      Local<v8::Array> array = Interop::ToArray(obj);
+      Local<v8::Array> array = Interop::ToArray(source.As<Object>());
       ArrayAdapter* adapter = [[ArrayAdapter alloc] initWithJSObject:array isolate:isolate];
       Interop::SetValue(dest, CFBridgingRelease(adapter));
       // CFAutorelease(adapter);
     } else {
-      DictionaryAdapter* adapter = [[DictionaryAdapter alloc] initWithJSObject:obj isolate:isolate];
+      DictionaryAdapter* adapter = [[DictionaryAdapter alloc] initWithJSObject:source.As<Object>()
+                                                                       isolate:isolate];
       Interop::SetValue(dest, CFBridgingRelease(adapter));
       // CFAutorelease(adapter);
     }
@@ -729,6 +895,11 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
 
 id Interop::ToObject(Local<Context> context, v8::Local<v8::Value> arg) {
   Isolate* isolate = v8::Isolate::GetCurrent();
+  // Runs inside adapter callbacks invoked by native code, where a C++ throw
+  // cannot propagate; a revoked proxy reads as nil.
+  Local<Value> original = arg;
+  arg = tns::UnwrapProxy(arg);
+  Local<Value> source = tns::ProxyReadSource(original, arg);
   if (arg.IsEmpty() || arg->IsNullOrUndefined()) {
     return nil;
   } else if (tns::IsString(arg)) {
@@ -746,14 +917,26 @@ id Interop::ToObject(Local<Context> context, v8::Local<v8::Value> arg) {
     bool value = tns::ToBool(arg);
     return @(value);
   } else if (arg->IsArray()) {
-    Local<Object> obj = arg.As<Object>();
-    ArrayAdapter* adapter = [[ArrayAdapter alloc] initWithJSObject:obj isolate:isolate];
+    Local<v8::Array> array = arg.As<v8::Array>();
+    if (source->IsProxy()) {
+      // Reported like the adapters' other read failures: a C++ throw or an
+      // @throw under the caller's V8 scopes cannot leave this frame.
+      TryCatch tc(isolate);
+      if (!SnapshotArrayLike(isolate, source.As<Object>(), array)) {
+        if (tc.HasCaught()) {
+          ArgConverter::HandleBoundaryException(context, tc);
+        }
+        return nil;
+      }
+    }
+    ArrayAdapter* adapter = [[ArrayAdapter alloc] initWithJSObject:array isolate:isolate];
     return adapter;
   } else if (arg->IsObject()) {
     if (BaseDataWrapper* wrapper = tns::GetValue(isolate, arg)) {
       switch (wrapper->Type()) {
         case WrapperType::ObjCObject: {
           ObjCDataWrapper* wr = static_cast<ObjCDataWrapper*>(wrapper);
+          WrapperLifetime::Escape(wr);
           return wr->Data();
           break;
         }
@@ -773,8 +956,15 @@ id Interop::ToObject(Local<Context> context, v8::Local<v8::Value> arg) {
           break;
       }
     } else {
-      Local<Object> obj = arg.As<Object>();
-      DictionaryAdapter* adapter = [[DictionaryAdapter alloc] initWithJSObject:obj isolate:isolate];
+      // nil is not a legal collection element, and this runs inside adapter
+      // callbacks where nothing can be thrown.
+      tns::ReleasedReason releasedReason = tns::GetReleasedReason(arg);
+      if (releasedReason != tns::ReleasedReason::kNone) {
+        tns::ReportReleasedObject(isolate, arg, releasedReason, "collection element", false);
+        return [NSNull null];
+      }
+      DictionaryAdapter* adapter = [[DictionaryAdapter alloc] initWithJSObject:source.As<Object>()
+                                                                       isolate:isolate];
       // CFAutorelease(adapter);
       return adapter;
     }
@@ -785,60 +975,41 @@ id Interop::ToObject(Local<Context> context, v8::Local<v8::Value> arg) {
   return nil;
 }
 
-Local<Value> Interop::StructToValue(Local<Context> context, void* result, StructInfo structInfo,
-                                    std::shared_ptr<Persistent<Value>> parentStruct) {
+Local<Value> Interop::StructToValue(Local<Context> context, void* result,
+                                    const StructInfo& structInfo, Local<Object> parentStruct) {
   Isolate* isolate = v8::Isolate::GetCurrent();
-  StructWrapper* wrapper = nullptr;
-  if (parentStruct == nullptr) {
-    ffi_type* ffiType = structInfo.FFIType();
-    void* dest = malloc(ffiType->size);
-    memcpy(dest, result, ffiType->size);
-
-    wrapper = new StructWrapper(structInfo, dest, nullptr);
-  } else {
-    Local<Value> parent = parentStruct->Get(isolate);
-    BaseDataWrapper* parentWrapper = tns::GetValue(isolate, parent);
-    if (parentWrapper != nullptr && parentWrapper->Type() == WrapperType::Struct) {
-      StructWrapper* parentStructWrapper = static_cast<StructWrapper*>(parentWrapper);
-      parentStructWrapper->IncrementChildren();
-    }
-    wrapper = new StructWrapper(structInfo, result, parentStruct);
-  }
-
   std::shared_ptr<Caches> cache = Caches::Get(isolate);
-  std::pair<void*, std::string> key = std::make_pair(wrapper->Data(), structInfo.Name());
-  auto it = cache->StructInstances.find(key);
-  if (it != cache->StructInstances.end()) {
-    return it->second->Get(isolate);
-  }
+  tns::Assert(cache != nullptr && cache->StructInstanceFactory != nullptr, isolate);
 
-  Local<Value> res = ArgConverter::ConvertArgument(context, wrapper);
-  if (parentStruct == nullptr) {
-    std::shared_ptr<Persistent<Value>> poResult = ObjectManager::Register(context, res);
-    cache->StructInstances.emplace(key, poResult);
+  if (parentStruct.IsEmpty()) {
+    return cache->StructInstanceFactory(context, structInfo, result, StructStorage::kCopy,
+                                        Local<Object>());
   }
-  return res;
+  return cache->StructInstanceFactory(context, structInfo, result, StructStorage::kAlias,
+                                      parentStruct);
 }
 
 void Interop::InitializeStruct(Local<Context> context, void* destBuffer,
-                               std::vector<StructField> fields, Local<Value> inititalizer) {
+                               const std::vector<StructField>& fields, Local<Value> inititalizer) {
   ptrdiff_t position = 0;
   Interop::InitializeStruct(context, destBuffer, fields, inititalizer, position);
 }
 
 void Interop::InitializeStruct(Local<Context> context, void* destBuffer,
-                               std::vector<StructField> fields, Local<Value> inititalizer,
+                               const std::vector<StructField>& fields, Local<Value> inititalizer,
                                ptrdiff_t& position) {
   Isolate* isolate = v8::Isolate::GetCurrent();
   for (auto it = fields.begin(); it != fields.end(); it++) {
-    StructField field = *it;
+    const StructField& field = *it;
 
     Local<Value> value;
     if (!inititalizer.IsEmpty() && !inititalizer->IsNullOrUndefined() && inititalizer->IsObject()) {
-      bool success = inititalizer.As<Object>()
-                         ->Get(context, tns::ToV8String(isolate, field.Name()))
-                         .ToLocal(&value);
-      tns::Assert(success, isolate);
+      TryCatch tc(isolate);
+      if (!inititalizer.As<Object>()
+               ->Get(context, tns::ToV8String(isolate, field.Name()))
+               .ToLocal(&value)) {
+        throw NativeScriptException(isolate, tc, "Cannot read struct initializer field");
+      }
     }
 
     BinaryTypeEncodingType type = field.Encoding()->type;
@@ -848,7 +1019,7 @@ void Interop::InitializeStruct(Local<Context> context, void* destBuffer,
           ArgConverter::GetMeta(field.Encoding()->details.declarationReference.name.valuePtr());
       tns::Assert(meta != nullptr && meta->type() == MetaType::Struct, isolate);
       const StructMeta* structMeta = static_cast<const StructMeta*>(meta);
-      StructInfo nestedStructInfo = FFICall::GetStructInfo(structMeta);
+      const StructInfo& nestedStructInfo = FFICall::GetStructInfo(structMeta);
       Interop::InitializeStruct(context, destBuffer, nestedStructInfo.Fields(), value, position);
       position += nestedStructInfo.FFIType()->size;
     } else if (type == BinaryTypeEncodingType::AnonymousStructEncoding) {
@@ -856,7 +1027,8 @@ void Interop::InitializeStruct(Local<Context> context, void* destBuffer,
       const TypeEncoding* fieldEncoding =
           field.Encoding()->details.anonymousRecord.getFieldsEncodings();
       const String* fieldNames = field.Encoding()->details.anonymousRecord.getFieldNames();
-      StructInfo nestedStructInfo = FFICall::GetStructInfo(fieldsCount, fieldEncoding, fieldNames);
+      const StructInfo& nestedStructInfo =
+          FFICall::GetStructInfo(fieldsCount, fieldEncoding, fieldNames);
       ptrdiff_t offset = position + field.Offset();
       uint8_t* dst = (uint8_t*)destBuffer + offset;
       Interop::InitializeStruct(context, dst, nestedStructInfo.Fields(), value, position);
@@ -867,10 +1039,11 @@ void Interop::InitializeStruct(Local<Context> context, void* destBuffer,
       uint32_t length = field.Encoding()->details.constantArray.size;
       ptrdiff_t offset = position + field.Offset();
 
+      Local<Value> valueTarget = tns::UnwrapProxy(value);
       if (value.IsEmpty()) {
         position += length;
-      } else if (value->IsArray()) {
-        Local<v8::Array> array = value.As<v8::Array>();
+      } else if (!valueTarget.IsEmpty() && valueTarget->IsArray()) {
+        Local<v8::Array> array = Interop::ToArray(value.As<Object>());
         uint32_t min = std::min(length, array->Length());
         for (uint32_t index = 0; index < min; index++) {
           Local<Value> element;
@@ -935,13 +1108,12 @@ void Interop::SetStructValue(Local<Value> value, void* destBuffer, ptrdiff_t pos
 }
 
 Local<Value> Interop::GetResultByType(Local<Context> context, BaseDataWrapper* typeWrapper,
-                                      BaseCall* call,
-                                      std::shared_ptr<Persistent<Value>> parentStruct) {
+                                      BaseCall* call, Local<Object> parentStruct) {
   Isolate* isolate = v8::Isolate::GetCurrent();
 
   if (typeWrapper->Type() == WrapperType::StructType) {
     StructTypeWrapper* structTypeWrapper = static_cast<StructTypeWrapper*>(typeWrapper);
-    StructInfo structInfo = structTypeWrapper->StructInfo();
+    const StructInfo& structInfo = structTypeWrapper->StructInfo();
 
     void* result = call->ResultBuffer();
     Local<Value> value = Interop::StructToValue(context, result, structInfo, parentStruct);
@@ -952,11 +1124,13 @@ Local<Value> Interop::GetResultByType(Local<Context> context, BaseDataWrapper* t
 }
 
 Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* typeEncoding,
-                                BaseCall* call, bool marshalToPrimitive,
-                                std::shared_ptr<Persistent<Value>> parentStruct,
+                                BaseCall* call, bool marshalToPrimitive, Local<Object> parentStruct,
                                 bool isStructMember, bool ownsReturnedObject, bool returnsUnmanaged,
-                                bool isInitializer) {
+                                bool isInitializer, OwnedReturnReceiver ownedReturnReceiver) {
   Isolate* isolate = v8::Isolate::GetCurrent();
+  // Dropped only once the runtime holds whatever reference it keeps.
+  bool releasesOwnedReturn =
+      ReleasesCachedOwnedReturn(ownsReturnedObject || isInitializer, ownedReturnReceiver);
 
   if (returnsUnmanaged) {
     uint8_t* data = call->GetResult<uint8_t*>();
@@ -986,7 +1160,7 @@ Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* type
     void* result = call->ResultBuffer();
 
     const StructMeta* structMeta = static_cast<const StructMeta*>(meta);
-    StructInfo structInfo = FFICall::GetStructInfo(structMeta, structName);
+    const StructInfo& structInfo = FFICall::GetStructInfo(structMeta, structName);
     Local<Value> value = Interop::StructToValue(context, result, structInfo, parentStruct);
     return value;
   }
@@ -995,7 +1169,7 @@ Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* type
     size_t fieldsCount = typeEncoding->details.anonymousRecord.fieldsCount;
     const TypeEncoding* fieldEncoding = typeEncoding->details.anonymousRecord.getFieldsEncodings();
     const String* fieldNames = typeEncoding->details.anonymousRecord.getFieldNames();
-    StructInfo structInfo = FFICall::GetStructInfo(fieldsCount, fieldEncoding, fieldNames);
+    const StructInfo& structInfo = FFICall::GetStructInfo(fieldsCount, fieldEncoding, fieldNames);
     void* result = call->ResultBuffer();
     Local<Value> value = Interop::StructToValue(context, result, structInfo, parentStruct);
     return value;
@@ -1096,8 +1270,18 @@ Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* type
 
     if (block->descriptor == &JSBlock::kJSBlockDescriptor) {
       MethodCallbackWrapper* wrapper = static_cast<MethodCallbackWrapper*>(block->userData);
-      Local<v8::Function> callback = wrapper->callback_->Get(isolate).As<v8::Function>();
-      return callback;
+      // Another isolate's block is wrapped below like any native block:
+      // calling it runs the function in the isolate that made it.
+      if (wrapper->isolateWrapper_.BelongsTo(isolate)) {
+        Local<v8::Function> callback = wrapper->callback_->Get(isolate).As<v8::Function>();
+        // The last reference runs the dispose helper right here, under the
+        // Locker this thread holds, which frees `wrapper`; `callback` is a
+        // handle of its own and stays usable.
+        if (releasesOwnedReturn) {
+          Block_release(block);
+        }
+        return callback;
+      }
     }
 
     // Take ownership of the returned block. Block_copy (not CFRetain) is the
@@ -1108,6 +1292,9 @@ Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* type
     // just bumps the refcount when it is already a heap/global block); the
     // matching Block_release runs in ObjectManager::DisposeValue.
     JSBlock* ownedBlock = reinterpret_cast<JSBlock*>(Block_copy(block));
+    if (releasesOwnedReturn) {
+      Block_release(block);
+    }
     BlockWrapper* blockWrapper = new BlockWrapper(ownedBlock, typeEncoding, true);
     Local<External> ext = External::New(isolate, blockWrapper, v8::kExternalPointerTypeTagDefault);
     Local<v8::Function> callback;
@@ -1116,31 +1303,35 @@ Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* type
         v8::Function::New(
             context,
             [](const FunctionCallbackInfo<Value>& info) {
-              Local<External> ext = info.Data().As<External>();
-              BlockWrapper* wrapper =
-                  static_cast<BlockWrapper*>(ext->Value(v8::kExternalPointerTypeTagDefault));
-
-              JSBlock* block = static_cast<JSBlock*>(wrapper->Block());
-
-              const TypeEncoding* typeEncoding = wrapper->Encodings();
-              int argsCount = typeEncoding->details.block.signature.count;
-              const TypeEncoding* enc = typeEncoding->details.block.signature.first();
-
-              ParametrizedCall* parametrizedCall = ParametrizedCall::Get(enc, 1, argsCount);
-              FFICall call(parametrizedCall);
-
-              V8FunctionCallbackArgs args(info);
               Isolate* isolate = info.GetIsolate();
-              Local<Context> context = isolate->GetCurrentContext();
-              Interop::SetValue(call.ArgumentBuffer(0), block);
-              Interop::SetFFIParams(context, enc, &call, argsCount, 1, args);
+              try {
+                Local<External> ext = info.Data().As<External>();
+                BlockWrapper* wrapper =
+                    static_cast<BlockWrapper*>(ext->Value(v8::kExternalPointerTypeTagDefault));
 
-              ffi_call(parametrizedCall->Cif, FFI_FN(block->invoke), call.ResultBuffer(),
-                       call.ArgsArray());
+                JSBlock* block = static_cast<JSBlock*>(wrapper->Block());
 
-              Local<Value> result = Interop::GetResult(context, enc, &call, true, nullptr);
+                const TypeEncoding* typeEncoding = wrapper->Encodings();
+                int argsCount = typeEncoding->details.block.signature.count;
+                const TypeEncoding* enc = typeEncoding->details.block.signature.first();
 
-              info.GetReturnValue().Set(result);
+                ParametrizedCall* parametrizedCall = ParametrizedCall::Get(enc, 1, argsCount);
+                FFICall call(parametrizedCall);
+
+                V8FunctionCallbackArgs args(info);
+                Local<Context> context = isolate->GetCurrentContext();
+                Interop::SetValue(call.ArgumentBuffer(0), block);
+                Interop::SetFFIParams(context, enc, &call, argsCount, 1, args);
+
+                ffi_call(parametrizedCall->Cif, FFI_FN(block->invoke), call.ResultBuffer(),
+                         call.ArgsArray());
+
+                Local<Value> result = Interop::GetResult(context, enc, &call, true);
+
+                info.GetReturnValue().Set(result);
+              } catch (NativeScriptException& ex) {
+                ex.ReThrowToV8(isolate);
+              }
             },
             ext)
             .ToLocal(&callback);
@@ -1180,10 +1371,14 @@ Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* type
               const TypeEncoding* typeEncoding = wrapper->ParametersEncoding();
 
               Local<Context> context = isolate->GetCurrentContext();
-              CMethodCall methodCall(context, functionPointer, typeEncoding, args, false, false);
-              Local<Value> result = Interop::CallFunction(methodCall);
+              try {
+                CMethodCall methodCall(context, functionPointer, typeEncoding, args, false, false);
+                Local<Value> result = Interop::CallFunction(methodCall);
 
-              info.GetReturnValue().Set(result);
+                info.GetReturnValue().Set(result);
+              } catch (NativeScriptException& ex) {
+                ex.ReThrowToV8(isolate);
+              }
             },
             ext)
             .ToLocal(&func);
@@ -1241,23 +1436,34 @@ Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* type
       return Null(isolate);
     }
 
+    auto releaseSurplusOwnedReturn = [&]() {
+      if (releasesOwnedReturn) {
+        [result release];
+      }
+    };
+
     if (marshalToPrimitive && result == [NSNull null]) {
+      releaseSurplusOwnedReturn();
       return Null(isolate);
     }
 
     if ([result isKindOfClass:[@YES class]]) {
-      return v8::Boolean::New(isolate, [result boolValue]);
+      Local<Value> boolean = v8::Boolean::New(isolate, [result boolValue]);
+      releaseSurplusOwnedReturn();
+      return boolean;
     }
 
     if (marshalToPrimitive && [result isKindOfClass:[NSDate class]]) {
       double time = [result timeIntervalSince1970] * 1000.0;
       Local<Value> date;
       if (Date::New(context, time).ToLocal(&date)) {
+        releaseSurplusOwnedReturn();
         return date;
       }
 
       std::ostringstream errorStream;
       errorStream << "Unable to convert " << [result description] << " to a Date object";
+      releaseSurplusOwnedReturn();
       std::string errorMessage = errorStream.str();
       Local<Value> error = Exception::Error(tns::ToV8String(isolate, errorMessage));
       isolate->ThrowException(error);
@@ -1275,7 +1481,9 @@ Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* type
 
       if (marshalToPrimitive) {
         // Convert NSString instances to javascript strings for all instance method calls
-        return tns::ToV8String(isolate, result);
+        Local<Value> string = tns::ToV8String(isolate, result);
+        releaseSurplusOwnedReturn();
+        return string;
       }
     }
 
@@ -1283,13 +1491,16 @@ Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* type
         ![result isKindOfClass:[NSDecimalNumber class]]) {
       // Convert NSNumber instances to javascript numbers for all instance method calls
       double value = [result doubleValue];
+      releaseSurplusOwnedReturn();
       return Number::New(isolate, value);
     }
 
     auto cache = Caches::Get(isolate);
     auto poInstance = ArgConverter::FindCachedInstance(isolate, cache, result);
     if (poInstance != nullptr) {
-      return poInstance->Get(isolate);
+      Local<Value> cached = poInstance->Get(isolate);
+      releaseSurplusOwnedReturn();
+      return cached;
     }
 
     // For NSProxy we will try to read the metadata from
@@ -1299,16 +1510,10 @@ Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* type
 
     ObjCDataWrapper* wrapper = new ObjCDataWrapper(result, te);
     std::vector<std::string> additionalProtocols = Interop::GetAdditionalProtocols(typeEncoding);
-    Local<Value> jsResult =
-        ArgConverter::ConvertArgument(context, wrapper, false, additionalProtocols);
+    Local<Value> jsResult = ArgConverter::ConvertArgument(context, wrapper, additionalProtocols);
 
     if (ownsReturnedObject || isInitializer) {
       [result release];
-    }
-
-    if ([result isKindOfClass:[NSArray class]]) {
-      // attach Symbol.iterator to the instance
-      SymbolIterator::Set(context, jsResult);
     }
 
     tns::DeleteWrapperIfUnused(isolate, jsResult, wrapper);
@@ -1460,8 +1665,41 @@ bool Interop::IsNumbericType(BinaryTypeEncodingType type) {
          type == BinaryTypeEncodingType::DoubleEncoding;
 }
 
+namespace {
+
+// StructInfos are cached per resolved name, so one C type can have several;
+// compare layout and field names rather than identity. Names keep same-shaped
+// but different types (CGPoint vs CGSize) apart.
+// ArrayBuffers and their views carry V8 embedder fields, so InternalFieldCount
+// alone cannot tell them from native wrapper objects.
+bool IsArrayBufferLike(Local<Value> value) {
+  return value->IsArrayBuffer() || value->IsArrayBufferView() || value->IsSharedArrayBuffer();
+}
+
+bool HasSameStructLayout(const StructInfo& a, const StructInfo& b) {
+  if (&a == &b) {
+    return true;
+  }
+  const std::vector<StructField>& aFields = a.Fields();
+  const std::vector<StructField>& bFields = b.Fields();
+  if (a.FFIType()->size != b.FFIType()->size || aFields.size() != bFields.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < aFields.size(); i++) {
+    if (aFields[i].Offset() != bFields[i].Offset() ||
+        aFields[i].FFIType()->size != bFields[i].FFIType()->size ||
+        aFields[i].Encoding()->type != bFields[i].Encoding()->type ||
+        aFields[i].Name() != bFields[i].Name()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
 void Interop::SetStructPropertyValue(Local<Context> context, StructWrapper* wrapper,
-                                     StructField field, Local<Value> value) {
+                                     const StructField& field, Local<Value> value) {
   if (value.IsEmpty()) {
     return;
   }
@@ -1472,18 +1710,46 @@ void Interop::SetStructPropertyValue(Local<Context> context, StructWrapper* wrap
 
   const TypeEncoding* fieldEncoding = field.Encoding();
   switch (fieldEncoding->type) {
-    case BinaryTypeEncodingType::StructDeclarationReference: {
-      BaseDataWrapper* sourceWrapper =
-          tns::GetValueOrReport(isolate, value, "struct field assignment");
-      if (sourceWrapper == nullptr) {
+    case BinaryTypeEncodingType::StructDeclarationReference:
+    case BinaryTypeEncodingType::AnonymousStructEncoding: {
+      const StructInfo* nestedInfo = nullptr;
+      if (fieldEncoding->type == BinaryTypeEncodingType::StructDeclarationReference) {
+        const Meta* meta =
+            ArgConverter::GetMeta(fieldEncoding->details.declarationReference.name.valuePtr());
+        tns::Assert(meta != nullptr && meta->type() == MetaType::Struct, isolate);
+        nestedInfo = &FFICall::GetStructInfo(static_cast<const StructMeta*>(meta));
+      } else {
+        nestedInfo =
+            &FFICall::GetStructInfo(fieldEncoding->details.anonymousRecord.fieldsCount,
+                                    fieldEncoding->details.anonymousRecord.getFieldsEncodings(),
+                                    fieldEncoding->details.anonymousRecord.getFieldNames());
+      }
+
+      bool isArrayBufferLike = IsArrayBufferLike(value);
+      bool isNativeObject =
+          !isArrayBufferLike && value->IsObject() && value.As<Object>()->InternalFieldCount() > 0;
+      if (isNativeObject) {
+        BaseDataWrapper* sourceWrapper =
+            tns::GetValueOrReport(isolate, value, "struct field assignment");
+        if (sourceWrapper == nullptr) {
+          return;
+        }
+        if (sourceWrapper->Type() == WrapperType::Struct) {
+          StructWrapper* source = static_cast<StructWrapper*>(sourceWrapper);
+          if (HasSameStructLayout(source->StructInfo(), *nestedInfo)) {
+            // The source can be a view of this very field.
+            memmove(destBuffer, source->Data(), nestedInfo->FFIType()->size);
+            break;
+          }
+        }
+      }
+      if (isNativeObject || isArrayBufferLike || !value->IsObject()) {
+        isolate->ThrowException(Exception::TypeError(tns::ToV8String(
+            isolate, "A struct field accepts a struct of its type or a plain object")));
         return;
       }
-      tns::Assert(sourceWrapper->Type() == WrapperType::Struct, isolate);
-      StructWrapper* targetStruct = static_cast<StructWrapper*>(sourceWrapper);
 
-      void* sourceBuffer = targetStruct->Data();
-      size_t fieldSize = field.FFIType()->size;
-      memcpy(destBuffer, sourceBuffer, fieldSize);
+      Interop::InitializeStruct(context, destBuffer, nestedInfo->Fields(), value);
       break;
     }
     case BinaryTypeEncodingType::ConstantArrayEncoding: {
@@ -1491,14 +1757,39 @@ void Interop::SetStructPropertyValue(Local<Context> context, StructWrapper* wrap
       break;
     }
     case BinaryTypeEncodingType::PointerEncoding: {
-      BaseDataWrapper* wrapper = tns::GetValueOrReport(isolate, value, "struct field assignment");
-      if (wrapper == nullptr) {
+      Local<Value> target = tns::UnwrapProxy(value);
+      // A revoked Proxy (empty target) goes to WriteValue, which throws for it.
+      if (target.IsEmpty() || target->IsNullOrUndefined() || IsArrayBufferLike(target)) {
+        Interop::WriteValue(context, fieldEncoding, destBuffer, value);
+        break;
+      }
+
+      BaseDataWrapper* wrapper = tns::GetValue(isolate, target);
+      if (wrapper == nullptr && target->IsObject() &&
+          target.As<Object>()->InternalFieldCount() > 0) {
+        // A native object whose wrapper was released: report it, write nothing.
+        tns::GetValueOrReport(isolate, target, "struct field assignment");
         return;
       }
-      tns::Assert(wrapper->Type() == WrapperType::Struct, isolate);
-      StructWrapper* structWrapper = static_cast<StructWrapper*>(wrapper);
-      void* data = structWrapper->Data();
-      Interop::SetValue(destBuffer, data);
+
+      if (wrapper != nullptr && wrapper->Type() == WrapperType::Struct) {
+        Interop::SetValue(destBuffer, static_cast<StructWrapper*>(wrapper)->Data());
+      } else if (wrapper != nullptr && wrapper->Type() == WrapperType::Reference) {
+        // WriteValue would treat a Reference as an out-parameter and re-point it
+        // at fresh memory; a field stores the address it already wraps.
+        Interop::SetValue(destBuffer, Reference::GetWrappedPointer(context, target, fieldEncoding));
+      } else if ((wrapper != nullptr && wrapper->Type() == WrapperType::Pointer) ||
+                 (wrapper == nullptr && target->IsObject() &&
+                  fieldEncoding->details.pointer.getInnerType()->type ==
+                      BinaryTypeEncodingType::StructDeclarationReference)) {
+        // WriteValue snapshots a plain object into a new struct for a struct pointer.
+        Interop::WriteValue(context, fieldEncoding, destBuffer, value);
+      } else {
+        isolate->ThrowException(Exception::TypeError(tns::ToV8String(
+            isolate,
+            "A pointer field accepts a Pointer, a Reference, a struct, an ArrayBuffer or null")));
+        return;
+      }
       break;
     }
     case BinaryTypeEncodingType::UShortEncoding: {
@@ -1552,54 +1843,29 @@ void Interop::SetStructPropertyValue(Local<Context> context, StructWrapper* wrap
       break;
     }
     default: {
-      // TODO: Handle all possible cases
-      tns::Assert(false, isolate);
+      Interop::WriteValue(context, fieldEncoding, destBuffer, value);
     }
   }
 }
 
 Local<v8::Array> Interop::ToArray(Local<Object> object) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
   if (object->IsArray()) {
     return object.As<v8::Array>();
   }
+  tns::UnwrapProxyOrThrow(isolate, object);
 
-  Local<Context> context;
-  bool success = object->GetCreationContext(v8::Isolate::GetCurrent()).ToLocal(&context);
-  tns::Assert(success);
-  Isolate* isolate = v8::Isolate::GetCurrent();
-
-  Local<v8::Function> sliceFunc;
-  auto cache = Caches::Get(isolate);
-  Persistent<v8::Function>* poSliceFunc = cache->SliceFunc.get();
-
-  if (poSliceFunc != nullptr) {
-    sliceFunc = poSliceFunc->Get(isolate);
-  } else {
-    std::string source = "Array.prototype.slice";
-    Local<Context> context = isolate->GetCurrentContext();
-    Local<Script> script;
-    if (!Script::Compile(context, tns::ToV8String(isolate, source)).ToLocal(&script)) {
-      tns::Assert(false, isolate);
+  TryCatch tc(isolate);
+  Local<v8::Array> result;
+  if (!SnapshotArrayLike(isolate, object, result)) {
+    if (tc.HasCaught()) {
+      throw NativeScriptException(isolate, tc, "Cannot convert value to an array");
     }
-    tns::Assert(!script.IsEmpty(), isolate);
-
-    Local<Value> tempSliceFunc;
-    if (!script->Run(context).ToLocal(&tempSliceFunc)) {
-      tns::Assert(false, isolate);
-    }
-
-    tns::Assert(tempSliceFunc->IsFunction(), isolate);
-    sliceFunc = tempSliceFunc.As<v8::Function>();
-    cache->SliceFunc = std::make_unique<Persistent<v8::Function>>(isolate, sliceFunc);
+    std::string message = "Cannot convert value to an array";
+    throw NativeScriptException(
+        isolate, v8::Exception::TypeError(tns::ToV8String(isolate, message)), message);
   }
-
-  Local<Value> sliceArgs[1]{object};
-
-  Local<Value> result;
-  success = sliceFunc->Call(context, object, 1, sliceArgs).ToLocal(&result);
-  tns::Assert(success, isolate);
-
-  return result.As<v8::Array>();
+  return result;
 }
 
 SEL Interop::GetSwizzledMethodSelector(SEL selector) {
@@ -1660,7 +1926,9 @@ Local<Value> Interop::CallFunctionInternal(MethodCall& methodCall) {
     SEL selector = methodCall.selector_;
     if (isInstanceMethod) {
       SEL swizzledMethodSelector = Interop::GetSwizzledMethodSelector(selector);
-      if ([methodCall.target_ respondsToSelector:swizzledMethodSelector]) {
+      // Not -respondsToSelector:, which a JS class may implement by calling
+      // its base implementation through this very path.
+      if (class_respondsToSelector(object_getClass(methodCall.target_), swizzledMethodSelector)) {
         selector = swizzledMethodSelector;
       }
 
@@ -1682,8 +1950,24 @@ Local<Value> Interop::CallFunctionInternal(MethodCall& methodCall) {
       methodCall.typeEncoding_->type == BinaryTypeEncodingType::InstanceTypeEncoding;
   bool marshalToPrimitive = methodCall.isPrimitiveFunction_ || !isInstanceReturnType;
 
-  Interop::SetFFIParams(methodCall.context_, methodCall.typeEncoding_, &call, argsCount,
-                        initialParameterIndex, methodCall.args_);
+  try {
+    Interop::SetFFIParams(methodCall.context_, methodCall.typeEncoding_, &call, argsCount,
+                          initialParameterIndex, methodCall.args_);
+  } catch (...) {
+    // The initializer that would have consumed it never runs.
+    if (methodCall.receiverAllocatedForCall_) {
+      [methodCall.target_ release];
+    }
+    throw;
+  }
+
+  if (initialParameterIndex > 1) {
+    int consumed = ConsumedObjectArgumentIndex(methodCall.selector_, methodCall.typeEncoding_,
+                                               argsCount - initialParameterIndex);
+    if (consumed >= 0) {
+      [*static_cast<id*>(call.ArgumentBuffer(initialParameterIndex + consumed)) retain];
+    }
+  }
 
   void* errorRef = nullptr;
   if (methodCall.provideErrorOutParameter_) {
@@ -1700,13 +1984,19 @@ Local<Value> Interop::CallFunctionInternal(MethodCall& methodCall) {
     ffi_call(parametrizedCall->Cif, FFI_FN(methodCall.functionPointer_), call.ResultBuffer(),
              call.ArgsArray());
   } @catch (NSException* e) {
+    std::free(errorRef);
+
+    // A call made with the isolate unlocked (UIApplicationMain, from Tasks) has
+    // no JS caller to hand the exception to, and V8 may not be touched here.
+    Isolate* isolate = v8::Isolate::TryGetCurrent();
+    if (isolate == nullptr || !v8::Locker::IsLocked(isolate)) {
+      @throw;
+    }
+
     // Preserve the original NSException: build a JS Error carrying its name and
     // reason, and attach the wrapped native object as `nativeException` (mirrors
     // the NSError-out path below). Throw it via NativeScriptException so the JS
     // catch handler receives exactly this object.
-    std::free(errorRef);
-
-    Isolate* isolate = v8::Isolate::GetCurrent();
     Local<Context> context = isolate->GetCurrentContext();
 
     NSString* nsName = [e name];
@@ -1732,8 +2022,8 @@ Local<Value> Interop::CallFunctionInternal(MethodCall& methodCall) {
     }
 
     ObjCDataWrapper* wrapper = new ObjCDataWrapper((id)e);
-    Local<Value> nativeWrapper =
-        ArgConverter::CreateJsWrapper(context, wrapper, Local<Object>(), true);
+    Local<Value> nativeWrapper = ArgConverter::CreateJsWrapper(context, wrapper, Local<Object>());
+    tns::DeleteWrapperIfUnused(isolate, nativeWrapper, wrapper);
     jsErrObj->Set(context, tns::ToV8String(isolate, "nativeException"), nativeWrapper)
         .FromMaybe(false);
 
@@ -1776,8 +2066,8 @@ Local<Value> Interop::CallFunctionInternal(MethodCall& methodCall) {
 
       // Wrap the native NSError instance into a JS object and attach as nativeException
       ObjCDataWrapper* wrapper = new ObjCDataWrapper(error);
-      Local<Value> nativeWrapper =
-          ArgConverter::CreateJsWrapper(context, wrapper, Local<Object>(), true);
+      Local<Value> nativeWrapper = ArgConverter::CreateJsWrapper(context, wrapper, Local<Object>());
+      tns::DeleteWrapperIfUnused(isolate, nativeWrapper, wrapper);
       jsErrObj->Set(context, tns::ToV8String(isolate, "nativeException"), nativeWrapper)
           .FromMaybe(false);
 
@@ -1792,84 +2082,32 @@ Local<Value> Interop::CallFunctionInternal(MethodCall& methodCall) {
     }
   }
 
-  Local<Value> result = Interop::GetResult(
-      methodCall.context_, methodCall.typeEncoding_, &call, marshalToPrimitive, nullptr, false,
-      methodCall.ownsReturnedObject_, methodCall.returnsUnmanaged_, methodCall.isInitializer_);
+  OwnedReturnReceiver receiver = OwnedReturnReceiver::None;
+  if (isInstanceMethod) {
+    if (!ConsumesReceiver(methodCall.selector_, methodCall.isInitializer_)) {
+      receiver = OwnedReturnReceiver::Kept;
+    } else if (methodCall.receiverAllocatedForCall_) {
+      receiver = OwnedReturnReceiver::AllocatedForCall;
+    } else {
+      receiver = OwnedReturnReceiver::Consumed;
+    }
+  }
+
+  Local<Value> result =
+      Interop::GetResult(methodCall.context_, methodCall.typeEncoding_, &call, marshalToPrimitive,
+                         Local<Object>(), false, methodCall.ownsReturnedObject_,
+                         methodCall.returnsUnmanaged_, methodCall.isInitializer_, receiver);
+
+  // Owned returns, initializers and class factory methods hand out objects JS
+  // most likely holds the last reference to. Instance getters do not: their
+  // results usually stay retained by the receiver.
+  bool returnsFreshObject = methodCall.ownsReturnedObject_ || methodCall.isInitializer_ ||
+                            (!methodCall.isPrimitiveFunction_ && !isInstanceMethod);
+  if (returnsFreshObject && !result.IsEmpty() && result->IsObject()) {
+    ExternalMemory::ChargeEstimatedSize(v8::Isolate::GetCurrent(), result);
+  }
 
   return result;
-}
-
-// MARK: - Debug Messages for the runtime
-
-void ExecuteWriteValueValidationsAndStopExecutionAndLogStackTrace(Local<Context> context,
-                                                                  const TypeEncoding* typeEncoding,
-                                                                  void* dest, Local<Value> arg) {
-  Isolate* isolate = v8::Isolate::GetCurrent();
-  std::string destName = typeEncoding->details.interfaceDeclarationReference.name.valuePtr();
-  Local<Value> originArg = arg;
-  if (typeEncoding->type == BinaryTypeEncodingType::InterfaceDeclarationReference) {
-    if (originArg->IsObject()) {
-      Local<Object> originObj = originArg.As<Object>();
-      if ((originObj->IsArrayBuffer() || originObj->IsArrayBufferView() ||
-           originObj->IsSharedArrayBuffer()) &&
-          destName != "NSArray") {
-        tns::StopExecutionAndLogStackTrace(isolate);
-      }
-    }
-    if (destName == "NSString" && tns::IsNumber(originArg)) {
-      tns::StopExecutionAndLogStackTrace(isolate);
-    }
-    if (destName == "NSString" && tns::IsBool(originArg)) {
-      tns::StopExecutionAndLogStackTrace(isolate);
-    }
-    if (destName == "NSString" && tns::IsArrayOrArrayLike(isolate, originArg)) {
-      tns::StopExecutionAndLogStackTrace(isolate);
-    }
-  }
-}
-
-bool IsTypeEncondingHandldedByDebugMessages(const TypeEncoding* typeEncoding) {
-  if (typeEncoding->type != BinaryTypeEncodingType::InterfaceDeclarationReference &&
-      typeEncoding->type != BinaryTypeEncodingType::StructDeclarationReference &&
-      typeEncoding->type != BinaryTypeEncodingType::IdEncoding) {
-    return true;
-  } else {
-    return false;
-  }
-}
-
-void LogWriteValueTraceMessage(Local<Context> context, const TypeEncoding* typeEncoding, void* dest,
-                               Local<Value> arg) {
-  Isolate* isolate = v8::Isolate::GetCurrent();
-  std::string destName = typeEncoding->details.interfaceDeclarationReference.name.valuePtr();
-  std::string originName = tns::ToString(isolate, arg);
-  if (originName == "") {
-    // empty string
-    originName = "\"\"";
-  }
-  // NOTE: stringWithFormat is slow, perhaps use different c string concatenation?
-  NSString* message = [NSString stringWithFormat:@"Interop::WriteValue: from {%s} to {%s}",
-                                                 originName.c_str(), destName.c_str()];
-  Log(@"%@", message);
-}
-
-void Interop::ExecuteWriteValueDebugValidationsIfInDebug(Local<Context> context,
-                                                         const TypeEncoding* typeEncoding,
-                                                         void* dest, Local<Value> arg) {
-#ifdef DEBUG
-  id value = Runtime::GetAppConfigValue("logRuntimeDetail");
-  bool logRuntimeDetail = value ? [value boolValue] : false;
-  if (logRuntimeDetail) {
-    if (arg.IsEmpty() || arg->IsNullOrUndefined()) {
-      return;
-    }
-    if (IsTypeEncondingHandldedByDebugMessages(typeEncoding)) {
-      return;
-    }
-    LogWriteValueTraceMessage(context, typeEncoding, dest, arg);
-    ExecuteWriteValueValidationsAndStopExecutionAndLogStackTrace(context, typeEncoding, dest, arg);
-  }
-#endif
 }
 
 }  // namespace tns

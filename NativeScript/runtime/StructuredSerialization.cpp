@@ -30,7 +30,7 @@ Local<Private> BrandOf(Isolate* isolate, DomExceptionBrandState* state) {
   return state->brand.Get(isolate);
 }
 
-// Empty once teardown has begun — callers bail to their fallback.
+// Empty once the isolate's Caches is gone — callers bail to their fallback.
 Local<Private> DomExceptionBrand(Isolate* isolate) {
   auto* state = Caches::StateFor<DomExceptionBrandState>(isolate);
   if (state == nullptr) {
@@ -161,9 +161,16 @@ class SerializerDelegate : public ValueSerializer::Delegate {
     if (object->InternalFieldCount() > 0) {
       return Just(true);
     }
-    if (!uncloneableBrand_.IsEmpty()) {
+    // markAsUncloneable creates the brand on its first call in an isolate,
+    // which a getter in the graph being written can make. A brand looked up
+    // here stays local: V8 calls IsHostObject inside a HandleScope of its
+    // own, so a handle made now is gone once this returns.
+    Local<Private> uncloneableBrand =
+        uncloneableBrand_.IsEmpty() ? messaging::UncloneableBrandIfAny(isolate)
+                                    : uncloneableBrand_;
+    if (!uncloneableBrand.IsEmpty()) {
       bool uncloneable = false;
-      if (!object->HasPrivate(isolate->GetCurrentContext(), uncloneableBrand_)
+      if (!object->HasPrivate(isolate->GetCurrentContext(), uncloneableBrand)
                .To(&uncloneable)) {
         return Nothing<bool>();
       }
@@ -622,7 +629,8 @@ MaybeLocal<Value> SerializedValue::Deserialize(Isolate* isolate,
         "A message carrying transferred objects can only be read once.");
     return MaybeLocal<Value>();
   }
-  if (HasTransferables()) {
+  const bool singleReceiver = HasTransferables();
+  if (singleReceiver) {
     consumed_ = true;
   }
 
@@ -716,9 +724,12 @@ MaybeLocal<Value> SerializedValue::Deserialize(Isolate* isolate,
         ArrayBuffer::New(isolate, std::move(transferredBuffers_[i])));
   }
   // Handed over above; the vectors would otherwise keep reporting
-  // transferables that are no longer here.
-  transferredBuffers_.clear();
-  transferredPorts_.clear();
+  // transferables that are no longer here. Only the single receiver writes
+  // them: the other readers share this value with no lock.
+  if (singleReceiver) {
+    transferredBuffers_.clear();
+    transferredPorts_.clear();
+  }
 
   Local<Value> result;
   {

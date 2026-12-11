@@ -1,3 +1,5 @@
+const { raisesGlobalErrors } = require("../Infrastructure/Jasmine/globalErrorSpy");
+
 describe("WHATWG error events", function () {
     // Many tests exercise the global error/rejection path, which ends in the
     // __onUncaughtError shim when a listener does not preventDefault(). Install a
@@ -44,14 +46,7 @@ describe("WHATWG error events", function () {
         })();
     }
 
-    // Wait a couple of quiet runloop turns before asserting a NON-event.
-    function afterQuietTurns(cb) {
-        setTimeout(function () {
-            setTimeout(cb, 25);
-        }, 25);
-    }
-
-    it("reportError fires an 'error' listener with an ErrorEvent carrying error and message", function (done) {
+    it("reportError fires an 'error' listener with an ErrorEvent carrying error and message", raisesGlobalErrors(function (done) {
         const err = new Error("x");
         let received = null;
         onGlobal("error", function (e) {
@@ -66,17 +61,15 @@ describe("WHATWG error events", function () {
         expect(received.type).toBe("error");
         expect(received.error).toBe(err);
         expect(received.message).toBe("x");
-        // preventDefault() in the listener must suppress the __onUncaughtError shim.
+        // preventDefault() in the listener must suppress the __onUncaughtError
+        // shim, which an unprevented report calls before reportError returns.
         // The hook is process-wide, so assert on this error rather than on the
-        // spy being empty: async failures from earlier suites can still drain
-        // into it while this test waits.
-        afterQuietTurns(function () {
-            expect(uncaught.indexOf(err)).toBe(-1);
-            done();
-        });
-    });
+        // spy being empty.
+        expect(uncaught.indexOf(err)).toBe(-1);
+        done();
+    }));
 
-    it("reportError without preventDefault still invokes __onUncaughtError (back-compat)", function (done) {
+    it("reportError without preventDefault still invokes __onUncaughtError (back-compat)", raisesGlobalErrors(function (done) {
         const err = new Error("back-compat");
         let received = null;
         onGlobal("error", function (e) {
@@ -94,7 +87,7 @@ describe("WHATWG error events", function () {
         expect(typeof err.stackTrace).toBe("string");
         expect(err.stackTrace.length).toBeGreaterThan(0);
         done();
-    });
+    }));
 
     it("reportError throws TypeError when called with no arguments", function () {
         expect(function () {
@@ -102,7 +95,7 @@ describe("WHATWG error events", function () {
         }).toThrowError(TypeError);
     });
 
-    it("an error reported through a native boundary has a combined stackTrace set BEFORE the error event fires", function (done) {
+    it("an error reported through a native boundary has a combined stackTrace set BEFORE the error event fires", raisesGlobalErrors(function (done) {
         // Reading an overridden getter from native routes the JS throw through
         // the C++ boundary reporter (ReportToJsHandlersAndLog), which now sets
         // `error.stackTrace` before dispatching the cancelable `error` event —
@@ -133,9 +126,9 @@ describe("WHATWG error events", function () {
             expect(stackTraceInListener.length).toBeGreaterThan(0);
             done();
         });
-    });
+    }));
 
-    it("unhandledrejection listener receives reason and promise; preventDefault suppresses the shim", function (done) {
+    it("unhandledrejection listener receives reason and promise; preventDefault suppresses the shim", raisesGlobalErrors(function (done) {
         const reason = new Error("rejected");
         let received = null;
         onGlobal("unhandledrejection", function (e) {
@@ -156,14 +149,14 @@ describe("WHATWG error events", function () {
             // so a listener sees it (not only `reason.stack`).
             expect(typeof received.reason.stackTrace).toBe("string");
             expect(received.reason.stackTrace.length).toBeGreaterThan(0);
-            afterQuietTurns(function () {
-                expect(uncaught.indexOf(reason)).toBe(-1);
-                done();
-            });
+            // The drain that dispatched the event calls the shim right after
+            // it when unprevented, so that decision has already been made.
+            expect(uncaught.indexOf(reason)).toBe(-1);
+            done();
         });
-    });
+    }));
 
-    it("an unhandled rejection with no listener still reaches __onUncaughtError", function (done) {
+    it("an unhandled rejection with no listener still reaches __onUncaughtError", raisesGlobalErrors(function (done) {
         const reason = new Error("no-listener-rejection");
         Promise.reject(reason);
 
@@ -172,9 +165,9 @@ describe("WHATWG error events", function () {
             expect(uncaught[0]).toBe(reason);
             done();
         });
-    });
+    }));
 
-    it("fires rejectionhandled when a handler is attached after the rejection was reported", function (done) {
+    it("fires rejectionhandled when a handler is attached after the rejection was reported", raisesGlobalErrors(function (done) {
         const reason = new Error("late-handler");
         let rejectionHandled = null;
         onGlobal("rejectionhandled", function (e) {
@@ -208,7 +201,7 @@ describe("WHATWG error events", function () {
                 });
             }, 20);
         });
-    });
+    }));
 
     describe("constructors and EventTarget semantics", function () {
         it("Event is spec-sane and cancelable via preventDefault", function () {
@@ -307,7 +300,7 @@ describe("WHATWG error events", function () {
         });
     });
 
-    it("reportError still fires listeners after globalThis.dispatchEvent is overwritten", function (done) {
+    it("reportError still fires listeners after globalThis.dispatchEvent is overwritten", raisesGlobalErrors(function (done) {
         const err = new Error("resilient");
         let received = null;
         onGlobal("error", function (e) {
@@ -325,9 +318,7 @@ describe("WHATWG error events", function () {
 
         expect(received).not.toBeNull();
         expect(received.error).toBe(err);
-        afterQuietTurns(function () {
-            expect(uncaught.indexOf(err)).toBe(-1);
-            done();
-        });
-    });
+        expect(uncaught.indexOf(err)).toBe(-1);
+        done();
+    }));
 });

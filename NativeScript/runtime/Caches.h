@@ -1,6 +1,7 @@
 #ifndef Caches_h
 #define Caches_h
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -14,6 +15,8 @@
 namespace tns {
 
 struct StructInfo;
+class StructWrapper;
+enum class StructStorage;
 struct ObjectWeakCallbackState;
 class PromiseRejectionTracker;
 class IsolateTracked;
@@ -32,13 +35,6 @@ struct TransparentStringEqual {
   using is_transparent = void;
   bool operator()(std::string_view lhs, std::string_view rhs) const {
     return lhs == rhs;
-  }
-};
-
-struct pair_hash {
-  template <class T1, class T2>
-  std::size_t operator()(const std::pair<T1, T2>& pair) const {
-    return std::hash<T1>()(pair.first) ^ std::hash<T2>()(pair.second);
   }
 };
 
@@ -91,6 +87,14 @@ class Caches {
     // so we return a dummy cache
     return std::make_shared<Caches>(isolate);
   }
+  // The gate id of the Caches `isolate` holds, or -1 once they are removed.
+  // Cheaper than Get(): no shared_ptr copy, and no stand-in Caches.
+  inline static int GateIdOf(v8::Isolate* isolate) {
+    auto cache = isolate->GetData(0);
+    return cache != nullptr
+               ? (*reinterpret_cast<std::shared_ptr<Caches>*>(cache))->gateId_
+               : -1;
+  }
   static void Remove(v8::Isolate* isolate);
 
   // Per-isolate storage for subsystem state, so a subsystem can declare its
@@ -99,9 +103,10 @@ class Caches {
   // across runtimes tearing down on their own threads). The first call
   // default-constructs T; it is destroyed with this Caches, under the teardown
   // Locker while the isolate is still alive, so T may hold v8::Persistent
-  // members. Returns null once teardown has begun (InvalidateIsolate) or the
-  // isolate's Caches is gone — callers must bail, not recreate state. Access
-  // from the isolate's thread only, like every other member.
+  // members. Live, and created on demand, through the whole teardown until
+  // Caches::Remove; null only once the isolate's Caches is gone. A caller that
+  // must not start new work during teardown checks IsTearingDown itself.
+  // Access from the isolate's thread only, like every other member.
   template <typename T>
   static T* StateFor(v8::Isolate* isolate) {
     auto raw = isolate->GetData(0);
@@ -109,17 +114,50 @@ class Caches {
       return nullptr;
     }
     Caches* cache = reinterpret_cast<std::shared_ptr<Caches>*>(raw)->get();
-    if (!cache->IsValid()) {
-      return nullptr;
-    }
     return cache->GetOrCreateState<T>();
   }
 
-  inline int getIsolateId() { return isolateId_; }
+  // The existing state, or null. Never creates, so a state made on the
+  // isolate's thread can be read from any thread holding the Locker.
+  template <typename T>
+  static T* ExistingStateFor(v8::Isolate* isolate) {
+    auto raw = isolate->GetData(0);
+    if (raw == nullptr) {
+      return nullptr;
+    }
+    Caches* cache = reinterpret_cast<std::shared_ptr<Caches>*>(raw)->get();
+    size_t index = StateSlotIndexFor<T>();
+    if (index >= cache->stateSlots_.size()) {
+      return nullptr;
+    }
+    return static_cast<T*>(cache->stateSlots_[index].get());
+  }
 
-  inline void InvalidateIsolate() { isolateId_ = -1; }
+  // The id assigned at Init; it names this isolate's gate for its whole life,
+  // teardown included. -1 for the stand-in Get() returns once the isolate's
+  // Caches is gone.
+  inline int getGateId() const { return gateId_; }
 
-  inline bool IsValid() { return isolateId_ != -1; }
+  // Set at the start of ~Runtime: from then on nothing may start new work for
+  // this isolate (post tasks, build or adopt wrappers, register callbacks,
+  // dispatch events). Per-isolate state stays reachable meanwhile, so work
+  // already under way can finish. The stand-in Get() returns reads as tearing
+  // down. Read from any thread.
+  inline void BeginTeardown() {
+    tearingDown_.store(true, std::memory_order_release);
+  }
+  inline bool IsTearingDown() const {
+    return tearingDown_.load(std::memory_order_acquire);
+  }
+  // Also true once the isolate's Caches is gone.
+  static bool IsTearingDown(v8::Isolate* isolate) {
+    auto raw = isolate->GetData(0);
+    if (raw == nullptr) {
+      return true;
+    }
+    Caches* cache = reinterpret_cast<std::shared_ptr<Caches>*>(raw)->get();
+    return cache->IsTearingDown();
+  }
 
   void SetContext(v8::Local<v8::Context> context);
   v8::Local<v8::Context> GetContext();
@@ -155,25 +193,21 @@ class Caches {
   robin_hood::unordered_map<std::string,
                             std::unique_ptr<v8::Persistent<v8::Function>>>
       ProtocolCtorFuncs;
-  robin_hood::unordered_map<std::string,
-                            std::unique_ptr<v8::Persistent<v8::Function>>>
-      StructConstructorFunctions;
   robin_hood::unordered_map<BinaryTypeEncodingType,
                             std::unique_ptr<v8::Persistent<v8::Object>>>
       PrimitiveInteropTypes;
-  robin_hood::unordered_map<std::string,
+  // Keyed by entry: two modules can declare different functions of one name.
+  robin_hood::unordered_map<const Meta*,
                             std::unique_ptr<v8::Persistent<v8::Function>>>
       CFunctions;
 
   robin_hood::unordered_map<id, std::shared_ptr<v8::Persistent<v8::Value>>>
       Instances;
-  robin_hood::unordered_map<std::pair<void*, std::string>,
-                            std::shared_ptr<v8::Persistent<v8::Value>>,
-                            pair_hash>
-      StructInstances;
   robin_hood::unordered_map<const void*,
                             std::shared_ptr<v8::Persistent<v8::Object>>>
       PointerInstances;
+  // ExternalMemory's size estimator per class, resolved on first sight.
+  robin_hood::unordered_map<Class, uint8_t> ExternalSizeEstimators;
 
   // Live IsolateTracked instances (URL, URLSearchParams, URLPattern). Their
   // weak-callback finalizers never fire at isolate disposal, so teardown
@@ -184,15 +218,18 @@ class Caches {
       v8::Local<v8::Context>, const BaseClassMeta*, KnownUnknownClassPair,
       const std::vector<std::string>&)>
       ObjectCtorInitializer;
-  std::function<v8::Local<v8::Function>(v8::Local<v8::Context>, StructInfo)>
-      StructCtorInitializer;
+  // Builds a struct object over `data`: a copy of it (kCopy; zero-filled when
+  // `data` is null) or an alias kept alive by `parent` (kAlias). Indirected
+  // through std::function so this header stays free of MetadataBuilder.
+  std::function<v8::Local<v8::Object>(v8::Local<v8::Context>, const StructInfo&,
+                                      void* data, StructStorage storage,
+                                      v8::Local<v8::Object> parent)>
+      StructInstanceFactory;
   robin_hood::unordered_map<const InterfaceMeta*,
                             std::vector<const MethodMeta*>>
       Initializers;
 
   std::unique_ptr<v8::Persistent<v8::Function>> EmptyObjCtorFunc =
-      std::unique_ptr<v8::Persistent<v8::Function>>(nullptr);
-  std::unique_ptr<v8::Persistent<v8::Function>> EmptyStructCtorFunc =
       std::unique_ptr<v8::Persistent<v8::Function>>(nullptr);
   std::unique_ptr<v8::Persistent<v8::Function>> SliceFunc =
       std::unique_ptr<v8::Persistent<v8::Function>>(nullptr);
@@ -313,7 +350,8 @@ class Caches {
   std::vector<StateSlot> stateSlots_;
   v8::Isolate* isolate_;
   std::shared_ptr<v8::Persistent<v8::Context>> context_;
-  int isolateId_;
+  std::atomic<bool> tearingDown_;
+  const int gateId_;
 };
 
 }  // namespace tns

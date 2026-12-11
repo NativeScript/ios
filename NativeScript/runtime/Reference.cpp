@@ -6,6 +6,7 @@
 #include "Interop.h"
 #include "ObjectManager.h"
 #include "Pointer.h"
+#include "WrapperLifetime.h"
 
 using namespace v8;
 
@@ -305,7 +306,7 @@ void* Reference::GetWrappedPointer(Local<Context> context,
     StructTypeWrapper* structTypeWrapper =
         static_cast<StructTypeWrapper*>(refWrapper->TypeWrapper());
 
-    StructInfo structInfo = structTypeWrapper->StructInfo();
+    const StructInfo& structInfo = structTypeWrapper->StructInfo();
     void* data = malloc(structInfo.FFIType()->size);
     Interop::InitializeStruct(context, data, structInfo.Fields(), value);
     refWrapper->SetData(data, true);
@@ -335,6 +336,7 @@ void* Reference::GetWrappedPointer(Local<Context> context,
 
   if (wrappedValue->Type() == WrapperType::ObjCObject) {
     ObjCDataWrapper* dataWrapper = static_cast<ObjCDataWrapper*>(wrappedValue);
+    WrapperLifetime::Escape(dataWrapper);
     id target = dataWrapper->Data();
     void* handle = malloc(sizeof(id));
     *static_cast<id*>(handle) = target;
@@ -397,10 +399,6 @@ void Reference::RegisterToStringMethod(Local<Context> context,
 }
 
 Reference::DataPair Reference::GetDataPair(Local<Object> obj) {
-  Local<Context> context;
-  bool success =
-      obj->GetCreationContext(v8::Isolate::GetCurrent()).ToLocal(&context);
-  tns::Assert(success);
   Isolate* isolate = v8::Isolate::GetCurrent();
   BaseDataWrapper* wrapper =
       tns::GetValueOrReport(isolate, obj, "Reference indexed access");
@@ -429,7 +427,7 @@ Reference::DataPair Reference::GetDataPair(Local<Object> obj) {
         case WrapperType::StructType: {
           StructTypeWrapper* structTypeWrapper =
               static_cast<StructTypeWrapper*>(refWrapper->TypeWrapper());
-          StructInfo structInfo = structTypeWrapper->StructInfo();
+          const StructInfo& structInfo = structTypeWrapper->StructInfo();
 
           size = structInfo.FFIType()->size;
           break;

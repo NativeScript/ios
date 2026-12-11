@@ -8,10 +8,14 @@ typealias ModuleTestServerInput = (@escaping (Data) -> Void) -> Void
 /// Minimal loopback HTTP/1.1 server for the runtime test suite, built on
 /// Network.framework so request handling rides ordinary GCD instead of a
 /// vendored selector event loop. It exists to answer exactly two clients —
-/// the runtime's module loader (NSURLSession + the synchronous NSURLConnection
-/// fallback) and the Jasmine reporter — so the HTTP surface is deliberately
+/// the runtime's module loader and the Jasmine reporter — so the HTTP surface is deliberately
 /// small: one request per connection, full body buffered before dispatch,
 /// `Connection: close` on every response.
+///
+/// Like a dev server, it answers `Cache-Control: no-cache` unless the handler
+/// sets its own: the loader caches module responses on disk, and that cache
+/// outlives the app process, so a cacheable answer could reach a later spec or
+/// a later run instead of a request.
 final class ModuleTestServer {
     typealias StartResponse = (String, [(String, String)]) -> Void
     typealias SendBody = (Data) -> Void
@@ -22,21 +26,57 @@ final class ModuleTestServer {
     private let handler: Handler
     private var connections: [ObjectIdentifier: NWConnection] = [:]
 
-    init(port: UInt16, handler: @escaping Handler) throws {
+    enum StartError: Error {
+        case timedOut
+        case noPort
+    }
+
+    /// The loopback port the system assigned; valid once `start()` returned.
+    private(set) var port: UInt16 = 0
+
+    /// The port is left to the system rather than fixed: simulators share the
+    /// host's loopback interface, so two test runs on one machine would
+    /// otherwise answer each other's requests.
+    init(handler: @escaping Handler) throws {
         self.handler = handler
         let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
         params.requiredLocalEndpoint = NWEndpoint.hostPort(
             host: NWEndpoint.Host("127.0.0.1"),
-            port: NWEndpoint.Port(rawValue: port)!)
+            port: .any)
         listener = try NWListener(using: params)
         listener.newConnectionHandler = { [weak self] connection in
             self?.accept(connection)
         }
     }
 
-    func start() {
+    /// Blocks until the listener is bound, because the port is only known then.
+    func start() throws {
+        let settled = DispatchSemaphore(value: 0)
+        var failure: Error?
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                settled.signal()
+            case .failed(let error):
+                failure = error
+                settled.signal()
+            default:
+                break
+            }
+        }
         listener.start(queue: queue)
+        let outcome = settled.wait(timeout: .now() + 10)
+        listener.stateUpdateHandler = nil
+        if outcome == .timedOut {
+            throw StartError.timedOut
+        }
+        if let failure = failure {
+            throw failure
+        }
+        guard let bound = listener.port?.rawValue, bound != 0 else {
+            throw StartError.noPort
+        }
+        port = bound
     }
 
     func stop() {
@@ -125,6 +165,7 @@ final class ModuleTestServer {
             "REQUEST_METHOD": head.method,
             "PATH_INFO": head.path,
             "QUERY_STRING": head.query,
+            "HTTP_HEADERS": head.headers,
             "swsgi.input": input,
         ]
 
@@ -167,6 +208,9 @@ final class ModuleTestServer {
         for (name, value) in headers {
             response += "\(name): \(value)\r\n"
         }
+        if !headers.contains(where: { $0.0.lowercased() == "cache-control" }) {
+            response += "Cache-Control: no-cache\r\n"
+        }
         response += "Content-Length: \(body.count)\r\nConnection: close\r\n\r\n"
         var payload = Data(response.utf8)
         payload.append(body)
@@ -181,6 +225,8 @@ private struct ParsedRequestHead {
     let path: String
     let query: String
     let contentLength: Int
+    /// Header fields by lowercased name; the last one wins on repeats.
+    let headers: [String: String]
 
     init?(_ headerData: Data) {
         guard let text = String(data: headerData, encoding: .utf8) else {
@@ -204,13 +250,19 @@ private struct ParsedRequestHead {
             query = ""
         }
         var length = 0
+        var fields = [String: String]()
         for line in lines.dropFirst() {
-            let lowered = line.lowercased()
-            if lowered.hasPrefix("content-length:") {
-                length = Int(line.dropFirst("content-length:".count)
-                    .trimmingCharacters(in: .whitespaces)) ?? 0
+            guard let colon = line.firstIndex(of: ":") else {
+                continue
+            }
+            let name = line[line.startIndex..<colon].lowercased()
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            fields[name] = value
+            if name == "content-length" {
+                length = Int(value) ?? 0
             }
         }
         contentLength = length
+        headers = fields
     }
 }

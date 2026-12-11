@@ -9,92 +9,76 @@ describe("native timer", () => {
   /** @type {global.clearInterval} */
   let clearInterval = global.__ns__clearInterval;
 
-  it("exists", () => {
-    expect(setTimeout).toBeDefined();
-    expect(setInterval).toBeDefined();
-    expect(clearTimeout).toBeDefined();
-    expect(clearInterval).toBeDefined();
-  });
-
-  it("is exposed under the standard global names", () => {
-    expect(typeof global.setTimeout).toBe("function");
-    expect(typeof global.setInterval).toBe("function");
-    expect(typeof global.clearTimeout).toBe("function");
-    expect(typeof global.clearInterval).toBe("function");
-  });
+  // Timers fire in due-time order, so a timer due after a cancelled one is a
+  // deterministic barrier for it: had the cancel failed, it would run first.
 
   it("triggers and cancels via the standard global names", (done) => {
     let cancelledFired = false;
     const cancelled = global.setTimeout(() => {
       cancelledFired = true;
-    }, 50);
+    }, 1);
     global.clearTimeout(cancelled);
     let intervalCalls = 0;
     const itv = global.setInterval(() => {
       intervalCalls++;
-      if (intervalCalls >= 2) {
+      if (intervalCalls === 2) {
         global.clearInterval(itv);
+        global.setTimeout(() => {
+          expect(cancelledFired).toBe(false);
+          expect(intervalCalls).toBe(2);
+          done();
+        }, 30);
       }
-    }, 20);
-    global.setTimeout(() => {
-      expect(cancelledFired).toBe(false);
-      expect(intervalCalls).toBe(2);
-      done();
-    }, 200);
+    }, 10);
   });
 
   it("triggers timeout", (done) => {
     const now = Date.now();
     setTimeout(() => {
-      expect(Date.now() - now).not.toBeLessThan(100);
+      expect(Date.now() - now).not.toBeLessThan(30);
       done();
-    }, 100);
-  });
-
-  it("triggers timeout", (done) => {
-    const now = Date.now();
-    setTimeout(() => {
-      expect(Date.now() - now).not.toBeLessThan(100);
-      done();
-    }, 100);
+    }, 30);
   });
 
   it("triggers interval", (done) => {
+    const start = Date.now();
     let calls = 0;
     const itv = setInterval(() => {
       calls++;
-    }, 100);
-    setTimeout(() => {
-      clearInterval(itv);
-      expect(calls).toBe(10);
-      done();
-    }, 1000);
+      if (calls === 3) {
+        clearInterval(itv);
+        // Never earlier than the period allows, whatever ticks were skipped.
+        expect(Date.now() - start).not.toBeLessThan(90);
+        setTimeout(() => {
+          expect(calls).toBe(3);
+          done();
+        }, 60);
+      }
+    }, 30);
   });
 
   it("cancels timeout", (done) => {
     let triggered = false;
-    const now = Date.now();
     const timeout = setTimeout(() => {
       triggered = true;
-    }, 100);
+    }, 10);
     clearTimeout(timeout);
     setTimeout(() => {
       expect(triggered).toBe(false);
       done();
-    }, 200);
+    }, 20);
   });
 
   it("cancels interval", (done) => {
     let triggered = false;
-    const now = Date.now();
     const timeout = setInterval(() => {
       triggered = true;
-    }, 100);
+    }, 10);
     clearInterval(timeout);
     setTimeout(() => {
       expect(triggered).toBe(false);
       done();
-    }, 200);
+    }, 20);
   });
 
   it("cancels interval inside function", (done) => {
@@ -106,7 +90,7 @@ describe("native timer", () => {
     setTimeout(() => {
       expect(calls).toBe(1);
       done();
-    }, 100);
+    }, 30);
   });
 
   it("preserves order", (done) => {
@@ -132,10 +116,10 @@ describe("native timer", () => {
       weakRef = new WeakRef(obj);
       timeout = setTimeout(() => {
         obj.value++;
-      }, 100);
+      }, 20);
       interval = setInterval(() => {
         obj.value++;
-      }, 50);
+      }, 10);
     }
     setTimeout(() => {
       // use !! here because if you pass weakRef.get() it creates a strong reference (side effect of expect)
@@ -148,7 +132,7 @@ describe("native timer", () => {
         expect(!!weakRef.get()).toBe(false);
         done();
       });
-    }, 200);
+    }, 40);
   });
 
   it("dispatches when invoked in another queue", (done) => {

@@ -28,10 +28,6 @@ describe("Performance API canary", () => {
 });
 
 describe("queueMicrotask", () => {
-  it("should be defined as a function", () => {
-    expect(typeof queueMicrotask).toBe("function");
-  });
-
   it("should throw TypeError when callback is not a function", () => {
     expect(() => queueMicrotask(null)).toThrow();
     expect(() => queueMicrotask(42)).toThrow();
@@ -83,9 +79,12 @@ describe("DOMException canary", () => {
   });
 
   it("serializes through structuredClone on this runtime", () => {
-    const clone = structuredClone(new DOMException("x", "AbortError"));
+    const original = new DOMException("x", "AbortError");
+    original.stack = "DOMException stack sentinel";
+    const clone = structuredClone(original);
     expect(clone instanceof DOMException).toBe(true);
     expect(clone.name).toBe("AbortError");
+    expect(clone.stack).toBe("DOMException stack sentinel");
   });
 
   // Once an isolate holds a DOMException the serializer claims host objects

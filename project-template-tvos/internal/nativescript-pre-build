@@ -1,10 +1,40 @@
 #!/usr/bin/env bash
 
 # Ignore errors while inserting environment variables (some could be readonly)
-(echo "set +e"; echo "set +o posix"; export; echo "set -o posix"; echo "set -e";) > ./.build_env_vars.sh
+ENV_FILE=./.build_env_vars.sh
+(echo "set +e"; echo "set +o posix"; export; echo "set -o posix"; echo "set -e";) > "$ENV_FILE.tmp"
+if cmp -s "$ENV_FILE.tmp" "$ENV_FILE"; then
+    rm "$ENV_FILE.tmp"
+else
+    mv "$ENV_FILE.tmp" "$ENV_FILE"
+fi
 
-# create temporary empty metadata files for XCode LD/LDPLUSPLUS flag analysis
+# Xcode reads these as lists too (EXCLUDED_SOURCE_FILE_NAMES / INCLUDED_SOURCE_FILE_NAMES)
+# and only splits on spaces, so a comma would leave the frameworks linked and embedded.
+case "$NS_DEBUG_FRAMEWORKS $NS_SHIP_DEBUG_FRAMEWORKS" in
+    *,*)
+        echo "error: NS_DEBUG_FRAMEWORKS and NS_SHIP_DEBUG_FRAMEWORKS take framework file names separated by spaces, not commas." >&2
+        exit 1
+        ;;
+esac
+
+# create temporary empty metadata files for XCode LD/LDPLUSPLUS flag analysis.
+# Never touch existing ones: the link step reads them, so a newer timestamp
+# would make Xcode relink on every build.
 for arch in $VALID_ARCHS
 do :
-    touch "$CONFIGURATION_BUILD_DIR/metadata-$arch.bin"
+    [ -e "$CONFIGURATION_BUILD_DIR/metadata-$arch.bin" ] || touch "$CONFIGURATION_BUILD_DIR/metadata-$arch.bin"
 done
+
+# The link step reads these (the metadata generator its filters, nsld.sh
+# NS_DEBUG_FRAMEWORKS), and Xcode would skip it when only they changed.
+FILTERS_STAMP="$CONFIGURATION_BUILD_DIR/metadata-filters.stamp"
+FILTERS_HASH=$(cd "$SRCROOT" && shasum whitelist.mdg blacklist.mdg 2>/dev/null || true)
+FILTERS_HASH="$FILTERS_HASH NS_DEBUG_FRAMEWORKS=$NS_DEBUG_FRAMEWORKS"
+if [ ! -e "$FILTERS_STAMP" ] || [ "$FILTERS_HASH" != "$(cat "$FILTERS_STAMP")" ]; then
+    for arch in $VALID_ARCHS
+    do :
+        touch "$CONFIGURATION_BUILD_DIR/metadata-$arch.bin"
+    done
+    printf '%s' "$FILTERS_HASH" > "$FILTERS_STAMP"
+fi

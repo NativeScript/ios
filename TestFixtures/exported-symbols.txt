@@ -1,4 +1,5 @@
 _CFArrayCreateWithString
+_TNSHasExecutableV8Memory
 _functionExplicitCreateNSObject
 _functionImplicitCreate
 _functionReturningFunctionPtrAsVoidPtr
@@ -7,6 +8,7 @@ _functionReturnsNSRetained
 _functionReturnsUnmanaged
 _functionThrowsException
 _functionWhichReturnsSimpleFunctionPointer
+_functionWhichReturnsObjectFunctionPointer
 _functionWith_BoolPtr
 _functionWith_VoidPtr
 _functionWithBool
@@ -56,6 +58,8 @@ _functionWithUnichar
 _functionWithUShort
 _functionWithUShortPtr
 _TNSIsConfigurationDebug
+_TNSIsAddressSanitizerEnabled
+_TNSLeakProbeDeclineIsolates
 _TNSClearOutput
 _TNSConstant
 _TNSConstant10_0Plus
@@ -149,6 +153,8 @@ _TNSGetOutput
 _TNSLog
 _TNSMutableObjectGet
 _TNSObjectGet
+_TNSOwnedPrimitivesObjectAt
+_TNSOwnedPrimitivesRetainedObjectAt
 _TNSSaveResults
 _TNSStructFunctionConflict
 _TNSStructVarConflict

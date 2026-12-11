@@ -125,9 +125,10 @@ class Template(unittest.TestCase):
 
     def test_local_spm_package_matches_template_product(self):
         manifest = LOCAL_SPM.read_text()
-        self.assertIn(f'.library(name: "{PRODUCT}", targets: ["NativeScriptTvOS", "TKLiveSyncTvOS"])', manifest)
+        self.assertIn(f'.library(name: "{PRODUCT}", targets: ["NativeScriptTvOS", "TKLiveSyncTvOS", "NativeScriptLeakProbeTvOS"])', manifest)
         self.assertIn('.binaryTarget(name: "NativeScriptTvOS", path: "NativeScript.tvos.xcframework.zip")', manifest)
         self.assertIn('.binaryTarget(name: "TKLiveSyncTvOS", path: "TKLiveSync.tvos.xcframework.zip")', manifest)
+        self.assertIn('.binaryTarget(name: "NativeScriptLeakProbeTvOS", path: "NativeScriptLeakProbe.tvos.xcframework.zip")', manifest)
         self.assertIn('.tvOS(.v13)', manifest)
 
     def test_remote_stamp(self):

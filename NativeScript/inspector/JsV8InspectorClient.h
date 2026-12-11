@@ -1,16 +1,24 @@
 #ifndef JsV8InspectorClient_h
 #define JsV8InspectorClient_h
 
-#include <dispatch/dispatch.h>
+#include <netinet/in.h>
 
+#include <atomic>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
+#include "InspectorQueue.h"
+#include "third_party/json.hpp"
+#include "InspectorSessions.h"
 #include "include/v8-inspector.h"
 #include "ns-v8-tracing-agent-impl.h"
+#include "runtime/IsolateWrapper.h"
 #include "runtime/Runtime.h"
 #include "src/inspector/v8-console-message.h"
 
@@ -18,43 +26,68 @@ namespace v8_inspector {
 
 class WorkerInspectorClient;
 
-class JsV8InspectorClient : V8InspectorClient, V8Inspector::Channel {
+// Debugs the main isolate and routes worker sessions. Any number of frontends
+// may be connected; each gets its own V8 session on the main isolate and on
+// every worker, and only sees replies to its own commands. Pauses are shared,
+// as in Chrome: every frontend with the debugger enabled sees them, and any
+// of them can resume. Isolate-wide V8 state is shared too: heap object
+// tracking and sampling (any frontend's HeapProfiler.disable, or its
+// disconnect, stops them for all) and the pause-on-exceptions setting (last
+// writer wins).
+class JsV8InspectorClient : V8InspectorClient {
  public:
   JsV8InspectorClient(tns::Runtime* runtime);
   void init();
   void connect(int argc, char** argv);
-  void disconnect();
-  void dispatchMessage(const std::string& message);
 
   // The single instance debugging the main isolate (created when IsDebug);
   // also acts as the router for worker sessions. Null in release builds.
   static JsV8InspectorClient* GetInstance();
 
-  // Thread-safe write to the connected frontend (no-op when disconnected).
-  void SendToFrontend(const std::string& message);
+  // Thread-safe write to one frontend; dropped once it has disconnected.
+  void SendToConnection(uint64_t connectionId, const std::string& message);
 
-  // As SendToFrontend, but skips the source map rewrite (and the full-message
-  // scan and copy it costs) for payloads that cannot contain a sourceMapURL.
-  void SendRawToFrontend(const std::string& message);
+  // As SendToConnection, but skips the source map rewrite (and the
+  // full-message scan and copy it costs) for payloads that cannot contain a
+  // sourceMapURL.
+  void SendRawToConnection(uint64_t connectionId, const std::string& message);
 
   // Worker targets (Chrome DevTools Target domain, flat-session mode).
   // Register/Unregister are called on the worker's own thread.
   void RegisterWorkerTarget(int workerId, WorkerInspectorClient* client);
   void UnregisterWorkerTarget(int workerId);
-  // Called on a worker thread by the Debugger.pause interrupt.
-  void SchedulePauseInWorker(int workerId);
-
-  // Overrides of V8Inspector::Channel
-  void sendResponse(int callId, std::unique_ptr<StringBuffer> message) override;
-  void sendNotification(std::unique_ptr<StringBuffer> message) override;
-  void flushProtocolNotifications() override;
+  // Called by the interrupt WorkerInspectorClient requests, on the thread
+  // running the worker's JS.
+  void DispatchInterruptingInWorker(int workerId);
 
   // Overrides of V8InspectorClient
   void runMessageLoopOnPause(int contextGroupId) override;
   void quitMessageLoopOnPause() override;
+  double currentTimeMS() override;
 
-  void scheduleBreak();
   void registerModules();
+
+  // For ns:inspector (InspectorModule.mm). All need the isolate's Locker.
+  // The client debugging `isolate`, which only the main isolate has.
+  static JsV8InspectorClient* ForIsolate(v8::Isolate* isolate);
+  // Receives the commands of the domains JS registers, and the departures of
+  // frontends: dispatch(connectionId, id, domain, command, params) returns
+  // whether it handled the command; closed(connectionId).
+  void SetJsDomainRouter(v8::Local<v8::Object> router);
+  // Whether V8 or the runtime implements the domain. Needs no client.
+  static bool IsRuntimeDomain(const std::string& name);
+  // Fills `enabledBefore` with the frontends that enabled the domain while
+  // nothing handled it. False, with `error` set, for a domain V8 or the
+  // runtime implements, or one already registered.
+  bool RegisterJsDomain(const std::string& name, std::vector<uint64_t>& enabledBefore,
+                        std::string& error);
+  // `enabled`: frontends that still have it enabled, for a later
+  // registration of the name.
+  void UnregisterJsDomain(const std::string& name, const std::vector<uint64_t>& enabled);
+  std::vector<uint64_t> Connections();
+  // Null once the frontend is gone or leaving.
+  V8InspectorSession* SessionFor(uint64_t connectionId);
+  V8Inspector* Inspector() { return inspector_.get(); }
 
   void consoleLog(v8::Isolate* isolate, ConsoleAPIType method,
                   const std::vector<v8::Local<v8::Value>>& args);
@@ -64,71 +97,164 @@ class JsV8InspectorClient : V8InspectorClient, V8Inspector::Channel {
  private:
   static constexpr int contextGroupId = 1;
 
-  bool isConnected_;
+  in_port_t listenPort_ = 0;  // main queue only
   std::unique_ptr<V8Inspector> inspector_;
   v8::Persistent<v8::Context> context_;
-  std::unique_ptr<V8InspectorSession> session_;
+  // Main isolate sessions, one per frontend; needs the isolate's Locker.
+  std::unique_ptr<InspectorSessions> sessions_;
   tns::Runtime* runtime_;
   v8::Isolate* isolate_;
-  bool terminated_;
-  std::queue<std::string> messages_;
-  bool runningNestedLoops_;
-  dispatch_queue_t messagesQueue_;
-  dispatch_queue_t messageLoopQueue_;
-  dispatch_semaphore_t messageArrived_;
-  std::function<void(const std::string&)> sender_;
-  bool isWaitingForDebugger_;
-  bool hasScheduledDebugBreak_;
+  tns::IsolateWrapper isolateWrapper_;
+  // The main isolate's loader configuration, for the threads that read file
+  // URLs without its Locker.
+  std::shared_ptr<const nativescript::common::LoaderConfig> loaderConfig_;
+  // The runtime's loop. Outlives the runtime, after which it drops posts.
+  std::shared_ptr<tns::EventLoop> eventLoop_;
+  // Work for the main isolate. Connect and disconnect go through the same
+  // queue as messages so a frontend's session exists before its first message
+  // and outlives its last. Taken from only under the isolate's Locker.
+  InspectorQueue messages_;
+  // Written by the pause loop's thread. Read elsewhere only as a hint unless
+  // the Locker is held, which that thread keeps for the whole pause.
+  std::atomic<bool> runningPauseLoop_{false};
+  bool pauseTerminated_ = false;  // needs the Locker
+  bool draining_ = false;         // runtime thread only
+  std::atomic<bool> drainScheduled_{false};
 
+  // --nativescript-debug-brk: the app's start, held for frontends to get
+  // ready.
+  struct DebuggerWait {
+    bool waiting = false;
+    std::set<uint64_t> connected;
+    // Frontends that may still be setting up.
+    std::set<uint64_t> holders;
+    // One was ready, so the last holder starts the app. Without it, a frontend
+    // that came and went (a probe, a reload) leaves the app waiting.
+    bool anyReady = false;
+    // Past it, the app starts once no frontend holds it, ready or not.
+    bool deadlinePassed = false;
+    bool pauseBeforeApp = false;
+  };
+  DebuggerWait debuggerWait_;  // guarded by debuggerWaitMutex_
+  std::mutex debuggerWaitMutex_;
+
+  // Connected frontends' senders; guarded by frontendsMutex_, which is never
+  // held while taking another lock or calling a sender.
+  std::map<uint64_t, std::function<void(const std::string&)>> frontends_;
+  std::mutex frontendsMutex_;
+
+  // Frontends that sent <Domain>.enable to a JS domain handler (DOM, CSS,
+  // Network, ... from @nativescript/core). Those handlers are global, so a
+  // <Domain>.disable only reaches them once no other frontend wants the
+  // domain. Needs the isolate's Locker. The value says whether an enable
+  // finished; one still running owns the entry it inserted.
+  std::map<std::string, std::map<uint64_t, bool>> jsDomainEnablers_;
+
+  // Requests a JS domain handler answers later, through __inspectorSendEvent,
+  // by the id it was given: one unique across frontends, standing for the
+  // frontend's own. Needs the isolate's Locker.
+  struct PendingJsReply {
+    uint64_t connectionId;
+    nlohmann::json id;
+  };
+  std::map<int64_t, PendingJsReply> pendingJsReplies_;
+
+  // ns:inspector state; needs the isolate's Locker.
+  v8::Global<v8::Object> jsDomainRouter_;
+  std::set<std::string> jsDomains_;
+  // Frontends that sent <Domain>.enable for a domain nothing handled yet.
+  std::map<std::string, std::set<uint64_t>> rememberedEnables_;
+  // Whether the JS domain router handled the command.
+  bool DispatchToJsDomain(uint64_t connectionId, v8::Local<v8::Context> context,
+                          v8::Local<v8::Object> message, const std::string& domain,
+                          const std::string& command);
+  void NotifyJsDomainsClosed(uint64_t connectionId);
+  int64_t lastJsRequestId_ = 0;
+
+  // The process-global trace controller serves one frontend at a time.
   std::unique_ptr<tns::inspector::TracingAgentImpl> tracing_agent_;
+  uint64_t tracingOwner_ = 0;  // guarded by tracingMutex_
+  std::mutex tracingMutex_;
 
   // Streams backing Network.loadNetworkResource responses, read by the
-  // frontend through IO.read/IO.close (how Chrome DevTools fetches source
-  // maps from the target). Served on the socket thread for any session;
-  // guarded by resourceStreamsMutex_.
+  // frontend that opened them through IO.read/IO.close (how Chrome DevTools
+  // fetches source maps from the target). Served on the socket thread for
+  // any session; guarded by resourceStreamsMutex_. Like Chromium's
+  // DevToolsIOContext, a stream lives until IO.close or until its frontend
+  // goes away.
   struct ResourceStream {
+    uint64_t connectionId;
     std::string data;
-    size_t offset = 0;
+    // Chromium sends valid UTF-8 as text and everything else as base64.
+    bool binary = false;
+    size_t lastReadPos = 0;
   };
   std::map<std::string, ResourceStream> resourceStreams_;
   int lastStreamId_ = 0;
   std::mutex resourceStreamsMutex_;
 
-  // Worker targets announced to the frontend via Target.attachedToTarget,
-  // keyed by their flat-protocol sessionId. Guarded by workerTargetsMutex_;
-  // a registered client pointer stays valid until UnregisterWorkerTarget
-  // (which runs on the worker's own thread, before the client is deleted).
+  // Worker targets, keyed by their flat-protocol sessionId. A registered
+  // client pointer stays valid until UnregisterWorkerTarget (which runs on
+  // the worker's own thread, before the client is deleted).
   struct WorkerTarget {
     int workerId;
     WorkerInspectorClient* client;
-    bool announced = false;
   };
+  // Target domain state of one connected frontend.
+  struct TargetState {
+    bool autoAttach = false;
+    // sessionIds of the workers announced to this frontend.
+    std::set<std::string> announced;
+  };
+  // Both guarded by workerTargetsMutex_, which is taken before
+  // frontendsMutex_. A frontend has a TargetState exactly while it is
+  // connected, so nothing reaches a worker on its behalf after the worker
+  // was told it disconnected.
   std::map<std::string, WorkerTarget> workerTargets_;
+  std::map<uint64_t, TargetState> targetStates_;
   std::mutex workerTargetsMutex_;
-  bool autoAttach_ = false;  // guarded by workerTargetsMutex_
 
   static JsV8InspectorClient* instance_;
 
-  std::mutex senderMutex_;
-
   // Routes a frontend message carrying a sessionId to its worker session
   // (socket thread). msgId is -1 when the message has no id.
-  void RouteToWorker(const std::string& sessionId, const std::string& method,
-                     long long msgId, const std::string& message);
-  // Announces all not-yet-announced workers (after Target.setAutoAttach).
-  void AnnounceWorkerTargets();
+  void RouteToWorker(uint64_t connectionId, const std::string& sessionId,
+                     const std::string& method, long long msgId,
+                     const std::string& message);
+  // Whether RouteToWorker would deliver a message from this frontend to
+  // `sessionId` rather than answer "Session not found".
+  bool HasWorkerSession(uint64_t connectionId, const std::string& sessionId);
+  // Announces every worker not yet announced to the frontend. Requires
+  // workerTargetsMutex_.
+  void AnnounceWorkerTargetsLocked(uint64_t connectionId, TargetState& state);
+  void SendAttachedToTarget(uint64_t connectionId,
+                            WorkerInspectorClient* client);
 
   // Override of V8InspectorClient
   v8::Local<v8::Context> ensureDefaultContextInGroup(
       int contextGroupId) override;
 
   void enableInspector(int argc, char** argv);
-  void createInspectorSession();
-  void notify(std::unique_ptr<StringBuffer> message);
-  void notify(const std::string& message);
-  void onFrontendConnected(std::function<void(const std::string&)> sender);
-  void onFrontendMessageReceived(const std::string& message);
-  std::string PumpMessage();
+  void StartDebuggerWait();
+  bool IsWaitingForDebugger();
+  // The frontend holds the app until it sends Runtime.runIfWaitingForDebugger,
+  // leaves, or runs out of time.
+  void HoldForDebuggerLocked(uint64_t connectionId);
+  void StopHolding(uint64_t connectionId, bool ready);
+  void StopHoldingLocked(uint64_t connectionId, bool ready);
+  void PauseBeforeApp();
+  void SendToAll(const std::string& message);
+  void onFrontendConnected(uint64_t connectionId,
+                           std::function<void(const std::string&)> sender);
+  void onFrontendDisconnected(uint64_t connectionId);
+  void onFrontendMessageReceived(uint64_t connectionId,
+                                 const std::string& message);
+  void Enqueue(InspectorQueue::Item item);
+  void ScheduleMessageDrain();
+  void DrainMessages();
+  void HandleQueued(const InspectorQueue::Item& item);
+  void DispatchFrontendMessage(uint64_t connectionId,
+                               const std::string& message);
   static void registerDomainDispatcherCallback(
       const v8::FunctionCallbackInfo<v8::Value>& args);
   static void inspectorSendEventCallback(
@@ -140,22 +266,25 @@ class JsV8InspectorClient : V8InspectorClient, V8Inspector::Channel {
   // domain). V8's inspector doesn't implement these embedder domains. The
   // handlers are filesystem-only and thread-safe; they serve any session
   // (sessionId is echoed in the reply when non-empty).
-  void HandleLoadNetworkResource(int msgId, const std::string& url,
+  void HandleLoadNetworkResource(uint64_t connectionId, int msgId,
+                                 const std::string& url,
                                  const std::string& sessionId);
-  void HandleIORead(int msgId, const std::string& handle, int size,
+  void HandleIORead(uint64_t connectionId, int msgId, const std::string& handle,
+                    std::optional<long long> offset,
+                    std::optional<long long> size,
                     const std::string& sessionId);
-  void HandleIOClose(int msgId, const std::string& handle,
-                     const std::string& sessionId);
+  void HandleIOClose(uint64_t connectionId, int msgId,
+                     const std::string& handle, const std::string& sessionId);
 
   // {N} specific helpers
   bool CallDomainHandlerFunction(v8::Local<v8::Context> context,
                                  v8::Local<v8::Function> domainMethodFunc,
                                  const v8::Local<v8::Object>& arg,
                                  v8::Local<v8::Object>& domainDebugger,
-                                 v8::Local<v8::Value>& result);
+                                 v8::Local<v8::Value>& result,
+                                 std::optional<std::string>& thrownMessage);
   std::string GetReturnMessageFromDomainHandlerResult(
-      const v8::Local<v8::Value>& result,
-      const v8::Local<v8::Value>& requestId);
+      const v8::Local<v8::Value>& result, const nlohmann::json& requestId);
 };
 
 }  // namespace v8_inspector
