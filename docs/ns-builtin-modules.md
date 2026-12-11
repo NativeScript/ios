@@ -974,7 +974,7 @@ members they require to `NativeClassMembers<O>`.
 | option | description |
 |---|---|
 | `name` | The native class name: the Objective-C class name on iOS, the Java fully qualified class name on Android, where it takes over from `@JavaProxy`. Set it when native code looks the class up by name (storyboards, `NSClassFromString`, manifest entries) or when the build minifies class names. Without it the runtime derives a name from the JS class name. On iOS either name can be registered with a suffix: a name already taken gets a numeric one (`MyView1`), and a class defined in a worker gets the worker's (`MyView_2`). Lookup by the unsuffixed name does not find such a class. |
-| `eager` | Registers the class when it is defined rather than on first use, for classes native code only finds by name (storyboards, `NSClassFromString`). On iOS a worker ignores it: its class names are suffixed, so it registers on first use. |
+| `eager` | Registers the class when it is defined rather than on first use, for classes native code only finds by name (storyboards, `NSClassFromString`). A class that extends no native class throws a `TypeError`. On iOS a worker ignores it: its class names are suffixed, so it registers on first use. |
 | `id` | Reserved for tooling; see below. |
 | `ios` | `{ protocols, exposedMethods }`: the protocols the class adopts, and methods to expose to Objective-C with explicit types. An exposed method's `params` gives at least one type per colon in its selector, and at most 255 types. iOS-only: other runtimes ignore the key. |
 

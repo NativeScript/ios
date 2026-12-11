@@ -163,13 +163,15 @@ declare module "ns:interop" {
    */
   export namespace initializer {
     /**
-     * Picks the native initializer: an object of its tokens, e.g.
-     * `{ frame }` for `initWithFrame:`. Without it, `new` runs the base
-     * class's plain `init`. When native code started the construction, the
-     * runtime sets it to the tokens of the initializer it called (an empty
-     * object for `init`), and options passed on without other tokens run that
+     * Picks the native initializer or constructor, in the platform's shape.
+     * On iOS it is an object of the initializer's tokens, e.g. `{ frame }`
+     * for `initWithFrame:`; without it, `new` runs the base class's plain
+     * `init`. When native code started the construction, the runtime sets it
+     * to the tokens of the initializer it called (an empty object for
+     * `init`), and options passed on without other tokens run that
      * initializer. An object native code created already initialized gets
-     * none and runs no initializer.
+     * none and runs no initializer. On Android it is the array of the Java
+     * constructor's arguments.
      */
     const args: unique symbol;
     /**
@@ -273,9 +275,10 @@ declare module "ns:interop" {
     name?: string;
     /**
      * Registers the native class when the class is defined rather than on
-     * first use, for classes native code only finds by name (storyboards,
-     * `NSClassFromString`). An iOS worker ignores it, as its class names are
-     * suffixed.
+     * first use, for classes native code finds by name before JS uses them
+     * (an iOS storyboard or `NSClassFromString`, an Android manifest entry).
+     * The class must extend a native class. An iOS worker ignores it, as its
+     * class names are suffixed.
      */
     eager?: boolean;
   }
