@@ -3483,7 +3483,6 @@
 					"-Wall",
 					"-Werror",
 					"-Wno-documentation",
-					"-Wno-error=deprecated-declarations",
 				);
 				OTHER_LDFLAGS = (
 					"-ld_classic",
@@ -3543,6 +3542,7 @@
 				);
 				VERSIONING_SYSTEM = "apple-generic";
 				VERSION_INFO_PREFIX = "";
+				"WARNING_CFLAGS[sdk=appletv*]" = "$(inherited) -Wno-error=deprecated-declarations";
 				XROS_DEPLOYMENT_TARGET = 2.0;
 			};
 			name = Debug;
@@ -3584,7 +3584,6 @@
 					"-Wall",
 					"-Werror",
 					"-Wno-documentation",
-					"-Wno-error=deprecated-declarations",
 				);
 				OTHER_LDFLAGS = (
 					"-ld_classic",
@@ -3645,6 +3644,7 @@
 				);
 				VERSIONING_SYSTEM = "apple-generic";
 				VERSION_INFO_PREFIX = "";
+				"WARNING_CFLAGS[sdk=appletv*]" = "$(inherited) -Wno-error=deprecated-declarations";
 				XROS_DEPLOYMENT_TARGET = 2.0;
 			};
 			name = Release;
