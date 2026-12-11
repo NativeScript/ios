@@ -610,6 +610,10 @@ static bool ValidateIosClassOptions(Local<Context> context, const std::string& c
         throw TypeErrorException(
             isolate, method + " has an invalid `params[" + std::to_string(p) + "]`" + typeExpected);
       }
+      if (type == BinaryTypeEncodingType::VoidEncoding) {
+        throw TypeErrorException(isolate, method + " has `void` as `params[" + std::to_string(p) +
+                                              "]`, which only a return type can be.");
+      }
       resolvedParams->CreateDataProperty(context, p, param).FromMaybe(false);
     }
     if (name->IsName()) {
@@ -2054,10 +2058,6 @@ void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedCl
   // Objective-C hierarchy; installing what it only inherits in JS would duplicate them.
   bool inheritsJsClass =
       class_conformsToProtocol(class_getSuperclass(extendedClass), @protocol(TNSDerivedClass));
-  auto isOwnMember = [&](Local<v8::Name> key) {
-    bool own = false;
-    return !inheritsJsClass || (implementationObject->HasOwnProperty(context, key).To(&own) && own);
-  };
   // What a subclass of a JS-defined class must install itself although it only inherits the JS
   // method: a selector it exposes, or a method of a protocol it adds, that no superclass
   // implements. Only a JS function: a native prototype's method would call back into this
@@ -2230,8 +2230,7 @@ void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedCl
       implementationObject->HasOwnProperty(context, Symbol::GetIterator(isolate)).FromMaybe(false);
   resolvedImplementation(Symbol::GetIterator(isolate), symbolIterator);
 
-  if (!symbolIterator.IsEmpty() && symbolIterator->IsFunction() &&
-      isOwnMember(Symbol::GetIterator(isolate))) {
+  if (!symbolIterator.IsEmpty() && symbolIterator->IsFunction()) {
     Local<v8::Function> symbolIteratorFunc = symbolIterator.As<v8::Function>();
 
     class_addProtocol(extendedClass, @protocol(NSFastEnumeration));
