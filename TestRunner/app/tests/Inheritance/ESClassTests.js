@@ -1134,6 +1134,8 @@ describe(module.id, function () {
             .toThrowError(TypeError, /exposed method "update:" of class "ESInvalidExposedObject" has an invalid `params\[0\]`/);
         expect(registering({ 'update:': { returns: interop.types.void, params: interop.types.id } }))
             .toThrowError(TypeError, /has an invalid `params`: expected an array/);
+        expect(registering({ 'update:': { returns: interop.types.void, params: [interop.types.void] } }))
+            .toThrowError(TypeError, /exposed method "update:" of class "ESInvalidExposedObject" has `void` as `params\[0\]`/);
         expect(registering({ 'update:': { returns: interop.types.void } }))
             .toThrowError(TypeError, /exposed method "update:" of class "ESInvalidExposedObject" lists 0 `params` for a selector with 1 colon:/);
         expect(NSClassFromString('ESInvalidExposedObject')).toBeNull();
@@ -1156,16 +1158,73 @@ describe(module.id, function () {
         for (var i = 0; i < 256; i++) {
             params.push(interop.types.id);
         }
-        const ESTooManyParams = NativeClass({
-            ios: { exposedMethods: { manyParams: { returns: interop.types.void, params: params } } }
-        })(class ESTooManyParamsObject extends NSObject {
-            manyParams() {}
-        });
-
         expect(function () {
-            new ESTooManyParams();
+            NativeClass({
+                ios: { exposedMethods: { manyParams: { returns: interop.types.void, params: params } } }
+            })(class ESTooManyParamsOption extends NSObject {
+                manyParams() {}
+            });
+        }).toThrowError(TypeError, /exposed method "manyParams" lists 256 `params`; at most 255 are supported/);
+
+        // Checked from the length, before anything is copied
+        expect(function () {
+            NativeClass({
+                ios: { exposedMethods: { manyParams: { returns: interop.types.void, params: new Array(1000000) } } }
+            })(class ESSparseParamsOption extends NSObject {});
+        }).toThrowError(TypeError, /lists 1000000 `params`/);
+
+        class ESTooManyParamsObject extends NSObject {
+            static ObjCExposedMethods = { manyParams: { returns: interop.types.void, params: params } };
+            manyParams() {}
+        }
+        expect(function () {
+            new ESTooManyParamsObject();
         }).toThrowError(TypeError, /exposed method "manyParams" of class "ESTooManyParamsObject" lists 256 `params`; at most 255 are supported/);
         expect(NSClassFromString('ESTooManyParamsObject')).toBeNull();
+    });
+
+    it('NativeClassReadsEachOptionOnce', function () {
+        var nameReads = 0;
+        var options = {
+            eager: true,
+            get name() {
+                nameReads++;
+                return nameReads === 1 ? 'ESNameReadOnce' : undefined;
+            }
+        };
+        NativeClass(options)(class ESNameReadOnceObject extends NSObject {});
+        expect(nameReads).toBe(1);
+        expect(NSClassFromString('ESNameReadOnce')).not.toBeNull();
+
+        // A getter that appends while the array is copied does not extend the copy
+        var protocols = [];
+        Object.defineProperty(protocols, 0, {
+            get: function () {
+                protocols.push('late');
+                return TNSBaseProtocol1;
+            },
+            enumerable: true,
+            configurable: true
+        });
+        const ESAppended = NativeClass({ ios: { protocols: protocols } })(
+            class ESAppendedProtocolsObject extends NSObject {});
+        expect(new ESAppended().conformsToProtocol(TNSBaseProtocol1)).toBe(true);
+    });
+
+    it('ESClassLeafInstallsAnIteratorItsParentGainedAfterRegistering', function () {
+        class ESLateIterableBase extends NSObject {
+        }
+        new ESLateIterableBase();
+        ESLateIterableBase.prototype[Symbol.iterator] = function* () {
+            yield 'a';
+            yield 'b';
+        };
+        class ESLateIterableLeaf extends ESLateIterableBase {
+        }
+
+        TNSIterableConsumer.consumeIterable(new ESLateIterableLeaf());
+        expect(TNSGetOutput()).toBe('ab');
+        expect(ESLateIterableLeaf.conformsToProtocol(NSFastEnumeration)).toBe(true);
     });
 
     it('ESClassInstallsTheExposedSignatureItValidated', function () {

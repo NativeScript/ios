@@ -27,25 +27,36 @@ const {
   TypeError,
 } = primordials;
 
+// The native callback counts its arguments in a uint8_t.
+const kMaxExposedParams = 255;
+
 // By index: concat would spread or nest the array depending on its
-// Symbol.isConcatSpreadable.
-function copyArray(array) {
+// Symbol.isConcatSpreadable. The length is read once, so a getter that appends
+// does not extend the copy.
+function copyArray(array, length) {
   const copy = [];
-  for (let i = 0; i < array.length; i++) {
+  for (let i = 0; i < length; i++) {
     copy[i] = array[i];
   }
   return copy;
 }
 
-function copySignature(signature) {
+function copySignature(selector, signature) {
   if (signature === null || typeof signature !== "object") {
     return signature;
   }
   const { returns, params } = signature;
-  return {
-    returns,
-    params: ArrayIsArray(params) ? copyArray(params) : params,
-  };
+  if (!ArrayIsArray(params)) {
+    return { returns, params };
+  }
+  const length = params.length;
+  if (length > kMaxExposedParams) {
+    throw new TypeError(
+      `NativeClass: exposed method "${selector}" lists ${length} \`params\`; ` +
+        `at most ${kMaxExposedParams} are supported`
+    );
+  }
+  return { returns, params: copyArray(params, length) };
 }
 
 // The runtime keeps these out of reach of the class body. They take precedence
@@ -64,7 +75,7 @@ function applyIosOptions(ios) {
       throw new TypeError("NativeClass: `ios.protocols` must be an array of protocols");
     }
     // Copies: editing the caller's objects afterwards does not change the class.
-    result.protocols = copyArray(protocols);
+    result.protocols = copyArray(protocols, protocols.length);
   }
   if (exposedMethods !== undefined && exposedMethods !== null) {
     if (typeof exposedMethods !== "object" || ArrayIsArray(exposedMethods)) {
@@ -81,7 +92,7 @@ function applyIosOptions(ios) {
       const signature = exposedMethods[selectors[i]];
       if (signature !== undefined) {
         ObjectDefineProperty(copy, selectors[i], {
-          value: copySignature(signature),
+          value: copySignature(selectors[i], signature),
           writable: true,
           enumerable: true,
           configurable: true,
@@ -97,28 +108,27 @@ function applyNativeClass(target, context, options) {
   if (typeof target !== "function") {
     throw new TypeError("NativeClass decorates a class");
   }
-  if (options.id !== undefined && typeof options.id !== "string") {
+  // Each option is read once, so what is validated is what is applied.
+  const { id, name, eager, ios: iosOptions, protocols, exposedMethods } = options;
+  if (id !== undefined && typeof id !== "string") {
     throw new TypeError("NativeClass: `id` must be a string");
   }
-  if (options.protocols !== undefined || options.exposedMethods !== undefined) {
+  if (protocols !== undefined || exposedMethods !== undefined) {
     throw new TypeError(
       "NativeClass: protocols and exposedMethods are iOS options; pass them as " +
         "{ ios: { protocols, exposedMethods } }"
     );
   }
-  if (
-    options.name !== undefined &&
-    (typeof options.name !== "string" || options.name === "")
-  ) {
+  if (name !== undefined && (typeof name !== "string" || name === "")) {
     throw new TypeError("NativeClass: `name` must be a non-empty string");
   }
-  const ios = applyIosOptions(options.ios);
+  const ios = applyIosOptions(iosOptions);
 
   // The name survives minifiers, which mangle the inferred constructor name
   // and with it every name-based native lookup.
-  markNativeClass(target, ios.protocols, ios.exposedMethods, options.name);
+  markNativeClass(target, ios.protocols, ios.exposedMethods, name);
 
-  if (options.eager) {
+  if (eager) {
     // Standard decorators run before static field initializers, so a class
     // whose protocols/exposedMethods come from `static` fields would be
     // registered without them. addInitializer defers to after the class is
