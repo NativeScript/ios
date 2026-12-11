@@ -899,6 +899,26 @@ describe(module.id, function () {
         }).toThrowError(TypeError, /baseProperty' on a revoked Proxy/);
     });
 
+    it('ESClassConstructedThroughProxy', function () {
+        var constructed = 0;
+        class ESProxiedConstructedObject extends TNSDerivedInterface {
+            constructor(options) {
+                super(options);
+                constructed++;
+            }
+        }
+
+        var object = new (new Proxy(ESProxiedConstructedObject, {}))();
+        expect(object instanceof ESProxiedConstructedObject).toBe(true);
+        expect(NSStringFromClass(object.class())).toBe('ESProxiedConstructedObject');
+        expect(constructed).toBe(1);
+
+        class ESReflectConstructedObject extends TNSDerivedInterface {
+        }
+        var reflected = Reflect.construct(TNSDerivedInterface, [], new Proxy(ESReflectConstructedObject, {}));
+        expect(NSStringFromClass(reflected.class())).toBe('ESReflectConstructedObject');
+    });
+
     function collectWarnings(body) {
         var warnings = [];
         var previousWarn = console.warn;

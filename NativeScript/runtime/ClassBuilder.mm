@@ -1383,11 +1383,14 @@ Class ClassBuilder::ResolveConstructedClass(Local<Context> context, Local<Value>
   if (esDerived != nullptr) {
     *esDerived = false;
   }
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  if (!newTarget.IsEmpty() && newTarget->IsProxy()) {
+    newTarget = tns::UnwrapProxyOrThrow(isolate, newTarget);
+  }
   if (!MayBeESClass(newTarget)) {
     return fallback;
   }
 
-  Isolate* isolate = v8::Isolate::GetCurrent();
   Local<v8::Function> newTargetFunc = newTarget.As<v8::Function>();
 
   BaseDataWrapper* wrapper = tns::GetValue(isolate, newTargetFunc);
