@@ -5,8 +5,8 @@
 //
 // `swift package resolve` on the probe downloads and checksum-verifies every
 // binaryTarget in that release's manifest, which is exactly the resolution
-// path a consumer's xcodebuild takes on a generated app project, iOS,
-// visionOS and tvOS artifacts alike.
+// path a consumer's xcodebuild takes on a generated app project, for every
+// platform the release ships.
 //
 // --assert-release-manifest additionally fetches the released manifest and
 // asserts it pins nsVersion to this exact version. This guards against the tag

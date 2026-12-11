@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""generate-spm-manifest.mjs emits every platform, and refuses to run short of one.
+"""generate-spm-manifest.mjs requires iOS and visionOS, and emits tvOS whole or not at all.
 
 Runs the generator with synthetic checksum files the way the release
 workflow does (--checksums-dir over the merged spm-artifacts download).
@@ -58,7 +58,7 @@ class Manifest(unittest.TestCase):
                 capture_output=True, text=True)
             return result, manifest.read_text() if manifest.exists() else ''
 
-    def test_release_carries_every_platform(self):
+    def test_release_with_tvos_carries_every_platform(self):
         result, manifest = self.generate(['ios', 'visionos', 'tvos'])
         self.assertEqual(result.returncode, 0, result.stderr)
         for fragment in TVOS_FRAGMENTS + VISION_FRAGMENTS:
@@ -68,10 +68,24 @@ class Manifest(unittest.TestCase):
         self.assertIn('let nsVersion = "9.9.9"', manifest)
         self.dump_package(manifest)
 
-    def test_release_without_tvos_is_rejected(self):
-        result, _ = self.generate(['ios', 'visionos'])
-        self.assertEqual(result.returncode, 1)
-        self.assertIn('NS_CHECKSUM_NATIVESCRIPT_TVOS', result.stderr)
+    def test_release_without_tvos_omits_tvos(self):
+        result, manifest = self.generate(['ios', 'visionos'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for fragment in VISION_FRAGMENTS:
+            self.assertIn(fragment, manifest)
+        for key in KEYS['ios'] + KEYS['visionos']:
+            self.assertIn(checksum(key), manifest)
+        self.assertNotIn('tvOS', manifest)
+        self.assertNotIn('.tvos.', manifest)
+        self.dump_package(manifest)
+
+    def test_missing_ios_or_visionos_is_rejected(self):
+        for platform, key in (('ios', 'NS_CHECKSUM_DEFAULTMETADATA_IOS'), ('visionos', 'NS_CHECKSUM_LEAKPROBE_VISIONOS')):
+            with self.subTest(platform=platform):
+                keys = dict(KEYS, **{platform: [k for k in KEYS[platform] if k != key]})
+                result, _ = self.generate(['ios', 'visionos', 'tvos'], keys=keys)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(key, result.stderr)
 
     def test_partial_tvos_is_rejected(self):
         partial = dict(KEYS, tvos=KEYS['tvos'][:1])

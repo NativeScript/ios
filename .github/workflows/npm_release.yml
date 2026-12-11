@@ -26,7 +26,8 @@ permissions:
 # (github.com/NativeScript/ios-spm) at them via binaryTarget(url:checksum:). The
 # slim npm package only carries the Xcode project template + metadata generator.
 #
-# Flow: setup → build (ios, visionos, tvos) → test → github-release (assets) →
+# Flow: setup → build (ios, visionos; + tvos on real releases) → test →
+#       github-release (assets) →
 #       spm-update (generate manifest + tag ios-spm) → publish (npm) → verify-spm
 #
 # The release half (github-release, spm-update, publish, verify-spm) is gated on
@@ -80,11 +81,17 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-build-${{ matrix.target }}-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
       cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    # A failed tvos leg must not hold back the ios and visionos release:
+    # dependent jobs see this job as successful, the tvos artifacts are simply
+    # absent, generate-spm-manifest.mjs then omits the tvOS targets, and the
+    # tvos publish leg fails on its own.
+    continue-on-error: ${{ matrix.target == 'tvos' }}
     strategy:
       fail-fast: false
-      # Computed in `setup`: ios, visionos and tvos on every channel. Each
-      # entry carries `target` (package identity, @nativescript/<target>) and
-      # `script` (the npm build script; note the vision script is build-vision).
+      # Computed in `setup`: ios and visionos on every channel, tvos only for
+      # real releases (never "next"). Each entry carries `target` (package
+      # identity, @nativescript/<target>) and `script` (the npm build script;
+      # note the vision script is build-vision).
       # The tvos leg installs the pinned V8 release's tvOS slices
       # (download_v8.sh --tvos), so V8_RELEASE must point at a
       # v8-buildscripts release that ships them.
@@ -146,11 +153,6 @@ jobs:
         with:
           path: ${{ runner.temp }}/ccache
           key: ${{ steps.setup-build-env.outputs.ccache-key }}
-      - name: Upload npm package artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: npm-package-${{ matrix.target }}
-          path: dist/nativescript-*-${{ env.NPM_VERSION }}.tgz
       - name: Upload SwiftPM artifacts (xcframework zips + checksums)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -161,6 +163,13 @@ jobs:
         with:
           name: dSYMs-${{ matrix.target }}
           path: dist/dSYMs
+      # Last, so a package is published only when its SwiftPM artifacts were
+      # uploaded too (a non-fatal tvos leg can stop between uploads).
+      - name: Upload npm package artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-package-${{ matrix.target }}
+          path: dist/nativescript-*-${{ env.NPM_VERSION }}.tgz
 
   test:
     name: Test
@@ -372,10 +381,12 @@ jobs:
           path: spm-artifacts
           merge-multiple: true
       - name: Generate Package.swift
-        # The generator emits the WHOLE manifest and fails unless
-        # checksums-ios.env, checksums-visionos.env and checksums-tvos.env are
-        # all present (SwiftPM eagerly downloads every binaryTarget in a
-        # resolved manifest, so an unshipped asset 404s for every consumer).
+        # The generator emits the WHOLE manifest and fails unless both
+        # checksums-ios.env and checksums-visionos.env are present (SwiftPM
+        # eagerly downloads every binaryTarget in a resolved manifest, so an
+        # unshipped asset 404s for every consumer). The tvOS targets are added
+        # only when checksums-tvos.env is complete: it is absent on "next" and
+        # when a real release's tvos build failed.
         run: |
           node ios/scripts/generate-spm-manifest.mjs \
             --package ios-spm/Package.swift \
@@ -415,7 +426,9 @@ jobs:
     strategy:
       fail-fast: false
       # Same targets as the build matrix (computed in `setup`). The unused
-      # `script` key on each entry is harmless here.
+      # `script` key on each entry is harmless here. If the tvos build failed,
+      # the tvos leg fails at the npm-package-tvos download and the others
+      # publish regardless.
       matrix: ${{ fromJSON(needs.setup.outputs.build_matrix) }}
     env:
       NPM_VERSION: ${{ needs.setup.outputs.npm_version }}
@@ -470,7 +483,8 @@ jobs:
   #
   # One probe for every channel, against the REAL released manifest, so
   # resolving ios-spm at the released tag exercises exactly the artifact set a
-  # consumer's xcodebuild will download: iOS, visionOS and tvOS.
+  # consumer's xcodebuild will download: iOS and visionOS, plus tvOS when the
+  # release shipped it.
   verify-spm:
     name: Verify SPM resolution
     runs-on: macos-15

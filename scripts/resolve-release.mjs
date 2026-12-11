@@ -10,11 +10,12 @@
 //   * push to main / dispatch w/o input -> rolling "next" prerelease
 //     (get-next-version.js)
 //
-// Every channel, "next" included, builds every target: an app that targets
-// iOS and visionOS or tvOS needs @nativescript/ios and the matching
-// @nativescript/<platform> package at the same version, built from the same
-// commit. Each entry carries `target` (package identity, @nativescript/<target>)
-// and `script` (the npm build script; note the vision script is build-vision).
+// Every channel, "next" included, builds ios and visionos: an app that targets
+// iOS and visionOS needs @nativescript/ios and @nativescript/visionos at the
+// same version, built from the same commit. tvos builds only for real releases
+// (npm tag other than "next"). Each entry carries `target` (package identity,
+// @nativescript/<target>) and `script` (the npm build script; note the vision
+// script is build-vision).
 //
 // GITHUB_REF and GITHUB_OUTPUT are read from the environment (GitHub's
 // contract); the workflow_dispatch version input is a real argument.
@@ -81,8 +82,10 @@ const tag = runScript("get-npm-tag.js", ["--version", version]);
 const targets = [
   { target: "ios", script: "build-ios" },
   { target: "visionos", script: "build-vision" },
-  { target: "tvos", script: "build-tvos" },
 ];
+if (tag !== "next") {
+  targets.push({ target: "tvos", script: "build-tvos" });
+}
 const matrix = JSON.stringify({ include: targets });
 
 if (process.env.GITHUB_OUTPUT) {
