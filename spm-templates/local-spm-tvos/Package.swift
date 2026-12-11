@@ -13,7 +13,7 @@ import PackageDescription
 let package = Package(
     name: "NativeScriptSDK",
     platforms: [
-        .tvOS(.v13),
+        .tvOS(.v15),
     ],
     products: [
         // tvOS family (appletvos + appletvsimulator)

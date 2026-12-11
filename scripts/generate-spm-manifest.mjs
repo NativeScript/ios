@@ -170,7 +170,7 @@ let package = Package(
         // XROS_DEPLOYMENT_TARGET of the frameworks; .v2 needs tools-version 6.0.
         .visionOS("2.0"),
         // TVOS_DEPLOYMENT_TARGET of the frameworks.
-        .tvOS(.v13),
+        .tvOS(.v15),
     ],
     products: [
         // iOS family (iphoneos + iphonesimulator + Mac Catalyst). Apps built by

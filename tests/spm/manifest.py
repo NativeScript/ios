@@ -31,7 +31,7 @@ KEYS = {
     ],
 }
 TVOS_FRAGMENTS = [
-    '.tvOS(.v13),',
+    '.tvOS(.v15),',
     '.library(name: "NativeScriptTvOS", targets: ["NativeScriptTvOS", "TKLiveSyncTvOS", "NativeScriptLeakProbeTvOS"])',
     'name: "NativeScriptTvOS",\n            url: "\\(releaseBase)/NativeScript.tvos.xcframework.zip"',
     'name: "TKLiveSyncTvOS",\n            url: "\\(releaseBase)/TKLiveSync.tvos.xcframework.zip"',

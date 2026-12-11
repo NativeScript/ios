@@ -10,7 +10,7 @@ The host package/test steps pin npm 10.9.8 inside `host-tooling`, because upstre
 
 Make `pod` and its matching Ruby visible on PATH. If CocoaPods uses a separate GEM_HOME, export that environment too. Do not copy a machine-specific Cellar path from another Mac.
 
-Allow several hours and at least 100 GB free space for the first build. V8 compiles separately for device and simulator. The device deployment target is tvOS 13.0; Xcode raises the arm64 simulator minimum to tvOS 14.0. No Apple signing account is needed for the simulator workflow.
+Allow several hours and at least 100 GB free space for the first build. V8 compiles separately for device and simulator. The deployment target is tvOS 15.0, the lowest Xcode 27 accepts. No Apple signing account is needed for the simulator workflow.
 
 ## Run
 

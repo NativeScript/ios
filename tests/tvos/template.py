@@ -51,7 +51,7 @@ def as_tvos(obj):
     if obj.get('isa') == 'XCBuildConfiguration':
         settings = obj['buildSettings']
         if settings.pop('IPHONEOS_DEPLOYMENT_TARGET', None) is not None:
-            settings['TVOS_DEPLOYMENT_TARGET'] = '13.0'
+            settings['TVOS_DEPLOYMENT_TARGET'] = '15.0'
         if 'SDKROOT' in settings:
             settings['SDKROOT'] = 'appletvos'
         settings.pop('SUPPORTS_UIKITFORMAC', None)
@@ -129,7 +129,7 @@ class Template(unittest.TestCase):
         self.assertIn('.binaryTarget(name: "NativeScriptTvOS", path: "NativeScript.tvos.xcframework.zip")', manifest)
         self.assertIn('.binaryTarget(name: "TKLiveSyncTvOS", path: "TKLiveSync.tvos.xcframework.zip")', manifest)
         self.assertIn('.binaryTarget(name: "NativeScriptLeakProbeTvOS", path: "NativeScriptLeakProbe.tvos.xcframework.zip")', manifest)
-        self.assertIn('.tvOS(.v13)', manifest)
+        self.assertIn('.tvOS(.v15)', manifest)
 
     def test_remote_stamp(self):
         with tempfile.TemporaryDirectory() as tmp:

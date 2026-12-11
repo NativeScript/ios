@@ -10,9 +10,9 @@ import sys
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('tree', type=Path)
 parser.add_argument('--platform', choices=['TVOS', 'TVOSSIMULATOR'], required=True)
-parser.add_argument('--minimum', help='Maximum minimum OS version; defaults to 13.0 device / 14.0 simulator')
+parser.add_argument('--minimum', help='Maximum minimum OS version; defaults to 15.0')
 args = parser.parse_args()
-args.minimum = args.minimum or ('14.0' if args.platform == 'TVOSSIMULATOR' else '13.0')
+args.minimum = args.minimum or '15.0'
 if not args.tree.is_dir():
     parser.error(f'Directory does not exist: {args.tree}')
 def version(text):
