@@ -90,6 +90,7 @@ if [ "$TVOS" = "1" ]; then
         "arm64-tvsimulator:arm64-appletvsimulator"
     )
 fi
+TVOS_DIRS=(arm64-appletvos arm64-appletvsimulator)
 
 RETAG=(
     "arm64-xros:visionos"
@@ -207,6 +208,14 @@ for entry in "${VARIANTS[@]}"; do
         cp "$src"/*.a "$LIB_DIR/$dest/"
     done
 done
+# tvOS slices left from an earlier --tvos install belong to another release.
+# Removing them makes the next --tvos run reinstall instead of mixing releases.
+if [ "$TVOS" = "0" ]; then
+    for dir in "${TVOS_DIRS[@]}"; do
+        [ -d "$LIB_DIR/$dir" ] || continue
+        find "$LIB_DIR/$dir" -maxdepth 1 -name '*.a' ! -name 'libffi.a' -delete
+    done
+fi
 
 echo "Setting the visionOS libraries' build platform"
 set_xros_platforms || { echo "Could not set the visionOS build platform" >&2; exit 1; }

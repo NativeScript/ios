@@ -12,7 +12,7 @@
 
 #import "TargetConditionals.h"
 
-#ifndef TARGET_OS_WATCH
+#if !TARGET_OS_WATCH
     #import "NativeScript/NativeScript.h"
     #import "NativeScriptStart.h"
 #endif
