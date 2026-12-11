@@ -763,6 +763,71 @@ describe(module.id, function () {
         });
     });
 
+    it('ESClassCanaryRebuildKeepsStateOnEveryConstructionPath', function (done) {
+        if (require('ns:runtime').getConfig('wrapperLifetimeMode') !== 'canary') {
+            done();
+            return;
+        }
+        var runs = { native: 0, iterable: 0, legacy: 0 };
+        class ESCanaryNativeStarted extends NSObject {
+            constructor(args) {
+                super(args);
+                runs.native++;
+                this.count = 0;
+            }
+            get description() {
+                return 'count ' + this.count;
+            }
+        }
+        class ESCanaryIterable extends NSObject {
+            items = [];
+            constructor(args) {
+                super(args);
+                runs.iterable++;
+            }
+            *[Symbol.iterator]() {
+                yield* this.items;
+            }
+        }
+        var ESCanaryLegacyBase = NSObject.extend({}, { name: 'ESCanaryLegacyBase' });
+        class ESCanaryFromLegacy extends ESCanaryLegacyBase {
+            constructor(args) {
+                super(args);
+                runs.legacy++;
+                this.tag = 'legacy';
+            }
+        }
+
+        var owner = NSMutableArray.new();
+        (function () {
+            var nativeStarted = ESCanaryNativeStarted.alloc().init();
+            nativeStarted.count = 7;
+            owner.addObject(nativeStarted);
+            var iterable = new ESCanaryIterable();
+            iterable.items = ['x', 'y'];
+            owner.addObject(iterable);
+            owner.addObject(new ESCanaryFromLegacy());
+        })();
+        settle(3, function () {
+            var nativeStarted = owner.objectAtIndex(0);
+            expect(nativeStarted instanceof ESCanaryNativeStarted).toBe(true);
+            expect(nativeStarted.count).toBe(7);
+            expect(owner.componentsJoinedByString('|').split('|')[0]).toBe('count 7');
+
+            TNSClearOutput();
+            TNSIterableConsumer.consumeIterable(owner.objectAtIndex(1));
+            expect(TNSGetOutput()).toBe('xy');
+            TNSClearOutput();
+
+            var fromLegacy = owner.objectAtIndex(2);
+            expect(fromLegacy instanceof ESCanaryFromLegacy).toBe(true);
+            expect(fromLegacy.tag).toBe('legacy');
+
+            expect(runs).toEqual({ native: 1, iterable: 1, legacy: 1 });
+            done();
+        });
+    });
+
     it('ESClassFromLegacyConstructsThroughInitializers', function () {
         var LegacyCtorBase = TNSCInterface.extend({}, { name: 'ESLegacyCtorBase' });
         class ESFromLegacyCtor extends LegacyCtorBase {

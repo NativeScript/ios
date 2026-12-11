@@ -950,6 +950,15 @@ to reach `super()` without native code's options takes native code's instance,
 so a constructor that creates another instance of its own class does so after
 `super()`.
 
+Private fields and methods (`#name`) are not supported under the `"canary"`
+wrapper lifetime mode. There an instance's wrapper can be collected while
+native code keeps the object, and the next wrapper is a new JS object that
+receives the old one's JS properties (see [Plain canaries](#plain-canaries)).
+Private names cannot be carried over, so on the new wrapper they are missing
+and using them throws a `TypeError`. Keep such state in ordinary properties,
+or in a `WeakMap` keyed by the instance, which canary mode keys by the native
+object's lifetime (see [Weak collections in canary mode](#weak-collections-in-canary-mode)).
+
 `NativeClass` works as a standard or legacy (`experimentalDecorators`)
 decorator and as a plain call (`NativeClass(class extends NSObject {})`),
 bare or with options (`@NativeClass({ ... })`). Every native subclass must
