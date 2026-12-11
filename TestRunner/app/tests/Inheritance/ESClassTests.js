@@ -1002,6 +1002,35 @@ describe(module.id, function () {
         expect(NSClassFromString('ESWarnReentrantObject1')).toBeNull();
     });
 
+    it('ESClassParentWarningHandlerSeesTheRegisteredSubclass', function () {
+        class ESWarnParentObject extends NSObject {
+            static ObjCProtocols = [];
+        }
+        NativeClass(ESWarnParentObject);
+        class ESWarnChildObject extends ESWarnParentObject {
+        }
+        NativeClass(ESWarnChildObject);
+
+        // Only the parent warns, and its handler registers the subclass
+        var fromHandler = [];
+        var previousWarn = console.warn;
+        console.warn = function () {
+            fromHandler.push(ESWarnChildObject.new());
+        };
+        var object;
+        try {
+            object = new ESWarnChildObject();
+        } finally {
+            console.warn = previousWarn;
+        }
+
+        expect(fromHandler.length).toBe(1);
+        expect(NSClassFromString('ESWarnChildObject1')).toBeNull();
+        expect(NSStringFromClass(object.class())).toBe('ESWarnChildObject');
+        expect(fromHandler[0].isMemberOfClass(ESWarnChildObject)).toBe(true);
+        expect(object.isMemberOfClass(ESWarnChildObject)).toBe(true);
+    });
+
     it('ESClassInvalidProtocolThrows', function () {
         const ESNotAProtocol = NativeClass({ ios: { protocols: [NSObject] } })(
             class ESNotAProtocolObject extends NSObject {}

@@ -1242,6 +1242,14 @@ Class ClassBuilder::EnsureExtendedClass(Local<Context> context, Local<v8::Functi
   if (baseClass == nil) {
     return nil;
   }
+  // The parent's registration runs JS (its warnings' console.warn), which may have registered
+  // this class.
+  existingWrapper = tns::GetValue(isolate, ctorFunc);
+  if (existingWrapper != nullptr) {
+    return existingWrapper->Type() == WrapperType::ObjCClass
+               ? static_cast<ObjCClassWrapper*>(existingWrapper)->Klass()
+               : nil;
+  }
 
   auto cache = Caches::Get(isolate);
   auto isolateId = cache->getGateId();
