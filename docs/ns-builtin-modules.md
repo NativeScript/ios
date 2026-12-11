@@ -904,10 +904,10 @@ one options object (NativeScript/rfcs#56):
 
 - `[initializer.args]` picks the native initializer by its tokens, e.g.
   `{ frame }` for `initWithFrame:`. Without it, `new` runs the plain `init`.
-  When native code started the construction, the runtime prefills the tokens
-  of the initializer it called, if it takes any, and options passed on
-  without other tokens run that initializer. An object native code created
-  already initialized runs none.
+  When native code started the construction, the runtime sets it to the
+  tokens of the initializer it called (an empty object for `init`), and
+  options passed on without other tokens run that initializer. An object
+  native code created already initialized gets none and runs no initializer.
 - `[initializer.native]` is present when native code started the
   construction. It holds a frozen object: `args`, the native call's
   arguments, plus the platform's name for the call (on iOS `selector`, the
@@ -957,8 +957,9 @@ carry it, each level of a hierarchy included, so the class is known when it is
 defined: tooling (such as Android's static binding generator) finds native
 subclasses by it. The runtime still registers an undecorated subclass, and
 warns once naming it. Its typings reject a decorated class whose constructor
-takes anything but nothing or one options object, though not a class that
-declares no constructor and so keeps its base's. They also reject a class
+cannot be called with the runtime's options object alone (a required second
+parameter, or a first one of another type), though not a class that declares
+no constructor and so keeps its base's. They also reject a class
 missing a member its platform options require, or implementing it with other
 types: on iOS, each method `ios.exposedMethods` declares, typed from its
 `returns` and `params`, as the values the bridge converts. An `interop.types`

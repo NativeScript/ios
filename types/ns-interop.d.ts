@@ -166,9 +166,10 @@ declare module "ns:interop" {
      * Picks the native initializer: an object of its tokens, e.g.
      * `{ frame }` for `initWithFrame:`. Without it, `new` runs the base
      * class's plain `init`. When native code started the construction, the
-     * runtime prefills the tokens of the initializer it called, if it takes
-     * any, and options passed on without other tokens run that initializer.
-     * An object native code created already initialized runs none.
+     * runtime sets it to the tokens of the initializer it called (an empty
+     * object for `init`), and options passed on without other tokens run that
+     * initializer. An object native code created already initialized gets
+     * none and runs no initializer.
      */
     const args: unique symbol;
     /**
@@ -282,9 +283,10 @@ declare module "ns:interop" {
   /**
    * What every native subclass's constructor must accept, since native code
    * can start the construction. {@link NativeClass} rejects by it a
-   * constructor that takes anything but nothing or one options object; a
-   * class that declares no constructor keeps its base's typed overloads,
-   * which no decorator type can change.
+   * constructor that cannot be called with this object alone, so a required
+   * second parameter or an incompatible first one; a class that declares no
+   * constructor keeps its base's typed overloads, which no decorator type can
+   * change.
    *
    * Not the whole object the runtime passes: `[initializer.args]` can hold
    * the tokens of the initializer native code called, and is typed `never`
