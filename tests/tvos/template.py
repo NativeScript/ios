@@ -23,6 +23,9 @@ TVOS = ROOT / 'project-template-tvos'
 LOCAL_SPM = ROOT / 'spm-templates/local-spm-tvos/Package.swift'
 PBXPROJ = '__PROJECT_NAME__.xcodeproj/project.pbxproj'
 XCCONFIG = 'internal/nativescript-build.xcconfig'
+# The iOS template has no Info.plist of its own: iOS app templates ship a complete
+# App_Resources/iOS/Info.plist. tvOS apps often have none, or a partial one.
+INFO_PLIST = '__PROJECT_NAME__/__PROJECT_NAME__-Info.plist'
 PRODUCT = 'NativeScriptTvOS'
 PLATFORMS = 'appletvos appletvsimulator'
 CLI = os.environ.get('TVOS_REVIEW_CLI')
@@ -89,7 +92,7 @@ assert(project.pbxFrameworksBuildPhaseObj(target.uuid));
 
 class Template(unittest.TestCase):
     def test_files_match_ios_template(self):
-        self.assertEqual(template_files(TVOS), template_files(IOS))
+        self.assertEqual(template_files(TVOS), template_files(IOS) | {INFO_PLIST})
         for rel in sorted(template_files(IOS) - {PBXPROJ, XCCONFIG}):
             self.assertEqual((TVOS / rel).read_bytes(), (IOS / rel).read_bytes(), rel)
 
@@ -110,6 +113,17 @@ class Template(unittest.TestCase):
         self.assertNotIn('/* NativeScript in Frameworks */', text)
         self.assertIn('XCRemoteSwiftPackageReference "ios-spm"', text)
         self.assertIn('__NS_RUNTIME_VERSION__', text)
+
+    def test_default_info_plist_launches_with_scene_lifecycle(self):
+        info = json.loads(subprocess.check_output(['plutil', '-convert', 'json', '-o', '-', TVOS / INFO_PLIST]))
+        self.assertEqual(info['CFBundleExecutable'], '${EXECUTABLE_NAME}')
+        self.assertEqual(info['CFBundlePackageType'], 'APPL')
+        self.assertEqual(info['UIApplicationSceneManifest'], {
+            'UIApplicationPreferredDefaultSceneSessionRole': 'UIWindowSceneSessionRoleApplication',
+            'UIApplicationSupportsMultipleScenes': False,
+        })
+        files = {c['buildSettings'].get('INFOPLIST_FILE') for c in objects_of(read_pbxproj(TVOS / PBXPROJ), 'XCBuildConfiguration')}
+        self.assertIn(f'$(SRCROOT)/{INFO_PLIST}', files)
 
     def test_build_xcconfig_keeps_linker_setup_in_step(self):
         ios, tvos = xcconfig_settings(IOS / XCCONFIG), xcconfig_settings(TVOS / XCCONFIG)

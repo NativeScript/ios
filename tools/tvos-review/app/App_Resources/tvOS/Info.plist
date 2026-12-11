@@ -10,6 +10,10 @@
 <key>CFBundleVersion</key><string>1</string>
 <key>LSRequiresIPhoneOS</key><true/>
 <key>UIDeviceFamily</key><array><integer>3</integer></array>
+<key>UIApplicationSceneManifest</key><dict>
+<key>UIApplicationPreferredDefaultSceneSessionRole</key><string>UIWindowSceneSessionRoleApplication</string>
+<key>UIApplicationSupportsMultipleScenes</key><false/>
+</dict>
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 <key>NSLocalNetworkUsageDescription</key><string>Connect to the local test runner.</string>
 </dict></plist>
