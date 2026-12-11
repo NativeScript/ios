@@ -119,7 +119,7 @@ declare module "ns:interop" {
       ? never
       : M[Selector] extends undefined
         ? never
-        : Selector]: (
+        : Selector]-?: (
       ...args: ExposedParams<NonNullable<M[Selector]>>
     ) => NonNullable<M[Selector]> extends { readonly returns: infer R } ? ExposedReturn<R> : void;
   };
