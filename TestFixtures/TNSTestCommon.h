@@ -14,6 +14,10 @@ NSString* TNSGetOutput();
 
 void TNSLog(NSString*);
 
+// `x` with 325 decimal places, every digit printed. Foundation's formatter
+// truncates long results on some OS versions, so this formats with libc.
+NSString* TNSStringFromDouble(double x);
+
 void TNSClearOutput();
 
 void TNSSaveResults(NSString*);

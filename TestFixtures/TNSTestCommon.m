@@ -42,6 +42,12 @@ void TNSLog(NSString* message) {
     [(NSMutableString*)TNSGetOutput() appendFormat:@"%@", message];
 }
 
+NSString* TNSStringFromDouble(double x) {
+  char buffer[1024];
+  snprintf(buffer, sizeof(buffer), "%.325f", x);
+  return [NSString stringWithUTF8String:buffer];
+}
+
 void TNSClearOutput() {
     TNSTestOutput = nil;
 }

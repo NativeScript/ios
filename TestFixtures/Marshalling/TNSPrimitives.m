@@ -45,8 +45,8 @@ float functionWithFloat(float x) {
     return x;
 }
 double functionWithDouble(double x) {
-    TNSLog([NSString stringWithFormat:@"%.325f", x]);
-    return x;
+  TNSLog(TNSStringFromDouble(x));
+  return x;
 }
 _Bool functionWithBool(_Bool x) {
     TNSLog([NSString stringWithFormat:@"%d", x]);
@@ -127,8 +127,8 @@ unichar functionWithUnichar(unichar x) {
     return x;
 }
 + (double)methodWithDouble:(double)x {
-    TNSLog([NSString stringWithFormat:@"%.325f", x]);
-    return x;
+  TNSLog(TNSStringFromDouble(x));
+  return x;
 }
 + (_Bool)methodWithBool:(_Bool)x {
     TNSLog([NSString stringWithFormat:@"%d", x]);
@@ -232,8 +232,8 @@ unichar functionWithUnichar(unichar x) {
     return x;
 }
 - (double)methodWithDouble:(double)x {
-    TNSLog([NSString stringWithFormat:@"%.325f", x]);
-    return x;
+  TNSLog(TNSStringFromDouble(x));
+  return x;
 }
 - (_Bool)methodWithBool:(_Bool)x {
     TNSLog([NSString stringWithFormat:@"%d", x]);

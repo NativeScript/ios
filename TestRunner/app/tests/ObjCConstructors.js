@@ -130,16 +130,14 @@ describe("Constructing Objective-C classes with new operator", function () {
         });
 
         it("should support even more complex parameters", () => {
-            let alertView = new UIAlertView({
-                title: "About",
-                message: "NativeScript Team",
-                delegate: null,
-                cancelButtonTitle: "OK",
-                otherButtonTitles: null
+            let error = new NSError({
+                domain: "NativeScript Team",
+                code: 42,
+                userInfo: null
             });
-            expect(alertView.title).toEqual("About");
-            expect(alertView.message).toEqual("NativeScript Team");
-            expect(alertView.buttonTitleAtIndex(0)).toEqual("OK");
+            expect(error.domain).toEqual("NativeScript Team");
+            expect(error.code).toEqual(42);
+            expect(error.userInfo.count).toEqual(0);
         });
 
         it("should resolve initializers that only begin with 'init'", () => {

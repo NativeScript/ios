@@ -67,8 +67,8 @@ float* functionWithFloatPtr(float* x) {
 }
 
 double* functionWithDoublePtr(double* x) {
-    TNSLog([NSString stringWithFormat:@"%.325f", *x]);
-    return x;
+  TNSLog(TNSStringFromDouble(*x));
+  return x;
 }
 
 TNSNestedStruct* functionWithStructPtr(TNSNestedStruct* x) {
