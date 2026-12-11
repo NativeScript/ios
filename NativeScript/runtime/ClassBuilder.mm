@@ -1197,8 +1197,14 @@ void ClassBuilder::RegisterNativeClassFunction(Local<Context> context, Local<Obj
         }
 
         try {
-          Class klass = ClassBuilder::EnsureExtendedClass(context, info[0].As<v8::Function>());
-          info.GetReturnValue().Set(klass != nil);
+          Local<v8::Function> ctorFunc = info[0].As<v8::Function>();
+          Class klass = ClassBuilder::EnsureExtendedClass(context, ctorFunc);
+          if (klass == nil) {
+            throw TypeErrorException(isolate, "NativeClass: class \"" +
+                                                  ClassNameForMessage(isolate, ctorFunc) +
+                                                  "\" does not extend an Objective-C class.");
+          }
+          info.GetReturnValue().Set(true);
         } catch (NativeScriptException& ex) {
           ex.ReThrowToV8(isolate);
         }
@@ -1458,9 +1464,9 @@ void ClassBuilder::ConstructESObject(Local<Context> context,
     }
   }
   if (construction == nullptr && hasNativeInfo) {
-    throw NativeScriptException(
-        "[interop.initializer.native] belongs to the construction Objective-C started; it "
-        "cannot be passed on to another one.");
+    throw TypeErrorException(
+        isolate, "[interop.initializer.native] belongs to the construction Objective-C started; it "
+                 "cannot be passed on to another one.");
   }
 
   if (construction == nullptr && !options.IsEmpty() && !hasSelection) {
