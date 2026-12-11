@@ -27,9 +27,11 @@ class ClassBuilder {
  public:
   static v8::Local<v8::FunctionTemplate> GetExtendFunction(
       v8::Isolate* isolate, const InterfaceMeta* interfaceMeta);
+  // `flagIvar`, when given, names a one-byte ivar the class gets before it is
+  // registered.
   static Class GetExtendedClass(const std::string& baseClassName,
                                 const std::string& staticClassName,
-                                int isolateId);
+                                int isolateId, const char* flagIvar = nullptr);
 
   static void RegisterBaseTypeScriptExtendsFunction(
       v8::Local<v8::Context> context);
@@ -104,12 +106,22 @@ class ClassBuilder {
                                 const v8::FunctionCallbackInfo<v8::Value>& info,
                                 Class klass, CanaryKind thisKind);
 
+  enum class Adoption {
+    // Not an instance of an ES class: wrap it as usual.
+    kNotApplicable,
+    // The constructor ran for it, and `result` is its JS object.
+    kAdopted,
+    // An ES instance constructed before, whose JS object is gone: wrap it as
+    // usual, without running the constructor again.
+    kConstructed,
+  };
+
   // Runs the ES constructor for an instance of an ES class that reaches JS
   // without having been constructed, i.e. one initialized through an
-  // initializer the metadata does not list and so has no hook. Returns false
-  // when target is not such an instance.
-  static bool TryAdoptNativeInstance(v8::Local<v8::Context> context, id target,
-                                     v8::Local<v8::Value>& result);
+  // initializer the metadata does not list and so has no hook.
+  static Adoption TryAdoptNativeInstance(v8::Local<v8::Context> context,
+                                         id target,
+                                         v8::Local<v8::Value>& result);
 
   // Defines `initializer` ({ args, native }) on the ns:interop binding.
   static void RegisterInitializerSymbols(v8::Local<v8::Context> context,

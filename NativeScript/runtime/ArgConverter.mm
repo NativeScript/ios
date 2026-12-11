@@ -1120,7 +1120,9 @@ Local<Value> ArgConverter::CreateJsWrapper(Local<Context> context, BaseDataWrapp
       WrapperLifetime::EscapeValue(isolate, receiver);
     } else {
       Local<Value> adopted;
-      if (ClassBuilder::TryAdoptNativeInstance(context, target, adopted)) {
+      ClassBuilder::Adoption adoption =
+          ClassBuilder::TryAdoptNativeInstance(context, target, adopted);
+      if (adoption == ClassBuilder::Adoption::kAdopted) {
         return adopted;
       }
       CanaryKind kind = WrapperLifetimeCanary::KindOf(target);
@@ -1130,11 +1132,18 @@ Local<Value> ArgConverter::CreateJsWrapper(Local<Context> context, BaseDataWrapp
       cache->Instances.emplace(target, poValue);
       // An extended class reads its retain count to decide whether native
       // code owns the object, so a pending release is taken over, not stacked.
-      if (!ObjectManager::TakeDeferredRelease(isolate, target)) {
+      bool tookOver = ObjectManager::TakeDeferredRelease(isolate, target);
+      if (!tookOver) {
         [target retain];
-      } else if (wrapper->Type() == WrapperType::ObjCObject) {
+      }
+      if (wrapper->Type() == WrapperType::ObjCObject &&
+          (tookOver || adoption == ClassBuilder::Adoption::kConstructed)) {
         ObjCDataWrapper* objcWrapper = static_cast<ObjCDataWrapper*>(wrapper);
-        objcWrapper->SetBornOnRuntimeThread();
+        if (tookOver) {
+          objcWrapper->SetBornOnRuntimeThread();
+        }
+        // A rebuilt wrapper's object can have native owners past the 1 -> 2
+        // retain that protects it.
         ObjectManager::ProtectIfNativelyRetained(isolate, target, objcWrapper);
       }
       if (wrapper->Type() == WrapperType::ObjCObject) {

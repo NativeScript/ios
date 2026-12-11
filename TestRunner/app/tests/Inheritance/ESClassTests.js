@@ -9,6 +9,25 @@ describe(module.id, function () {
         TNSClearOutput();
     });
 
+    function scrub(n) {
+        return n > 0 ? scrub(n - 1) + n : 0;
+    }
+
+    // Collects, then lets queued releases drain (on the event loop and on entry to native calls).
+    function settle(rounds, callback) {
+        scrub(300);
+        __collect();
+        __collect();
+        setTimeout(function () {
+            NSObject.new();
+            if (rounds > 1) {
+                settle(rounds - 1, callback);
+            } else {
+                callback();
+            }
+        }, 10);
+    }
+
     it('ESClassLazyRegistration', function () {
         class ESLazyObject extends NSObject {
         }
@@ -543,6 +562,193 @@ describe(module.id, function () {
         }
         done();
     }));
+
+    it('ESClassNativeInitializerAnsweringNil', function () {
+        var uncaught = 0;
+        var onError = function () {
+            uncaught++;
+        };
+        global.addEventListener('error', onError);
+        try {
+            var constructed = 0;
+            class ESNilInitObject extends TNSNilInitializerObject {
+                constructor(args) {
+                    super(args);
+                    constructed++;
+                }
+            }
+
+            // The caller gets nil, as from the initializer itself, and nothing is reported
+            expect(TNSInitializerSender.initReturningNilAnswersNil(ESNilInitObject)).toBe(true);
+            expect(ESNilInitObject.alloc().initReturningNil()).toBeNull();
+            expect(constructed).toBe(0);
+            expect(uncaught).toBe(0);
+
+            expect(function () {
+                new ESNilInitObject({ [interop.initializer.args]: { returningNil: undefined } });
+            }).toThrowError(/returned nil/);
+        } finally {
+            global.removeEventListener('error', onError);
+        }
+    });
+
+    it('ESClassNativeInitializerKeepsErrorOutParameter', function () {
+        class ESErrorOutCopyObject extends TNSCInterface {
+            constructor(args) {
+                // A copy of the tokens Objective-C sent: converted again, the same initializer
+                super({ ...args, [interop.initializer.args]: { ...args[interop.initializer.args] } });
+            }
+        }
+
+        expect(TNSInitializerSender.errorDomainFromInitWithParametersOf(ESErrorOutCopyObject))
+            .toBe('TNSErrorDomain');
+        expect(TNSGetOutput()).toBe('initWithParameter1:parameter2:error: a b called');
+    });
+
+    it('ESClassAdoptionReportsThrowingConstructorOnce', raisesGlobalErrors(function (done) {
+        var uncaught = [];
+        var onError = function (event) {
+            uncaught.push(event.error);
+            event.preventDefault();
+        };
+        global.addEventListener('error', onError);
+        try {
+            class ESThrowsBeforeSuper extends TNSPrivateInitializerObject {
+                constructor(args) {
+                    throw new Error('thrown before super');
+                }
+            }
+
+            ESThrowsBeforeSuper.createPrivately();
+            expect(uncaught.length).toBe(1);
+            expect(String(uncaught[0] && uncaught[0].message)).toContain('thrown before super');
+        } finally {
+            global.removeEventListener('error', onError);
+        }
+        done();
+    }));
+
+    it('ESClassConstructorRunsOncePerNativeInstance', function () {
+        var runs = 0;
+        class ESConstructedOnce extends NSObject {
+            constructor(args) {
+                super(args);
+                runs++;
+            }
+        }
+        class ESAdoptedOnce extends TNSPrivateInitializerObject {
+            constructor(args) {
+                super(args);
+                runs++;
+            }
+        }
+
+        // Native code keeps each instance after JS lets go of its JS object: the next one is
+        // built without running the constructor again
+        var owner = NSMutableArray.new();
+        var constructed = new ESConstructedOnce();
+        owner.addObject(constructed);
+        var adopted = ESAdoptedOnce.createPrivatelyKeptIn(owner);
+        expect(runs).toBe(2);
+        __releaseNativeCounterpart(constructed);
+        __releaseNativeCounterpart(adopted);
+
+        var constructedAgain = owner.objectAtIndex(0);
+        var adoptedAgain = owner.objectAtIndex(1);
+        expect(constructedAgain).not.toBe(constructed);
+        expect(constructedAgain instanceof ESConstructedOnce).toBe(true);
+        expect(adoptedAgain instanceof ESAdoptedOnce).toBe(true);
+        expect(runs).toBe(2);
+    });
+
+    it('ESClassAdoptedInstanceNativeCodeKeepsSurvivesCollection', function (done) {
+        var runs = 0;
+        class ESKeptPrivately extends TNSPrivateInitializerObject {
+            constructor(args) {
+                super(args);
+                runs++;
+            }
+        }
+
+        // Already in a collection when it first reaches JS
+        var owner = NSMutableArray.new();
+        (function () {
+            ESKeptPrivately.createPrivatelyKeptIn(owner).marker = 42;
+        })();
+        settle(2, function () {
+            var object = owner.objectAtIndex(0);
+            expect(object.marker).toBe(42);
+            expect(runs).toBe(1);
+            done();
+        });
+    });
+
+    it('ESClassExposedInitializerSelectorThrows', function () {
+        var exposed = {
+            ios: {
+                exposedMethods: {
+                    'initWithPrimitive:': { returns: interop.types.void, params: [interop.types.int32] }
+                }
+            }
+        };
+        const ESExposedInit = NativeClass(exposed)(class ESExposedInitObject extends TNSCInterface {
+            ['initWithPrimitive:'](value) {
+            }
+        });
+        expect(function () {
+            new ESExposedInit();
+        }).toThrowError(/defines initWithPrimitive:\(\), which overrides the initializer initWithPrimitive:/);
+
+        // A subclass inherits the hooks of the first ES class, so it cannot replace them either
+        const ESExposedInitBase = NativeClass(class ESExposedInitBaseObject extends TNSCInterface {
+        });
+        const ESExposedInitSub = NativeClass(exposed)(class ESExposedInitSubObject extends ESExposedInitBase {
+            ['initWithPrimitive:'](value) {
+            }
+        });
+        new ESExposedInitBase();
+        expect(function () {
+            new ESExposedInitSub();
+        }).toThrowError(/defines initWithPrimitive:\(\), which overrides the initializer initWithPrimitive:/);
+    });
+
+    it('ESClassInitializerAnsweringAnotherClass', function () {
+        class ESSubstitutingObject extends TNSSubstitutingInit {
+        }
+
+        // -init answers a plain TNSAllocLog in place of the receiver
+        var object = new ESSubstitutingObject();
+        expect(NSStringFromClass(object.class())).toBe('TNSAllocLog');
+        __releaseNativeCounterpart(object);
+    });
+
+    it('ESClassCanaryRebuildKeepsConstructedState', function (done) {
+        if (require('ns:runtime').getConfig('wrapperLifetimeMode') !== 'canary') {
+            done();
+            return;
+        }
+        var runs = 0;
+        class ESCanaryCounter extends NSObject {
+            constructor(args) {
+                super(args);
+                runs++;
+                this.count = 0;
+            }
+        }
+
+        var owner = NSMutableArray.new();
+        (function () {
+            var counter = new ESCanaryCounter();
+            counter.count = 5;
+            owner.addObject(counter);
+        })();
+        settle(2, function () {
+            var counter = owner.objectAtIndex(0);
+            expect(counter.count).toBe(5);
+            expect(runs).toBe(1);
+            done();
+        });
+    });
 
     it('ESClassFromLegacyConstructsThroughInitializers', function () {
         var LegacyCtorBase = TNSCInterface.extend({}, { name: 'ESLegacyCtorBase' });

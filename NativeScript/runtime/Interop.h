@@ -119,10 +119,12 @@ class Interop {
   // With superclass, the initializer is sent to target as a super send to
   // that class instead of through objc_msgSend, and target stays the caller's
   // to release when the arguments cannot be converted; otherwise it is
-  // released then, as the initializer would have consumed it.
+  // released then, as the initializer would have consumed it. `errorOut`, an
+  // NSError**, replaces the trailing argument of an error-out initializer.
   static id CallInitializer(v8::Local<v8::Context> context,
                             const MethodMeta* methodMeta, id target,
-                            Class clazz, V8Args& args, Class superclass = nil);
+                            Class clazz, V8Args& args, Class superclass = nil,
+                            void* errorOut = nullptr);
   static v8::Local<v8::Value> CallFunction(ObjCMethodCall& methodCall);
   static v8::Local<v8::Value> CallFunction(CMethodCall& methodCall);
   // Whether a method answers in place of its receiver, consuming the caller's

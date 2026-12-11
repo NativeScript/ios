@@ -67,7 +67,26 @@ struct ESClassState {
   Global<v8::String> argsKey;
   robin_hood::unordered_map<SEL, Global<v8::String>> selectorNames;
   robin_hood::unordered_map<const MethodMeta*, std::vector<Global<v8::String>>> tokenKeys;
+  // Per ES class, the offset of kConstructedIvar in its instances, -1 for none.
+  robin_hood::unordered_map<Class, ptrdiff_t> constructedOffsets;
 };
+
+// Set once an instance's constructor has bound it. An ivar, not wrapper state: the native object
+// can outlive its JS object, and the next one must not run the constructor again.
+constexpr const char* kConstructedIvar = "__nsConstructed";
+
+uint8_t* ConstructedFlag(ESClassState* state, Class esClass, id object) {
+  auto offset = state->constructedOffsets.find(esClass);
+  if (offset == state->constructedOffsets.end()) {
+    Ivar ivar = class_getInstanceVariable(esClass, kConstructedIvar);
+    offset = state->constructedOffsets.emplace(esClass, ivar != nullptr ? ivar_getOffset(ivar) : -1)
+                 .first;
+  }
+  if (offset->second < 0) {
+    return nullptr;
+  }
+  return static_cast<uint8_t*>((__bridge void*)object) + offset->second;
+}
 
 Local<v8::String> CachedString(Isolate* isolate, Global<v8::String>& slot, const char* text) {
   if (slot.IsEmpty()) {
@@ -123,6 +142,9 @@ struct NativeConstruction {
   bool consumed = false;
   bool initRan = false;
   id result = nil;
+  // The error super(...) threw because the initializer answered nil, which the hook answers
+  // with nil too, unreported.
+  Global<Value> nilError;
 };
 
 // An initializer and the constructor it triggers run synchronously on one thread, so neither
@@ -340,7 +362,10 @@ void InitializerHookCallback(ffi_cif* cif, void* retValue, void** argValues, voi
       Local<Value> optionsValue = options;
       Local<Value> instance;
       constructed = ctor->CallAsConstructor(context, 1, &optionsValue).ToLocal(&instance);
-      if (!constructed) {
+      if (!constructed && tc.HasCaught() && !construction.nilError.IsEmpty() &&
+          tc.Exception()->StrictEquals(construction.nilError.Get(isolate))) {
+        tc.Reset();
+      } else if (!constructed) {
         pendingThrow = ArgConverter::HandleBoundaryException(context, tc);
       } else if (!construction.consumed) {
         Local<Value> error = Exception::Error(tns::ToV8String(
@@ -1088,7 +1113,8 @@ Class ClassBuilder::EnsureExtendedClass(Local<Context> context, Local<v8::Functi
   }
 
   ScopeClassNameToIsolate(className, isolateId);
-  Class extendedClass = ClassBuilder::GetExtendedClass(baseClassName, className, isolateId);
+  Class extendedClass = ClassBuilder::GetExtendedClass(
+      baseClassName, className, isolateId, parentIsESClass ? nullptr : kConstructedIvar);
   tns::Assert(extendedClass != nil, isolate);
   class_addProtocol(extendedClass, @protocol(TNSDerivedClass));
   class_addProtocol(object_getClass(extendedClass), @protocol(TNSDerivedClass));
@@ -1295,8 +1321,14 @@ void ClassBuilder::ConstructESObject(Local<Context> context,
           const MethodMeta* initializer = ArgConverter::FindInitializerByTokens(
               context, klass, selection.As<Object>(), args, true);
           V8VectorArgs vectorArgs(args);
-          result =
-              Interop::CallInitializer(context, initializer, self, klass, vectorArgs, superclass);
+          void* errorOut = nullptr;
+          const MethodMeta* sent = construction != nullptr ? construction->hook->meta : nullptr;
+          if (sent != nullptr && sent->hasErrorOutParameter()) {
+            // The caller's NSError**, which no JS value can stand for.
+            errorOut = *static_cast<void**>(construction->argValues[sent->encodings()->count]);
+          }
+          result = Interop::CallInitializer(context, initializer, self, klass, vectorArgs,
+                                            superclass, errorOut);
         }
       } @catch (NSException* e) {
         initRaised = true;
@@ -1321,8 +1353,13 @@ void ClassBuilder::ConstructESObject(Local<Context> context,
 
   if (result == nil) {
     unbind(self);
-    throw NativeScriptException(std::string("The initializer of ") + class_getName(klass) +
-                                " returned nil.");
+    std::string message =
+        std::string("The initializer of ") + class_getName(klass) + " returned nil.";
+    Local<Value> error = Exception::Error(tns::ToV8String(isolate, message));
+    if (construction != nullptr) {
+      construction->nilError.Reset(isolate, error);
+    }
+    throw NativeScriptException(isolate, error, message);
   }
 
   if (result != self) {
@@ -1343,6 +1380,12 @@ void ClassBuilder::ConstructESObject(Local<Context> context,
     }
     delete wrapper;
     wrapper = new ObjCDataWrapper(result);
+    Local<Object> resultThis = ArgConverter::ThisForCanaryKind(context, info, thiz, result, &kind);
+    if (resultThis != thiz) {
+      tns::SetValue(isolate, thiz, nullptr);
+      thiz = resultThis;
+      poThiz = ObjectManager::Register(context, thiz);
+    }
     tns::SetValue(isolate, thiz, wrapper);
     cache->Instances.emplace(result, poThiz);
   }
@@ -1360,32 +1403,47 @@ void ClassBuilder::ConstructESObject(Local<Context> context,
     [result release];
     // Only releases of objects that first reached JS on the runtime's thread are ever queued.
     wrapper->SetBornOnRuntimeThread();
-    ObjectManager::ProtectIfNativelyRetained(isolate, result, wrapper);
   }
+  // Native owners an adopted or substituted object already had are past the 1 -> 2 retain that
+  // protects the wrapper.
+  ObjectManager::ProtectIfNativelyRetained(isolate, result, wrapper);
   WrapperLifetime::Adopt(isolate, wrapper, poThiz, result, kind);
   ExternalMemory::ChargeEstimatedSize(isolate, thiz);
+
+  // An adopted instance counts as constructed once its constructor returns
+  // (TryAdoptNativeInstance).
+  if (Class esClass = adopting ? nil : FindESClass(isolate, result)) {
+    if (uint8_t* constructedFlag = ConstructedFlag(state, esClass, result)) {
+      *constructedFlag = 1;
+    }
+  }
 }
 
-bool ClassBuilder::TryAdoptNativeInstance(Local<Context> context, id target, Local<Value>& result) {
+ClassBuilder::Adoption ClassBuilder::TryAdoptNativeInstance(Local<Context> context, id target,
+                                                            Local<Value>& result) {
   Isolate* isolate = v8::Isolate::GetCurrent();
   // Runs for every object's first wrap; set lookups keep that path flat.
   Class klass = FindESClass(isolate, target);
   if (klass == nil || IsUnderInit(target)) {
-    return false;
+    return Adoption::kNotApplicable;
   }
   for (NativeConstruction* construction : nativeConstructions) {
     if (construction->self == target) {
-      return false;
+      return Adoption::kNotApplicable;
     }
   }
 
   ESClassState* state = Caches::StateFor<ESClassState>(isolate);
   if (state == nullptr) {
-    return false;
+    return Adoption::kNotApplicable;
+  }
+  uint8_t* constructedFlag = ConstructedFlag(state, klass, target);
+  if (constructedFlag != nullptr && *constructedFlag != 0) {
+    return Adoption::kConstructed;
   }
   auto ctorIt = state->constructors.find(klass);
   if (ctorIt == state->constructors.end()) {
-    return false;
+    return Adoption::kNotApplicable;
   }
   Local<v8::Function> ctor = ctorIt->second.Get(isolate);
 
@@ -1396,6 +1454,7 @@ bool ClassBuilder::TryAdoptNativeInstance(Local<Context> context, id target, Loc
       isolate);
 
   NativeConstruction construction{target, klass, nullptr, nullptr, nullptr, info, Local<Value>()};
+  bool threw = false;
   {
     // Runs wherever an object first crosses into JS, including inside callbacks from native
     // code, where nothing could catch a rethrow: a failing constructor is reported instead.
@@ -1403,27 +1462,33 @@ bool ClassBuilder::TryAdoptNativeInstance(Local<Context> context, id target, Loc
     NativeConstructionScope scope(&construction);
     Local<Value> optionsValue = options;
     Local<Value> instance;
-    if (!ctor->CallAsConstructor(context, 1, &optionsValue).ToLocal(&instance) && tc.HasCaught()) {
-      NativeScriptException::ReportToJsHandlersAndLog(isolate, tc.Exception(), tc.Message());
-      tc.Reset();
+    if (!ctor->CallAsConstructor(context, 1, &optionsValue).ToLocal(&instance)) {
+      threw = true;
+      if (tc.HasCaught()) {
+        NativeScriptException::ReportToJsHandlersAndLog(isolate, tc.Exception(), tc.Message());
+        tc.Reset();
+      }
     }
   }
 
-  if (!construction.consumed) {
+  if (!construction.consumed && !threw) {
     Local<Value> error = Exception::Error(tns::ToV8String(
         isolate, std::string("The constructor of ") + class_getName(klass) +
                      " finished without calling super(...), so the instance Objective-C "
                      "created reaches JS unconstructed."));
     NativeScriptException::ReportToJsHandlersAndLog(isolate, error,
                                                     Exception::CreateMessage(isolate, error));
-    return false;
+    return Adoption::kNotApplicable;
   }
   auto cached = ArgConverter::FindCachedInstance(isolate, Caches::Get(isolate), target);
   if (cached == nullptr) {
-    return false;
+    return Adoption::kNotApplicable;
   }
   result = cached->Get(isolate);
-  return true;
+  if (constructedFlag != nullptr && !threw) {
+    *constructedFlag = 1;
+  }
+  return Adoption::kAdopted;
 }
 
 void ClassBuilder::RegisterInitializerSymbols(Local<Context> context, Local<Object> interop) {
@@ -1483,25 +1548,26 @@ void ClassBuilder::InstallInitializerHooks(Isolate* isolate, Class extendedClass
 }
 
 // The constructor runs for every initializer, so a JS method of the same name would replace the
-// hook that runs it.
+// hook that runs it, and so would one exposed under the initializer's selector.
 static void ThrowIfOverridesInitializer(Local<Context> context, Class nativeBase,
                                         Local<Object> implementationObject,
                                         const std::string& className) {
   Isolate* isolate = v8::Isolate::GetCurrent();
   for (const MethodMeta* initializer : HookableInitializers(isolate, nativeBase)) {
-    bool own = false;
-    if (!implementationObject
-             ->HasOwnProperty(context, tns::ToV8String(isolate, initializer->jsName()))
-             .To(&own) ||
-        !own) {
-      continue;
+    std::string selector = initializer->selectorAsString();
+    for (const std::string& name : {std::string(initializer->jsName()), selector}) {
+      bool own = false;
+      if (!implementationObject->HasOwnProperty(context, tns::ToV8String(isolate, name)).To(&own) ||
+          !own) {
+        continue;
+      }
+      throw NativeScriptException(
+          "Class " + className + " defines " + name + "(), which overrides the initializer " +
+          selector +
+          ". A class extending a native type runs its constructor for every initializer: move "
+          "this logic to the constructor, and choose the super initializer with "
+          "super({ [interop.initializer.args]: { ... } }).");
     }
-    throw NativeScriptException(
-        "Class " + className + " defines " + initializer->jsName() +
-        "(), which overrides the initializer " + initializer->selectorAsString() +
-        ". A class extending a native type runs its constructor for every initializer: move "
-        "this logic to the constructor, and choose the super initializer with "
-        "super({ [interop.initializer.args]: { ... } }).");
   }
 }
 

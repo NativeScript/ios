@@ -51,7 +51,7 @@ constexpr int kMaxConsecutiveAllocFailures = 100;
 // created with objc_allocateClassPair when the control leaves this method scope
 Class ClassBuilder::GetExtendedClass(const std::string& baseClassName,
                                      const std::string& staticClassName,
-                                     int isolateId) {
+                                     int isolateId, const char* flagIvar) {
   Class baseClass = objc_getClass(baseClassName.c_str());
   std::string name = staticClassName;
   if (name.empty()) {
@@ -79,6 +79,9 @@ Class ClassBuilder::GetExtendedClass(const std::string& baseClassName,
     }
   }
 
+  if (flagIvar != nullptr) {
+    class_addIvar(clazz, flagIvar, sizeof(uint8_t), 0, "C");
+  }
   objc_registerClassPair(clazz);
   return clazz;
 }

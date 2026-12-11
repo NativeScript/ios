@@ -278,7 +278,7 @@ bool Interop::ReleasesCachedOwnedReturn(bool ownsReturnedObject, OwnedReturnRece
 }
 
 id Interop::CallInitializer(Local<Context> context, const MethodMeta* methodMeta, id target,
-                            Class clazz, V8Args& args, Class superclass) {
+                            Class clazz, V8Args& args, Class superclass, void* errorOut) {
   const TypeEncoding* typeEncoding = methodMeta->encodings()->first();
   SEL selector = methodMeta->selector();
   void* functionPointer = superclass != nil ? (void*)objc_msgSendSuper : (void*)objc_msgSend;
@@ -305,6 +305,9 @@ id Interop::CallInitializer(Local<Context> context, const MethodMeta* methodMeta
       [target release];
     }
     throw;
+  }
+  if (errorOut != nullptr && methodMeta->hasErrorOutParameter()) {
+    Interop::SetValue(call.ArgumentBuffer(argsCount - 1), errorOut);
   }
 
   ffi_call(parametrizedCall->Cif, FFI_FN(functionPointer), call.ResultBuffer(), call.ArgsArray());
