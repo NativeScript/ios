@@ -1066,6 +1066,66 @@ describe(module.id, function () {
         }).toThrowError(TypeError, /`ios.exposedMethods` must map method names/);
     });
 
+    it('ESClassExposedMethodParamsFitTheCallback', function () {
+        var params = [];
+        for (var i = 0; i < 256; i++) {
+            params.push(interop.types.id);
+        }
+        const ESTooManyParams = NativeClass({
+            ios: { exposedMethods: { manyParams: { returns: interop.types.void, params: params } } }
+        })(class ESTooManyParamsObject extends NSObject {
+            manyParams() {}
+        });
+
+        expect(function () {
+            new ESTooManyParams();
+        }).toThrowError(TypeError, /exposed method "manyParams" of class "ESTooManyParamsObject" lists 256 `params`; at most 255 are supported/);
+        expect(NSClassFromString('ESTooManyParamsObject')).toBeNull();
+    });
+
+    it('ESClassInstallsTheExposedSignatureItValidated', function () {
+        var reads = 0;
+        var paramReads = 0;
+        var params = [];
+        Object.defineProperty(params, 0, {
+            get: function () {
+                paramReads++;
+                return paramReads === 1 ? interop.types.id : undefined;
+            },
+            enumerable: true
+        });
+        var signature = {
+            get returns() {
+                reads++;
+                return reads === 1 ? interop.types.void : undefined;
+            }
+        };
+        var received;
+        class ESReadOnceSignatureObject extends NSObject {
+            static ObjCExposedMethods = { voidSelector: signature, 'methodWithParam:': { returns: interop.types.void, params: params } };
+
+            voidSelector() {
+                TNSLog('voidSelector called');
+            }
+            ['methodWithParam:'](value) {
+                received = value;
+            }
+        }
+        NativeClass(ESReadOnceSignatureObject);
+
+        var object;
+        collectWarnings(function () {
+            object = new ESReadOnceSignatureObject();
+        });
+
+        TNSTestNativeCallbacks.inheritanceVoidSelector(object);
+        expect(TNSGetOutput()).toBe('voidSelector called');
+        object.performSelectorWithObject('methodWithParam:', 'value');
+        expect(received).toBe('value');
+        expect(reads).toBe(1);
+        expect(paramReads).toBe(1);
+    });
+
     it('ESClassExposedMethodNamedProto', function () {
         const ESProtoOption = NativeClass({
             ios: { exposedMethods: { ['__proto__']: { returns: interop.types.void } } }

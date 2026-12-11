@@ -527,7 +527,9 @@ static std::string DescribeForMessage(Isolate* isolate, Local<Value> value) {
 
 // What ExposeDynamicMethods would otherwise reject with an abort, as a TypeError naming the class
 // and the entry, before anything is registered with the Objective-C runtime. Reads run JS (getters
-// on the entries), so the caller holds a TryCatch and `false` means one of them threw.
+// on the entries), so the caller holds a TryCatch and `false` means one of them threw. Each entry
+// of `exposedMethods`, a map the caller built, is replaced with a plain copy of what was validated,
+// so installing it runs no JS.
 static bool ValidateIosClassOptions(Local<Context> context, const std::string& className,
                                     Local<Object> exposedMethods, Local<v8::Array> protocols) {
   Isolate* isolate = v8::Isolate::GetCurrent();
@@ -587,19 +589,29 @@ static bool ValidateIosClassOptions(Local<Context> context, const std::string& c
                                    " `params` for a selector with " + std::to_string(colons) +
                                    (colons == 1 ? " colon" : " colons") + ": give one per colon.");
     }
-    if (paramCount == 0) {
-      continue;
+    // The installed callback counts its arguments in a uint8_t.
+    if (paramCount > UINT8_MAX) {
+      throw TypeErrorException(isolate, method + " lists " + std::to_string(paramCount) +
+                                            " `params`; at most " + std::to_string(UINT8_MAX) +
+                                            " are supported.");
     }
-    Local<v8::Array> paramsArray = params.As<v8::Array>();
-    for (uint32_t p = 0; p < paramsArray->Length(); p++) {
+    Local<v8::Array> resolvedParams = v8::Array::New(isolate, paramCount);
+    for (uint32_t p = 0; p < paramCount; p++) {
       Local<Value> param;
-      if (!paramsArray->Get(context, p).ToLocal(&param)) {
+      if (!params.As<v8::Array>()->Get(context, p).ToLocal(&param)) {
         return false;
       }
       if (!TryGetTypeEncodingType(isolate, param, &type)) {
         throw TypeErrorException(
             isolate, method + " has an invalid `params[" + std::to_string(p) + "]`" + typeExpected);
       }
+      resolvedParams->CreateDataProperty(context, p, param).FromMaybe(false);
+    }
+    if (name->IsName()) {
+      Local<Object> resolved = Object::New(isolate);
+      resolved->CreateDataProperty(context, returnsKey, returns).FromMaybe(false);
+      resolved->CreateDataProperty(context, paramsKey, resolvedParams).FromMaybe(false);
+      exposedMethods->CreateDataProperty(context, name.As<v8::Name>(), resolved).FromMaybe(false);
     }
   }
   return true;
