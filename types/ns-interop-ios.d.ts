@@ -111,18 +111,31 @@ declare module "ns:interop" {
     : unknown;
 
   /**
-   * The methods an `ios.exposedMethods` object declares. Only literal keys
-   * are required: options typed as the broad `NativeClassOptions` name none.
+   * The methods an `ios.exposedMethods` object declares. Only literal string
+   * keys are required, as the runtime reads no symbol keys: options typed as
+   * the broad `NativeClassOptions` name none.
    */
   type ExposedMethods<M> = {
-    [Selector in keyof M as string extends Selector
+    [Selector in keyof M as Selector extends symbol
       ? never
-      : M[Selector] extends undefined
+      : string extends Selector
         ? never
-        : Selector]-?: (
-      ...args: ExposedParams<NonNullable<M[Selector]>>
-    ) => NonNullable<M[Selector]> extends { readonly returns: infer R } ? ExposedReturn<R> : void;
+        : M[Selector] extends undefined
+          ? never
+          : Selector]-?: ExposedMethod<NonNullable<M[Selector]>, Selector>;
   };
+
+  // Without `params`, a colonless selector registers a callback taking none, so
+  // a signature whose `params` may be absent needs a method also callable
+  // without arguments. A selector with colons cannot register without them.
+  type ExposedMethod<S, Selector> = ((
+    ...args: ExposedParams<S>
+  ) => S extends { readonly returns: infer R } ? ExposedReturn<R> : void) &
+    (S extends { readonly params: unknown }
+      ? unknown
+      : Selector extends `${string}:${string}`
+        ? unknown
+        : () => S extends { readonly returns: infer R } ? ExposedReturn<R> : void);
 
   type ExposedParams<S> = S extends { readonly params?: infer P }
     ? NonNullable<P> extends infer L extends readonly unknown[]

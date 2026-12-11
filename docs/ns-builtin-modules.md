@@ -958,8 +958,8 @@ defined: tooling (such as Android's static binding generator) finds native
 subclasses by it. The runtime still registers an undecorated subclass, and
 warns once naming it. Its typings reject a decorated class whose constructor
 cannot be called with the runtime's options object alone (a required second
-parameter, or a first one of another type), though not a class that declares
-no constructor and so keeps its base's. They also reject a class
+parameter, or, under `strictFunctionTypes`, a first one of another type),
+though not a class that declares no constructor and so keeps its base's. They also reject a class
 missing a member its platform options require, or implementing it with other
 types: on iOS, each method `ios.exposedMethods` declares, typed from its
 `returns` and `params`, as the values the bridge converts. An `interop.types`

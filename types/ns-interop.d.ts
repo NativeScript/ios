@@ -284,9 +284,9 @@ declare module "ns:interop" {
    * What every native subclass's constructor must accept, since native code
    * can start the construction. {@link NativeClass} rejects by it a
    * constructor that cannot be called with this object alone, so a required
-   * second parameter or an incompatible first one; a class that declares no
-   * constructor keeps its base's typed overloads, which no decorator type can
-   * change.
+   * second parameter or, under `strictFunctionTypes` (part of `strict`), an
+   * incompatible first one; a class that declares no constructor keeps its
+   * base's typed overloads, which no decorator type can change.
    *
    * Not the whole object the runtime passes: `[initializer.args]` can hold
    * the tokens of the initializer native code called, and is typed `never`
