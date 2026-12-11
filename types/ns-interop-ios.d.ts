@@ -128,13 +128,18 @@ declare module "ns:interop" {
   // Without `params`, a colonless selector registers a callback taking none, so
   // a signature whose `params` may be absent or undefined needs a method also
   // callable without arguments. A selector with colons cannot register without
-  // them.
+  // them. Without strictNullChecks every type admits `undefined`, so only a
+  // missing key counts there.
   type ExposedMethod<S, Selector> = ((...args: ExposedParams<S>) => ExposedResult<S>) &
     (S extends { readonly params: infer P }
-      ? undefined extends P
-        ? CallableWithoutParams<S, Selector>
+      ? StrictNullChecks extends true
+        ? undefined extends P
+          ? CallableWithoutParams<S, Selector>
+          : unknown
         : unknown
       : CallableWithoutParams<S, Selector>);
+
+  type StrictNullChecks = undefined extends string ? false : true;
 
   type CallableWithoutParams<S, Selector> = Selector extends `${string}:${string}`
     ? unknown
