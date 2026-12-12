@@ -1293,6 +1293,19 @@ The "id" argument must be of type string. Received <what>
 `<what>` follows Node's `determineSpecificType`: `undefined`, `null`,
 `type number (42)`, `an instance of Object`, `function foo`, and so on.
 
+An ES module has no `require` of its own; the global `require` is available
+there for compatibility and resolves a relative specifier (`.`, `..`, `./x`,
+`../x`) against the app root, whichever module calls it. An ES module that
+needs module-relative resolution uses `createRequire(import.meta.url)` from
+`node:module`, or, when it was loaded over http(s), `createRequire` with an
+app file path or `app:` URL. Debug builds log a warning once per ES module
+outside the app root's own directory that passes a relative specifier to the
+global `require`:
+
+```
+NativeScript: require("./x") in ES module app:///features/a/index.mjs resolves against the app root, not the module's directory. Use createRequire(import.meta.url) from "node:module" for a module-relative require.
+```
+
 ### `require()` resolution
 
 `require()` is the runtime-common core's, the same on iOS and Android. A
