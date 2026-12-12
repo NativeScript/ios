@@ -306,6 +306,27 @@ describe(module.id, function () {
             'variadicSelector:js x:5 called' +
             'staticFunc:9 called');
     });
+    it('exposes methods from a +initialize that native code triggers with no JS on the stack', function (done) {
+        var TSBackgroundInitialized = /** @class */ (function (_super) {
+            __extends(TSBackgroundInitialized, _super);
+            function TSBackgroundInitialized() {
+                return _super !== null && _super.apply(this, arguments) || this;
+            }
+            TSBackgroundInitialized.prototype.backgroundInitializedValue = function () {
+                return 42;
+            };
+            TSBackgroundInitialized.ObjCExposedMethods = {
+                backgroundInitializedValue: { returns: interop.types.int32, params: [] }
+            };
+            return TSBackgroundInitialized;
+        }(NSObject));
+        TNSTestNativeCallbacks.initializeClassNamedCompletion('TSBackgroundInitialized', function (found) {
+            expect(found).toBe(true);
+            var object = TSBackgroundInitialized.alloc().init();
+            expect(object.respondsToSelector('backgroundInitializedValue')).toBe(true);
+            done();
+        });
+    });
     it("Can use new operator to instantiate native objects", () => {
         var object = new TSObject();
         object.baseMethod();

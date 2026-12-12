@@ -419,6 +419,16 @@
   });
 }
 
++ (void)initializeClassNamed:(NSString*)name completion:(void (^)(BOOL))completion {
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+    Class klass = NSClassFromString(name);
+    [klass class];
+    dispatch_async(dispatch_get_main_queue(), ^{
+      completion(klass != nil);
+    });
+  });
+}
+
 + (NSUInteger)retainOnBackgroundQueueThenRelease:(__unsafe_unretained id)object {
   // ARC: the parameter and the block capture are unretained, so only the retain and release
   // below reach the object, and they are sent as plain messages so its own -retain/-release run.
