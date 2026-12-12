@@ -31,33 +31,44 @@ class Resolve(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(values['NPM_TAG'], tag)
         self.assertEqual(values['targets'], targets)
+        self.assertEqual(values['INCLUDE_VISIONOS'], 'true' if 'visionos' in targets else 'false')
         self.assertEqual(values['INCLUDE_TVOS'], 'true' if 'tvos' in targets else 'false')
         return values
 
-    def test_push_to_main_is_next_without_tvos(self):
-        values = self.check('refs/heads/main', ['--version', '', '--include-tvos', 'false'], 'next', ['ios', 'visionos'])
+    def test_push_to_main_is_next_ios_only(self):
+        values = self.check('refs/heads/main', ['--version', '', '--include-visionos', 'false', '--include-tvos', 'false'], 'next', ['ios'])
         self.assertIn('-next.', values['NPM_VERSION'])
 
-    def test_version_tag_is_latest_with_tvos(self):
-        values = self.check(f'refs/tags/v{PACKAGE_VERSION}', ['--include-tvos', 'false'], 'latest', ['tvos', 'ios', 'visionos'])
+    def test_version_tag_is_latest_with_every_platform(self):
+        values = self.check(f'refs/tags/v{PACKAGE_VERSION}', ['--include-visionos', 'false', '--include-tvos', 'false'], 'latest', ['tvos', 'ios', 'visionos'])
         self.assertEqual(values['NPM_VERSION'], PACKAGE_VERSION)
 
-    def test_dispatch_next_version_leaves_out_tvos(self):
-        values = self.check('refs/heads/main', ['--version', '9.2.0-next.0', '--include-tvos', 'false'], 'next', ['ios', 'visionos'])
+    def test_dispatch_next_version_is_ios_only(self):
+        values = self.check('refs/heads/main', ['--version', '9.2.0-next.0', '--include-visionos', 'false', '--include-tvos', 'false'], 'next', ['ios'])
         self.assertEqual(values['NPM_VERSION'], '9.2.0-next.0')
 
-    def test_dispatch_next_version_with_include_tvos(self):
-        values = self.check('refs/heads/feat/x', ['--version', 'v9.2.0-next.0', '--include-tvos', 'true'], 'next', ['tvos', 'ios', 'visionos'])
-        self.assertEqual(values['NPM_VERSION'], '9.2.0-next.0')
+    def test_dispatch_next_version_with_includes(self):
+        for args, targets in (
+            (['--include-visionos', 'true', '--include-tvos', 'false'], ['ios', 'visionos']),
+            (['--include-visionos', 'false', '--include-tvos', 'true'], ['tvos', 'ios']),
+            (['--include-visionos', 'true', '--include-tvos', 'true'], ['tvos', 'ios', 'visionos']),
+        ):
+            with self.subTest(args=args):
+                values = self.check('refs/heads/feat/x', ['--version', 'v9.2.0-next.0', *args], 'next', targets)
+                self.assertEqual(values['NPM_VERSION'], '9.2.0-next.0')
 
-    def test_dispatch_release_version_includes_tvos(self):
-        self.check('refs/heads/main', ['--version', '9.2.0', '--include-tvos', 'false'], 'latest', ['tvos', 'ios', 'visionos'])
+    def test_dispatch_release_version_includes_every_platform(self):
+        for version, tag in (('9.2.0', 'latest'), ('9.3.0', 'latest'), ('10.0.0', 'latest'), ('9.2.0-rc.0', 'rc')):
+            with self.subTest(version=version):
+                self.check('refs/heads/main', ['--version', version, '--include-visionos', 'false', '--include-tvos', 'false'], tag, ['tvos', 'ios', 'visionos'])
         self.check('refs/heads/main', ['--version', '9.2.0-rc.0'], 'rc', ['tvos', 'ios', 'visionos'])
 
-    def test_invalid_include_tvos_is_rejected(self):
-        result, _ = resolve('refs/heads/main', '--version', '9.2.0-next.0', '--include-tvos', 'yes')
-        self.assertEqual(result.returncode, 1)
-        self.assertIn('--include-tvos', result.stderr)
+    def test_invalid_include_flag_is_rejected(self):
+        for flag in ('--include-visionos', '--include-tvos'):
+            with self.subTest(flag=flag):
+                result, _ = resolve('refs/heads/main', '--version', '9.2.0-next.0', flag, 'yes')
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(flag, result.stderr)
 
 
 if __name__ == '__main__':

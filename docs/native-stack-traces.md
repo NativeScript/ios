@@ -65,6 +65,9 @@ has its own UUID, shown in the `Binary images:` line.
   - `xros-arm64NativeScript.framework.dSYM.zip`: Apple Vision Pro
   - `xros-arm64-simulatorNativeScript.framework.dSYM.zip`: visionOS simulators
 
+  `next` builds carry only the iOS dSYMs unless that build was dispatched
+  with visionOS included.
+
   Each zip unpacks to a dSYM with the same prefix, for example
   `ios-arm64NativeScript.framework.dSYM`. The commands below call it
   `NativeScript.framework.dSYM`.
