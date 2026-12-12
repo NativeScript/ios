@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""generate-spm-manifest.mjs requires iOS and visionOS, and emits tvOS whole or not at all.
+"""generate-spm-manifest.mjs requires iOS, and emits visionOS and tvOS each whole or not at all.
 
 Runs the generator with synthetic checksum files the way the release
 workflow does (--checksums-dir over the merged spm-artifacts download).
@@ -68,6 +68,23 @@ class Manifest(unittest.TestCase):
         self.assertIn('let nsVersion = "9.9.9"', manifest)
         self.dump_package(manifest)
 
+    def test_ios_only_omits_visionos_and_tvos(self):
+        result, manifest = self.generate(['ios'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for key in KEYS['ios']:
+            self.assertIn(checksum(key), manifest)
+        for word in ('visionOS', 'VisionOS', '.visionos.', 'tvOS', 'TvOS', '.tvos.'):
+            self.assertNotIn(word, manifest)
+        self.dump_package(manifest)
+
+    def test_tvos_without_visionos(self):
+        result, manifest = self.generate(['ios', 'tvos'], extra=['--require-tvos', 'true'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for fragment in TVOS_FRAGMENTS:
+            self.assertIn(fragment, manifest)
+        self.assertNotIn('visionOS', manifest)
+        self.dump_package(manifest)
+
     def test_release_without_tvos_omits_tvos(self):
         result, manifest = self.generate(['ios', 'visionos'])
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -91,29 +108,42 @@ class Manifest(unittest.TestCase):
         self.assertIn('NS_CHECKSUM_NATIVESCRIPT_TVOS', result.stderr)
         self.assertEqual(manifest, '')
 
+    def test_required_visionos_missing_is_rejected(self):
+        result, manifest = self.generate(['ios', 'tvos'], extra=['--require-visionos', 'true'])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('NS_CHECKSUM_NATIVESCRIPT_VISIONOS', result.stderr)
+        self.assertEqual(manifest, '')
+
+    def test_require_visionos_false_allows_missing_visionos(self):
+        result, manifest = self.generate(['ios'], extra=['--require-visionos', 'false', '--require-tvos', 'false'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('visionOS', manifest)
+
     def test_require_tvos_false_allows_missing_tvos(self):
         result, manifest = self.generate(['ios', 'visionos'], extra=['--require-tvos', 'false'])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn('tvOS', manifest)
 
-    def test_invalid_require_tvos_is_rejected(self):
-        result, _ = self.generate(['ios', 'visionos', 'tvos'], extra=['--require-tvos', 'yes'])
-        self.assertEqual(result.returncode, 1)
-        self.assertIn('--require-tvos', result.stderr)
-
-    def test_missing_ios_or_visionos_is_rejected(self):
-        for platform, key in (('ios', 'NS_CHECKSUM_DEFAULTMETADATA_IOS'), ('visionos', 'NS_CHECKSUM_LEAKPROBE_VISIONOS')):
-            with self.subTest(platform=platform):
-                keys = dict(KEYS, **{platform: [k for k in KEYS[platform] if k != key]})
-                result, _ = self.generate(['ios', 'visionos', 'tvos'], keys=keys)
+    def test_invalid_require_flag_is_rejected(self):
+        for flag in ('--require-visionos', '--require-tvos'):
+            with self.subTest(flag=flag):
+                result, _ = self.generate(['ios', 'visionos', 'tvos'], extra=[flag, 'yes'])
                 self.assertEqual(result.returncode, 1)
-                self.assertIn(key, result.stderr)
+                self.assertIn(flag, result.stderr)
 
-    def test_partial_tvos_is_rejected(self):
-        partial = dict(KEYS, tvos=KEYS['tvos'][:1])
-        result, _ = self.generate(['ios', 'visionos', 'tvos'], keys=partial)
+    def test_missing_ios_is_rejected(self):
+        keys = dict(KEYS, ios=[k for k in KEYS['ios'] if k != 'NS_CHECKSUM_DEFAULTMETADATA_IOS'])
+        result, _ = self.generate(['ios', 'visionos', 'tvos'], keys=keys)
         self.assertEqual(result.returncode, 1)
-        self.assertIn('NS_CHECKSUM_LEAKPROBE_TVOS', result.stderr)
+        self.assertIn('NS_CHECKSUM_DEFAULTMETADATA_IOS', result.stderr)
+
+    def test_partial_optional_platform_is_rejected(self):
+        for platform, missing in (('visionos', 'NS_CHECKSUM_LEAKPROBE_VISIONOS'), ('tvos', 'NS_CHECKSUM_LEAKPROBE_TVOS')):
+            with self.subTest(platform=platform):
+                partial = dict(KEYS, **{platform: KEYS[platform][:1]})
+                result, _ = self.generate(['ios', 'visionos', 'tvos'], keys=partial)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(missing, result.stderr)
 
     def dump_package(self, manifest):
         """The emitted Swift must load as a package manifest, not merely look like one."""
