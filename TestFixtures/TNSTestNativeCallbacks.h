@@ -90,6 +90,10 @@
 // queue.
 + (void)runOnBackgroundQueue:(void (^)(void))work completion:(void (^)(void))completion;
 
+// Sends +class to the class named `name` from a global background queue, so its +initialize runs
+// with no JS on the stack, then calls `completion` on the main queue with whether the class exists.
++ (void)initializeClassNamed:(NSString*)name completion:(void (^)(BOOL))completion;
+
 // Retains `object` on a background queue and waits for it, then releases it on
 // the calling thread. Returns the retain count the background retain started from.
 + (NSUInteger)retainOnBackgroundQueueThenRelease:(__unsafe_unretained id)object;

@@ -1009,6 +1009,9 @@ void ClassBuilder::RegisterNativeTypeScriptExtendsFunction(Local<Context> contex
           Isolate::Scope isolate_scope(isolate);
           HandleScope handle_scope(isolate);
           Local<Context> context = Caches::Get(isolate)->GetContext();
+          // +initialize can fire with no JS on the stack (UIApplicationMain runs unlocked, outside
+          // any context), and context-less V8 APIs read the entered context.
+          Context::Scope context_scope(context);
           Local<v8::Function> extendedClassCtorFunc = poExtendedClassCtorFunc->Get(isolate);
 
           Local<Value> exposedMethods;
