@@ -10,6 +10,7 @@
 #include "ErrorEvents.h"
 #include "Events.h"
 #include "ExternalMemory.h"
+#include "HeapGrowth.h"
 #include "Helpers.h"
 #include "InlineFunctions.h"
 #include "Interop.h"
@@ -355,6 +356,10 @@ Runtime* Runtime::GetRuntime(v8::Isolate* isolate) {
 void Runtime::Init(std::shared_ptr<const nativescript::common::LoaderConfig> loaderConfig) {
   Isolate* isolate = isolate_;
   bool isWorker = IsRuntimeWorker();
+  // Workers own their isolate's near-heap-limit callback (WatchHeapLimit).
+  if (!isWorker) {
+    HeapGrowth::Install(isolate);
+  }
   nativescript::common::loader::InstallLoader(isolate, std::move(loaderConfig));
   std::shared_ptr<Caches> cache =
       Caches::Init(isolate, nextIsolateId.fetch_add(1, std::memory_order_relaxed));
