@@ -8,14 +8,15 @@ var C_TYPES = ["bool", "double", "float", "int16", "int32", "int64", "int8", "sl
 var APPLE_TYPES = ["class", "id", "noop", "protocol", "selector", "unichar"];
 var GLOBAL_KEYS = ["FunctionReference", "Pointer", "Reference", "adopt", "alloc",
     "bufferFromData", "escapeException", "free", "getExternalSize", "handleof",
-    "setExternalSize", "sizeof", "stringFromCString", "types"];
+    "initializer", "setExternalSize", "sizeof", "stringFromCString", "types"];
 
 describe("ns:interop", function () {
     var nsInterop = require("ns:interop");
 
     it("exposes exactly the declared surface", function () {
-        expect(Object.keys(nsInterop).sort()).toEqual(["FunctionReference", "Pointer",
-            "Reference", "alloc", "free", "handleof", "sizeof", "stringFromCString", "types"]);
+        expect(Object.keys(nsInterop).sort()).toEqual(["FunctionReference", "NativeClass",
+            "Pointer", "Reference", "alloc", "free", "handleof", "initializer", "sizeof",
+            "stringFromCString", "types"]);
         expect(Object.keys(nsInterop.types).sort()).toEqual(C_TYPES);
     });
 
@@ -152,7 +153,7 @@ describe("global interop", function () {
 
     it("holds the modules' own objects", function () {
         ["Pointer", "Reference", "FunctionReference", "sizeof", "alloc", "free", "handleof",
-            "stringFromCString"].forEach(function (name) {
+            "stringFromCString", "initializer"].forEach(function (name) {
             expect(interop[name]).toBe(nsInterop[name]);
         });
         expect(interop.adopt).toBe(nsInteropIos.adopt);

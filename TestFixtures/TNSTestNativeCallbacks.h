@@ -90,6 +90,10 @@
 // queue.
 + (void)runOnBackgroundQueue:(void (^)(void))work completion:(void (^)(void))completion;
 
+// Retains `object` on a background queue and waits for it, then releases it on
+// the calling thread. Returns the retain count the background retain started from.
++ (NSUInteger)retainOnBackgroundQueueThenRelease:(__unsafe_unretained id)object;
+
 - (void (^)())getBlock;
 - (void (^)())getBlockFromNative;
 

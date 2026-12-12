@@ -84,9 +84,12 @@ class DefinitionWriter : Meta::MetaVisitor {
         _docSet(docSetPath),
         _moduleSet(moduleSet) {}
 
+  // Also stores, in `initializerTokenTypes`, the token object type of each
+  // constructor written, which the class's `Initializers` type unions.
   void forEachClassMember(
       Meta::InterfaceMeta* meta,
-      const std::function<void(const ClassMember&)>& callback);
+      const std::function<void(const ClassMember&)>& callback,
+      std::vector<std::string>* initializerTokenTypes = nullptr);
   void writeModuleClassMember(
       Meta::InterfaceMeta* meta, const std::string& typeParameters,
       const std::unordered_map<Meta::ProtocolMeta*, std::string>& homes,
@@ -129,6 +132,9 @@ class DefinitionWriter : Meta::MetaVisitor {
       CompoundMemberMap<Meta::PropertyMeta>* instanceProperties,
       std::unordered_set<Meta::ProtocolMeta*>& visitedProtocols);
 
+  // An initializer's constructor tokens as a TypeScript object type, an
+  // object that may hold no keys for one with none (init).
+  static std::string writeInitializerTokens(Meta::MethodMeta* method);
   static std::string writeConstructor(
       const CompoundMemberMap<Meta::MethodMeta>::value_type& initializer,
       const Meta::BaseClassMeta* owner);

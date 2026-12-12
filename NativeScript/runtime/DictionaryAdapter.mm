@@ -6,6 +6,7 @@
 #include "Helpers.h"
 #include "Interop.h"
 #include "IsolateWrapper.h"
+#include "NativeScriptException.h"
 
 using namespace v8;
 using namespace tns;
@@ -328,8 +329,13 @@ using namespace tns;
     }
 
     if (got) {
-      result = Interop::ToObject(context, value);
-    } else if (tc.HasCaught()) {
+      try {
+        result = Interop::ToObject(context, value);
+      } catch (NativeScriptException& ex) {
+        ex.ReThrowToV8(isolate);
+      }
+    }
+    if (tc.HasCaught()) {
       NSException* ex = ArgConverter::HandleBoundaryException(context, tc);
       if (ex != nil) {
         pendingThrow = ex;

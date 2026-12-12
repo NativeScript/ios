@@ -49,6 +49,7 @@ constexpr LazyGlobalEntry kLazyGlobals[] = {
      messaging::GetBroadcastChannelExports},
     {"interop", "interop", BuiltinExports<BuiltinId::kInteropGlobal>,
      PropertyAttribute::None},
+    {"NativeClass", "NativeClass", BuiltinExports<BuiltinId::kInteropGlobal>},
 };
 
 void LazyGlobalGetter(Local<v8::Name> property,

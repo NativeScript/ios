@@ -43,9 +43,22 @@ struct JsCodeValueState {
   robin_hood::unordered_map<const Meta*, std::unique_ptr<Persistent<Value>>> values;
 };
 
+// ClassBuilder::EnsureExtendedClass for a V8 callback: on a failed registration
+// the error is thrown to JS and false returned.
+bool TryEnsureExtendedClass(Local<Context> context, Local<v8::Function> ctor, Class& klass) {
+  try {
+    klass = ClassBuilder::EnsureExtendedClass(context, ctor);
+    return true;
+  } catch (NativeScriptException& ex) {
+    ex.ReThrowToV8(v8::Isolate::GetCurrent());
+    return false;
+  }
+}
+
 // Swaps a Proxy receiver for the native object at the end of its chain, so the
 // call dispatches as if made on that object directly. On failure a TypeError is
-// thrown and false returned. `allowClass` admits a class constructor target.
+// thrown and false returned. `allowClass` admits a class constructor target,
+// registering an ES class target first.
 bool ResolveProxyReceiver(Isolate* isolate, Local<Object>& receiver, const char* action,
                           const char* memberName, bool allowClass) {
   if (!receiver->IsProxy()) {
@@ -58,6 +71,16 @@ bool ResolveProxyReceiver(Isolate* isolate, Local<Object>& receiver, const char*
     reason = "on a revoked Proxy";
   } else {
     BaseDataWrapper* wrapper = tns::GetValue(isolate, target);
+    if (allowClass && wrapper == nullptr && ClassBuilder::MayBeESClass(target)) {
+      Class ensured = nil;
+      if (!TryEnsureExtendedClass(isolate->GetCurrentContext(), target.As<v8::Function>(),
+                                  ensured)) {
+        return false;
+      }
+      if (ensured != nil) {
+        wrapper = tns::GetValue(isolate, target);
+      }
+    }
     bool isClass = allowClass && target->IsFunction() && wrapper != nullptr &&
                    wrapper->Type() == WrapperType::ObjCClass;
     bool isInstance = target.As<Object>()->InternalFieldCount() > 0 && wrapper != nullptr &&
@@ -1488,9 +1511,15 @@ void MetadataBuilder::ClassConstructorCallback(const FunctionCallbackInfo<Value>
                                   ": the class is not available at runtime");
     }
 
+    // Plain ES `class X extends NativeType {}` subclasses reach this callback
+    // through super(); use new.target to lazily register (and construct) the
+    // derived class.
+    bool esDerived = false;
+    klass = ClassBuilder::ResolveConstructedClass(context, info.NewTarget(), klass, &esDerived);
+
     const InterfaceMeta* interfaceMeta = static_cast<const InterfaceMeta*>(meta);
     ArgConverter::ConstructObject(context, info, klass, interfaceMeta,
-                                  WrapperLifetimeCanary::NativeInstancesKind());
+                                  WrapperLifetimeCanary::NativeInstancesKind(), esDerived);
   } catch (NativeScriptException& ex) {
     ex.ReThrowToV8(isolate);
   }
@@ -1505,20 +1534,30 @@ void MetadataBuilder::AllocCallback(const FunctionCallbackInfo<Value>& info) {
 
   try {
     Local<Object> thiz = info.This();
-    Class klass;
+    if (!ResolveProxyReceiver(isolate, thiz, "call native method", "alloc", true)) {
+      return;
+    }
+    Local<Context> context = isolate->GetCurrentContext();
+    Class klass = nil;
 
     BaseDataWrapper* wrapper = tns::GetValue(isolate, thiz);
     if (wrapper != nullptr && wrapper->Type() == WrapperType::ObjCClass) {
       ObjCClassWrapper* classWrapper = static_cast<ObjCClassWrapper*>(wrapper);
       klass = classWrapper->Klass();
-    } else {
+    } else if (wrapper == nullptr && thiz->IsFunction()) {
+      // `JSClass.alloc()` where JSClass is a plain ES subclass of a native type
+      // that has not been constructed yet - lazily register its derived class
+      // first.
+      klass = ClassBuilder::EnsureExtendedClass(context, thiz.As<v8::Function>());
+    }
+
+    if (klass == nil) {
       CacheItem<InterfaceMeta>* item = static_cast<CacheItem<InterfaceMeta>*>(
           info.Data().As<External>()->Value(v8::kExternalPointerTypeTagDefault));
       const InterfaceMeta* meta = item->meta_;
       klass = objc_getClass(meta->name());
     }
 
-    Local<Context> context = isolate->GetCurrentContext();
     ObjCAllocDataWrapper* allocWrapper = new ObjCAllocDataWrapper(klass);
     Local<Value> result = ArgConverter::CreateJsWrapper(context, allocWrapper, Local<Object>());
     info.GetReturnValue().Set(result);
@@ -1544,15 +1583,26 @@ void MetadataBuilder::MethodCallback(const FunctionCallbackInfo<Value>& info) {
   // not the class the metadata item was registered for.
   Class klass = item->ResolveClass();
 
+  Local<Context> context = isolate->GetCurrentContext();
   if (thiz->IsFunction()) {
     BaseDataWrapper* wrapper = tns::GetValue(isolate, thiz);
     if (wrapper != nullptr && wrapper->Type() == WrapperType::ObjCClass) {
       ObjCClassWrapper* classWrapper = static_cast<ObjCClassWrapper*>(wrapper);
       klass = classWrapper->Klass();
+    } else if (wrapper == nullptr) {
+      // Static call through a plain ES subclass of a native type (inherited
+      // static), e.g. `JSClass.new()` - lazily register the derived class so
+      // the invocation dispatches to it.
+      Class ensured = nil;
+      if (!TryEnsureExtendedClass(context, thiz.As<v8::Function>(), ensured)) {
+        return;
+      }
+      if (ensured != nil) {
+        klass = ensured;
+      }
     }
   }
 
-  Local<Context> context = isolate->GetCurrentContext();
   Local<Value> result =
       instanceMethod
           ? MetadataBuilder::InvokeMethod(context, item->meta_, thiz, args, klass, true)
@@ -1704,6 +1754,39 @@ bool MetadataBuilder::RunNativeSetter(Isolate* isolate, NativeSetter* setter,
   return true;
 }
 
+// Resolves the class a static member access should dispatch to, honoring
+// plain ES subclasses of native types used as receivers (e.g.
+// `JSClass.someStaticProperty`). `klass` comes in as the fallback. False when
+// registering the receiver's class threw to JS.
+static bool ResolveStaticReceiverClass(Local<Context> context, Local<Object> receiver,
+                                       const char* action, const char* memberName, Class& klass) {
+  if (receiver->IsProxy() &&
+      !ResolveProxyReceiver(v8::Isolate::GetCurrent(), receiver, action, memberName, true)) {
+    return false;
+  }
+  if (!ClassBuilder::MayBeESClass(receiver)) {
+    return true;
+  }
+
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  BaseDataWrapper* wrapper = tns::GetValue(isolate, receiver);
+  if (wrapper != nullptr) {
+    if (wrapper->Type() == WrapperType::ObjCClass) {
+      klass = static_cast<ObjCClassWrapper*>(wrapper)->Klass();
+    }
+    return true;
+  }
+
+  Class ensured = nil;
+  if (!TryEnsureExtendedClass(context, receiver.As<v8::Function>(), ensured)) {
+    return false;
+  }
+  if (ensured != nil) {
+    klass = ensured;
+  }
+  return true;
+}
+
 void MetadataBuilder::PropertyNameGetterCallback(const FunctionCallbackInfo<Value>& info) {
   Isolate* isolate = info.GetIsolate();
   CacheItem<PropertyMeta>* item = static_cast<CacheItem<PropertyMeta>*>(
@@ -1716,8 +1799,13 @@ void MetadataBuilder::PropertyNameGetterCallback(const FunctionCallbackInfo<Valu
 
   V8EmptyValueArgs args;
   Local<Context> context = isolate->GetCurrentContext();
-  Local<Value> result = MetadataBuilder::InvokeMethod(
-      context, item->meta_->getter(), Local<Object>(), args, item->ResolveClass(), false);
+  Class klass = item->ResolveClass();
+  if (!ResolveStaticReceiverClass(context, info.This(), "read native property",
+                                  item->meta_->jsName(), klass)) {
+    return;
+  }
+  Local<Value> result = MetadataBuilder::InvokeMethod(context, item->meta_->getter(),
+                                                      Local<Object>(), args, klass, false);
   if (!result.IsEmpty()) {
     info.GetReturnValue().Set(result);
   }
@@ -1737,8 +1825,13 @@ void MetadataBuilder::PropertyNameSetterCallback(const FunctionCallbackInfo<Valu
 
   V8SimpleValueArgs args(value);
   Local<Context> context = isolate->GetCurrentContext();
-  MetadataBuilder::InvokeMethod(context, item->meta_->setter(), Local<Object>(), args,
-                                item->ResolveClass(), false);
+  Class klass = item->ResolveClass();
+  if (!ResolveStaticReceiverClass(context, info.This(), "set native property",
+                                  item->meta_->jsName(), klass)) {
+    return;
+  }
+  MetadataBuilder::InvokeMethod(context, item->meta_->setter(), Local<Object>(), args, klass,
+                                false);
 }
 
 void MetadataBuilder::StructFieldGetterCallback(Local<v8::Name> property,

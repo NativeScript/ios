@@ -2,6 +2,7 @@
 #include <Foundation/Foundation.h>
 #include <algorithm>
 #include <optional>
+#include <set>
 #include <sstream>
 #include "ClassBuilder.h"
 #include "DictionaryAdapter.h"
@@ -735,12 +736,40 @@ bool ArgConverter::SetValue(Local<Context> context, void* retValue, size_t retur
   return false;
 }
 
+Local<Object> ArgConverter::ThisForCanaryKind(Local<Context> context,
+                                              const FunctionCallbackInfo<Value>& info,
+                                              Local<Object> thiz, id object, CanaryKind* kind) {
+  CanaryKind objectKind = WrapperLifetimeCanary::KindOf(object);
+  if (objectKind == CanaryKind::kNone || objectKind == *kind) {
+    return thiz;
+  }
+  // A canary needs handlers `this` was built without: returning another
+  // object makes it the result of `new`, and `this` after super().
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  CanaryWrapperConstructors* canary = Caches::StateFor<CanaryWrapperConstructors>(isolate);
+  size_t index = static_cast<size_t>(objectKind);
+  tns::Assert(canary != nullptr && canary->constructedInstance[index] != nullptr, isolate);
+  Local<Object> replacement = NewEmptyInstance(context, canary->constructedInstance[index].get());
+  bool success;
+  if (!replacement->SetPrototype(context, thiz->GetPrototype()).To(&success) || !success) {
+    tns::Assert(false, isolate);
+  }
+  info.GetReturnValue().Set(replacement);
+  *kind = objectKind;
+  return replacement;
+}
+
 void ArgConverter::ConstructObject(Local<Context> context, const FunctionCallbackInfo<Value>& info,
                                    Class klass, const InterfaceMeta* interfaceMeta,
-                                   CanaryKind thisKind) {
+                                   CanaryKind thisKind, bool esDerivedNewTarget) {
   Isolate* isolate = v8::Isolate::GetCurrent();
   tns::Assert(klass != nullptr, isolate);
   WrapperLifetime::DrainAtCallEntry(isolate);
+
+  if (esDerivedNewTarget) {
+    ClassBuilder::ConstructESObject(context, info, klass, thisKind);
+    return;
+  }
 
   id result = nil;
   // A Caches::Instances entry owns exactly one reference to the object it maps
@@ -799,26 +828,9 @@ void ArgConverter::ConstructObject(Local<Context> context, const FunctionCallbac
     info.GetReturnValue().Set(cached);
   } else {
     ObjCDataWrapper* wrapper = new ObjCDataWrapper(result);
-    Local<Object> thiz = info.This();
     Local<Context> context = cache->GetContext();
     CanaryKind kind = thisKind;
-    CanaryKind resultKind = WrapperLifetimeCanary::KindOf(result);
-    if (resultKind != CanaryKind::kNone && resultKind != kind) {
-      // A canary needs handlers `this` was built without: returning another
-      // object makes it the result of `new`, and `this` after super().
-      CanaryWrapperConstructors* canary = Caches::StateFor<CanaryWrapperConstructors>(isolate);
-      size_t index = static_cast<size_t>(resultKind);
-      tns::Assert(canary != nullptr && canary->constructedInstance[index] != nullptr, isolate);
-      Local<Object> replacement =
-          NewEmptyInstance(context, canary->constructedInstance[index].get());
-      bool success;
-      if (!replacement->SetPrototype(context, thiz->GetPrototype()).To(&success) || !success) {
-        tns::Assert(false, isolate);
-      }
-      thiz = replacement;
-      info.GetReturnValue().Set(thiz);
-      kind = resultKind;
-    }
+    Local<Object> thiz = ThisForCanaryKind(context, info, info.This(), result, &kind);
     tns::SetValue(isolate, thiz, wrapper);
     std::shared_ptr<Persistent<Value>> poThiz = ObjectManager::Register(context, thiz);
     cache->Instances.emplace(result, poThiz);
@@ -1107,6 +1119,12 @@ Local<Value> ArgConverter::CreateJsWrapper(Local<Context> context, BaseDataWrapp
       receiver = it->second->Get(isolate).As<Object>();
       WrapperLifetime::EscapeValue(isolate, receiver);
     } else {
+      Local<Value> adopted;
+      ClassBuilder::Adoption adoption =
+          ClassBuilder::TryAdoptNativeInstance(context, target, adopted);
+      if (adoption == ClassBuilder::Adoption::kAdopted) {
+        return adopted;
+      }
       CanaryKind kind = WrapperLifetimeCanary::KindOf(target);
       std::shared_ptr<Persistent<Value>> poValue = CreateEmptyObject(context, kind);
       receiver = poValue->Get(isolate).As<Object>();
@@ -1114,11 +1132,18 @@ Local<Value> ArgConverter::CreateJsWrapper(Local<Context> context, BaseDataWrapp
       cache->Instances.emplace(target, poValue);
       // An extended class reads its retain count to decide whether native
       // code owns the object, so a pending release is taken over, not stacked.
-      if (!ObjectManager::TakeDeferredRelease(isolate, target)) {
+      bool tookOver = ObjectManager::TakeDeferredRelease(isolate, target);
+      if (!tookOver) {
         [target retain];
-      } else if (wrapper->Type() == WrapperType::ObjCObject) {
+      }
+      if (wrapper->Type() == WrapperType::ObjCObject &&
+          (tookOver || adoption == ClassBuilder::Adoption::kConstructed)) {
         ObjCDataWrapper* objcWrapper = static_cast<ObjCDataWrapper*>(wrapper);
-        objcWrapper->SetBornOnRuntimeThread();
+        if (tookOver) {
+          objcWrapper->SetBornOnRuntimeThread();
+        }
+        // A rebuilt wrapper's object can have native owners past the 1 -> 2
+        // retain that protects it.
         ObjectManager::ProtectIfNativelyRetained(isolate, target, objcWrapper);
       }
       if (wrapper->Type() == WrapperType::ObjCObject) {
@@ -1571,6 +1596,187 @@ std::vector<const MethodMeta*> ArgConverter::GetInitializers(Caches* cache, Clas
   cache->Initializers.emplace(interfaceMeta, initializers);
 
   return initializers;
+}
+
+std::vector<std::string> ArgConverter::ConstructorTokens(const MethodMeta* meta) {
+  std::vector<std::string> tokens;
+  std::string token;
+  for (const char* c = meta->constructorTokens(); *c != '\0'; c++) {
+    if (*c == ':') {
+      tokens.push_back(token);
+      token.clear();
+    } else {
+      token += *c;
+    }
+  }
+  return tokens;
+}
+
+static std::string FormatTokens(const std::vector<std::string>& tokens) {
+  if (tokens.empty()) {
+    return "{}";
+  }
+  std::string result = "{ ";
+  for (size_t i = 0; i < tokens.size(); i++) {
+    result += (i > 0 ? ", " : "") + tokens[i];
+  }
+  return result + " }";
+}
+
+namespace {
+
+// The initializers a class implements, indexed by SortedTokensKey of their constructor
+// tokens, so matching super(...) options never rescans metadata.
+struct InitializerTokenTable {
+  struct Entry {
+    const MethodMeta* meta;
+    std::vector<std::string> tokens;
+  };
+  std::vector<Entry> entries;
+  robin_hood::unordered_map<std::string, std::vector<size_t>> bySortedTokens;
+};
+
+struct InitializerTokenTablesState {
+  robin_hood::unordered_map<Class, std::unique_ptr<InitializerTokenTable>> tables;
+};
+
+// Length-prefixed: JS keys may contain any character, so no separator alone keeps
+// { 'a:b': x } from colliding with { a, b }.
+std::string SortedTokensKey(std::vector<std::string> tokens) {
+  std::sort(tokens.begin(), tokens.end());
+  std::string key;
+  for (const std::string& token : tokens) {
+    key += std::to_string(token.size());
+    key += ':';
+    key += token;
+  }
+  return key;
+}
+
+const InitializerTokenTable* GetInitializerTokenTable(Isolate* isolate, Class klass) {
+  InitializerTokenTablesState* state = Caches::StateFor<InitializerTokenTablesState>(isolate);
+  if (state == nullptr) {
+    return nullptr;
+  }
+  auto it = state->tables.find(klass);
+  if (it != state->tables.end()) {
+    return it->second.get();
+  }
+
+  auto table = std::make_unique<InitializerTokenTable>();
+  const Meta* meta = ArgConverter::FindMeta(klass);
+  if (meta != nullptr && meta->type() == MetaType::Interface) {
+    auto cache = Caches::Get(isolate);
+    std::set<SEL> seen;
+    for (const InterfaceMeta* interfaceMeta = static_cast<const InterfaceMeta*>(meta);
+         interfaceMeta != nullptr; interfaceMeta = interfaceMeta->baseMeta()) {
+      for (const MethodMeta* candidate : ArgConverter::GetInitializers(
+               cache.get(), objc_getClass(interfaceMeta->name()), interfaceMeta)) {
+        SEL selector = candidate->selector();
+        if (candidate->isVariadic() || !seen.insert(selector).second ||
+            ![klass instancesRespondToSelector:selector]) {
+          continue;
+        }
+        std::vector<std::string> tokens = ArgConverter::ConstructorTokens(candidate);
+        table->bySortedTokens[SortedTokensKey(tokens)].push_back(table->entries.size());
+        table->entries.push_back({candidate, std::move(tokens)});
+      }
+    }
+  }
+  const InitializerTokenTable* result = table.get();
+  state->tables.emplace(klass, std::move(table));
+  return result;
+}
+
+}  // namespace
+
+const MethodMeta* ArgConverter::FindInitializerByTokens(Local<Context> context, Class klass,
+                                                        Local<Object> tokens,
+                                                        std::vector<Local<Value>>& args,
+                                                        bool throwIfMissing) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  Local<v8::Array> names;
+  {
+    TryCatch tc(isolate);
+    if (!tokens->GetOwnPropertyNames(context).ToLocal(&names)) {
+      throw NativeScriptException(isolate, tc, "Cannot read initializer tokens");
+    }
+  }
+  std::vector<std::string> keys;
+  for (uint32_t i = 0; i < names->Length(); i++) {
+    Local<Value> name;
+    if (names->Get(context, i).ToLocal(&name)) {
+      keys.push_back(tns::ToString(isolate, name));
+    }
+  }
+
+  const InitializerTokenTable* table = GetInitializerTokenTable(isolate, klass);
+  std::vector<const InitializerTokenTable::Entry*> matches;
+  const InitializerTokenTable::Entry* sameOrder = nullptr;
+  if (table != nullptr) {
+    auto found = table->bySortedTokens.find(SortedTokensKey(keys));
+    if (found != table->bySortedTokens.end()) {
+      for (size_t index : found->second) {
+        const InitializerTokenTable::Entry* entry = &table->entries[index];
+        matches.push_back(entry);
+        if (sameOrder == nullptr && entry->tokens == keys) {
+          sameOrder = entry;
+        }
+      }
+    }
+  }
+
+  const InitializerTokenTable::Entry* match = nullptr;
+  if (matches.size() == 1) {
+    match = matches[0];
+  } else if (matches.size() > 1 && sameOrder != nullptr) {
+    match = sameOrder;
+  }
+
+  if (match == nullptr) {
+    if (!throwIfMissing) {
+      return nullptr;
+    }
+    std::stringstream ss;
+    if (matches.size() > 1) {
+      ss << "More than one initializer of " << class_getName(klass) << " takes "
+         << FormatTokens(keys) << ":";
+      for (const InitializerTokenTable::Entry* candidate : matches) {
+        ss << " " << candidate->meta->selectorAsString();
+      }
+      ss << ". List the keys in the order of the one to run.";
+    } else {
+      ss << "No initializer of " << class_getName(klass) << " takes " << FormatTokens(keys)
+         << ". Available:";
+      if (table != nullptr) {
+        for (size_t i = 0; i < table->entries.size(); i++) {
+          ss << (i > 0 ? ", " : " ") << FormatTokens(table->entries[i].tokens);
+        }
+      }
+    }
+    throw NativeScriptException(ss.str());
+  }
+
+  args.clear();
+  // A parameterless initializer still has a token (initWithEmpty -> { empty }), so the values
+  // passed are bounded by the parameters, not the tokens.
+  const MethodMeta* initializer = match->meta;
+  size_t paramsCount =
+      initializer->encodings()->count - 1 - (initializer->hasErrorOutParameter() ? 1 : 0);
+  const std::vector<std::string>& matchTokens = match->tokens;
+  TryCatch tc(isolate);
+  for (size_t i = 0; i < matchTokens.size() && i < paramsCount; i++) {
+    Local<Value> value;
+    if (!tokens->Get(context, tns::ToV8String(isolate, matchTokens[i])).ToLocal(&value)) {
+      throw NativeScriptException(isolate, tc, "Cannot read initializer tokens");
+    }
+    args.push_back(value);
+  }
+  if (initializer->hasErrorOutParameter()) {
+    // The NSError** an error-out initializer takes: never exposed as a token.
+    args.push_back(v8::Null(isolate));
+  }
+  return initializer;
 }
 
 }  // namespace tns

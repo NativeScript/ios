@@ -883,6 +883,8 @@ table below is the iOS set. The Android runtime exports none of them today
 | `handleof(instance)` | A `Pointer` to the native counterpart of a wrapper, struct, reference, block, function or ArrayBuffer view. |
 | `stringFromCString(pointer[, length])` | Decodes UTF-8 from a C string. |
 | `types` | Frozen object of the C primitive types: `void`, `bool`, `int8`, `uint8`, `int16`, `uint16`, `int32`, `uint32`, `int64`, `uint64`, `ulong`, `slong`, `float`, `double`. |
+| `NativeClass` | Marks a class that extends a native class, and passes it options. See [Native classes](#native-classes). |
+| `initializer` | `{ args, native }`: the symbols keying the runtime's entries in a native class's constructor options. See [Native classes](#native-classes). |
 
 ```js
 import { Reference, alloc, sizeof, types } from "ns:interop";
@@ -892,8 +894,127 @@ const slot = new Reference(types.int32, buffer);
 slot.value = 42;
 ```
 
+#### Native classes
+
+An ES class extending a native class (`class MyView extends UIView {}`) is
+registered with the native runtime on its first use: construction,
+allocation, a static call, or being handed to native code. Its constructor
+runs for every instance, including the ones native code creates, and takes
+one options object (NativeScript/rfcs#56):
+
+- `[initializer.args]` picks the native initializer by its tokens, e.g.
+  `{ frame }` for `initWithFrame:`. Without it, `new` runs the plain `init`.
+  When native code started the construction, the runtime sets it to the
+  tokens of the initializer it called (an empty object for `init`), and
+  options passed on without other tokens run that initializer. An object
+  native code created already initialized gets none and runs no initializer.
+- `[initializer.native]` is present when native code started the
+  construction. It holds a frozen object: `args`, the native call's
+  arguments, plus the platform's name for the call (on iOS `selector`, the
+  initializer's selector, `null` when the object reached JS already
+  initialized). The class's own options are absent then.
+
+```ts
+import { NativeClass, initializer, type Args } from "ns:interop";
+
+@NativeClass
+class Cell extends UITableViewCell {
+  owner?: Owner;
+  constructor(options: Args<{ owner: Owner }>) {
+    super(options);
+    if (!options[initializer.native]) {
+      this.owner = options.owner;
+    }
+  }
+}
+```
+
+`Args<T, I>` types that parameter: `T` is the class's own options and `I` the
+initializer tokens its callers may pass. Without `I` they may pass none, and
+the options still go on to the base constructor. A class whose callers choose
+the initializer, or that reads the tokens the runtime fills in when native
+code created the object, declares the base's: `Args<{ owner: Owner },
+UITableViewCell.Initializers>`. The `[initializer.native]` check narrows
+`Args` only under `strictNullChecks`; without it, check for one of the class's
+own keys (`"owner" in options`).
+
+Without `[initializer.args]`, `super(options)` throws when the string keys of
+`options` are exactly the tokens of one of the base's initializers (`{ frame }`
+on a `UIView` subclass), rather than run `init` with them ignored. A class
+whose own options would match passes `super` an object without them once
+`[initializer.native]` is ruled out: `const { frame, ...rest } = options;
+super(rest);`.
+
+While native code constructs an instance, the first construction of that class
+to reach `super()` without native code's options takes native code's instance,
+so a constructor that creates another instance of its own class does so after
+`super()`.
+
+Private fields and methods (`#name`) are not supported under the `"canary"`
+wrapper lifetime mode. There an instance's wrapper can be collected while
+native code keeps the object, and the next wrapper is a new JS object that
+receives the old one's JS properties (see [Plain canaries](#plain-canaries)).
+Private names cannot be carried over, so on the new wrapper they are missing
+and using them throws a `TypeError`. Keep such state in ordinary properties,
+or in a `WeakMap` keyed by the instance, which canary mode keys by the native
+object's lifetime (see [Weak collections in canary mode](#weak-collections-in-canary-mode)).
+
+`NativeClass` works as a standard or legacy (`experimentalDecorators`)
+decorator and as a plain call (`NativeClass(class extends NSObject {})`),
+bare or with options (`@NativeClass({ ... })`). Every native subclass must
+carry it, each level of a hierarchy included, so the class is known when it is
+defined: tooling (such as Android's static binding generator) finds native
+subclasses by it. The runtime still registers an undecorated subclass, and
+warns once naming it. Its typings reject a decorated class whose constructor
+cannot be called with the runtime's options object alone (a required second
+parameter, or, under `strictFunctionTypes`, a first one of another type),
+though not a class that declares no constructor and so keeps its base's. They also reject a class
+missing a member its platform options require, or implementing it with other
+types: on iOS, each method `ios.exposedMethods` declares, typed from its
+`returns` and `params`, as the values the bridge converts. An `interop.types`
+entry stands for its value type. A class or protocol stands for its instances
+or `null`, except that NSString objects reach JS as strings, NSNumber (but
+NSDecimalNumber) as numbers or booleans and NSDate as `Date`: a parameter of
+those classes takes the JS value, and an `NSObject` parameter any of them. An
+object return may also be a string where an NSString fits. Options typed as a
+union require the methods of every branch. Each platform's typings add the
+members they require to `NativeClassMembers<O>`.
+
+| option | description |
+|---|---|
+| `name` | The native class name: the Objective-C class name on iOS, the Java fully qualified class name on Android, where it takes over from `@JavaProxy`. Set it when native code looks the class up by name (storyboards, `NSClassFromString`, manifest entries) or when the build minifies class names. Without it the runtime derives a name from the JS class name. On iOS either name can be registered with a suffix: a name already taken gets a numeric one (`MyView1`), and a class defined in a worker gets the worker's (`MyView_2`). Lookup by the unsuffixed name does not find such a class. |
+| `eager` | Registers the class when it is defined rather than on first use, for classes native code only finds by name (storyboards, `NSClassFromString`). A class that extends no native class throws a `TypeError`. On iOS a worker ignores it: its class names are suffixed, so it registers on first use. |
+| `id` | Reserved for tooling; see below. |
+| `ios` | `{ protocols, exposedMethods }`: the protocols the class adopts, and methods to expose to Objective-C with explicit types. An exposed method's `params` gives at least one type per colon in its selector, and at most 255 types. iOS-only: other runtimes ignore the key. |
+
+Platform options go under their platform's key, so one decorator call can
+serve every platform; each runtime's typings declare its own key (Android's
+is `android: { interfaces }`). `protocols` or `exposedMethods` at the top level throw
+a `TypeError` naming the `ios` key.
+
+`ios.protocols` and `ios.exposedMethods` replace the `ObjCProtocols` and
+`ObjCExposedMethods` statics, which ES classes still read but which are
+deprecated. A class that declares one of them, in its body or through the legacy
+`@ObjCClass` and `@ObjCMethod` decorators, gets a warning when it registers.
+When it also sets the matching option, the option wins and the static is
+ignored. A subclass inherits what its ES bases declare either way. The statics
+are read when the class registers, so a class that reaches native code in a
+static block registers without the statics defined after that block; the
+options do not have this problem.
+
+`id` is a stable identity for the class's definition site, meant to be
+assigned by build tooling rather than written by hand, e.g.
+`"<module path>#<ClassName>"`: unique per definition and the same across
+rebuilds and reloads of the same source. The runtime checks that it is a
+string and does nothing else with it yet. It is reserved for letting the
+runtime recognize a class it already registered, across isolates and hot
+reloads, and reuse that native class instead of registering a new one. It is
+a hint: a runtime may ignore it, and a class without one keeps working.
+
 `types/ns-interop.d.ts` also declares the type-only names `Type<T>`,
-`StructType<T>`, `Unmanaged<T>` and `AdoptedPointer`, so declarations can
+`StructType<T>`, `Unmanaged<T>`, `AdoptedPointer`, `Args<T, I>`,
+`NativeInit`, `NativeBornOptions`, `NativeClassOptions`,
+`NativeClassMembers<O>` and `NativeClassInstance<O>`, so declarations can
 write `import type * as interop from "ns:interop"` and keep referring to
 `interop.Pointer` or `interop.Reference<T>`.
 
@@ -912,6 +1033,10 @@ four copies.
 | `bufferFromData(data)` | An `ArrayBuffer` over an `NSData`'s bytes, without copying; the buffer keeps the data alive. |
 | `types` | Frozen object of the Objective-C types: `id`, `class`, `selector`, `protocol`, `unichar`, `noop`. |
 
+`types/ns-interop-ios.d.ts` also adds the `ios` key to `ns:interop`'s
+`NativeClassOptions`, so a program sees only the platform options of the
+typings it includes.
+
 `types/ns-interop-ios.d.ts` types `bufferFromData`'s argument as the global
 `NSData` without requiring `@nativescript/types-ios`: it declares an empty
 global `interface NSData`, which merges into that package's class when it is
@@ -925,7 +1050,8 @@ kept so existing code keeps working:
 - Every member is the module's own object:
   `interop.Pointer === require("ns:interop").Pointer`,
   `interop.adopt === require("ns:interop/ios").adopt`,
-  `interop.escapeException === require("ns:runtime").escapeException`.
+  `interop.escapeException === require("ns:runtime").escapeException`,
+  `interop.initializer === require("ns:interop").initializer`.
 - `interop.types` is one object merging both modules' types, so each of its
   twenty members is the module's own type object
   (`interop.types.int32 === require("ns:interop").types.int32`,
@@ -933,6 +1059,8 @@ kept so existing code keeps working:
 - Unlike the modules it is **not frozen**, and neither is `interop.types`;
   it remains an ordinary, enumerable, writable property of the global.
 - It carries no member the modules lack.
+
+The global `NativeClass` is likewise `require("ns:interop").NativeClass`.
 
 New code should import from the modules.
 

@@ -4,6 +4,7 @@
 #include "Helpers.h"
 #include "Interop.h"
 #include "IsolateWrapper.h"
+#include "NativeScriptException.h"
 
 using namespace tns;
 using namespace v8;
@@ -102,7 +103,14 @@ using namespace v8;
         pendingThrow = ex;
       }
     } else if (!item->IsNullOrUndefined()) {
-      result = Interop::ToObject(context, item);
+      try {
+        result = Interop::ToObject(context, item);
+      } catch (NativeScriptException& ex) {
+        ex.ReThrowToV8(isolate);
+      }
+      if (tc.HasCaught()) {
+        pendingThrow = ArgConverter::HandleBoundaryException(context, tc);
+      }
     }
   }
   if (pendingThrow != nil) {

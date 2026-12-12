@@ -1,11 +1,18 @@
 #include "ClassBuilder.h"
 #include <Foundation/Foundation.h>
+#include <objc/message.h>
+#include <algorithm>
+#include <functional>
 #include <numeric>
+#include <optional>
+#include <set>
 #include <sstream>
 #include <unordered_set>
 #include "ArgConverter.h"
 #include "BuiltinLoader.h"
 #include "Caches.h"
+#include "ExternalMemory.h"
+#include "FFICall.h"
 #include "FastEnumerationAdapter.h"
 #include "Helpers.h"
 #include "Interop.h"
@@ -45,7 +52,675 @@ struct RetainTrackedClasses {
 void ThrowTypeError(Isolate* isolate, const std::string& message) {
   isolate->ThrowException(Exception::TypeError(tns::ToV8String(isolate, message)));
 }
+
+struct ESClassState {
+  // Classes registered from plain ES `class X extends Native {}` constructors.
+  robin_hood::unordered_set<Class> classes;
+  // The ES class each class wrapped so far belongs to (nil for none), so an object's first wrap
+  // costs one lookup. A negative entry stays valid: ES classes are always new classes, so no
+  // class seen before one was registered can ever descend from it.
+  robin_hood::unordered_map<Class, Class> esClassOf;
+  robin_hood::unordered_map<Class, Global<v8::Function>> constructors;
+  Global<Object> objectPrototype;
+  // Handles every construction would otherwise create again.
+  Global<Symbol> argsSymbol;
+  Global<Symbol> nativeSymbol;
+  Global<v8::String> selectorKey;
+  Global<v8::String> argsKey;
+  robin_hood::unordered_map<SEL, Global<v8::String>> selectorNames;
+  robin_hood::unordered_map<const MethodMeta*, std::vector<Global<v8::String>>> tokenKeys;
+  // Per ES class, the offset of kConstructedIvar in its instances, -1 for none.
+  robin_hood::unordered_map<Class, ptrdiff_t> constructedOffsets;
+};
+
+// Set once an instance's constructor has bound it. An ivar, not wrapper state: the native object
+// can outlive its JS object, and the next one must not run the constructor again.
+constexpr const char* kConstructedIvar = "__nsConstructed";
+
+uint8_t* ConstructedFlag(ESClassState* state, Class esClass, id object) {
+  auto offset = state->constructedOffsets.find(esClass);
+  if (offset == state->constructedOffsets.end()) {
+    Ivar ivar = class_getInstanceVariable(esClass, kConstructedIvar);
+    offset = state->constructedOffsets.emplace(esClass, ivar != nullptr ? ivar_getOffset(ivar) : -1)
+                 .first;
+  }
+  if (offset->second < 0) {
+    return nullptr;
+  }
+  return static_cast<uint8_t*>((__bridge void*)object) + offset->second;
+}
+
+Local<v8::String> CachedString(Isolate* isolate, Global<v8::String>& slot, const char* text) {
+  if (slot.IsEmpty()) {
+    slot.Reset(isolate, tns::ToV8String(isolate, text));
+  }
+  return slot.Get(isolate);
+}
+
+// API-registry symbols: shared by every context of an isolate, and unreachable through JS's
+// Symbol.for, so interop.initializer is the only way to obtain them.
+Local<Symbol> CachedApiSymbol(Isolate* isolate, Global<Symbol>* slot, const char* name) {
+  if (slot == nullptr) {
+    return Symbol::ForApi(isolate, tns::ToV8String(isolate, name));
+  }
+  if (slot->IsEmpty()) {
+    slot->Reset(isolate, Symbol::ForApi(isolate, tns::ToV8String(isolate, name)));
+  }
+  return slot->Get(isolate);
+}
+
+Local<Symbol> InitializerArgsSymbol(Isolate* isolate) {
+  ESClassState* state = Caches::StateFor<ESClassState>(isolate);
+  return CachedApiSymbol(isolate, state != nullptr ? &state->argsSymbol : nullptr,
+                         "interop.initializer.args");
+}
+
+Local<Symbol> InitializerNativeSymbol(Isolate* isolate) {
+  ESClassState* state = Caches::StateFor<ESClassState>(isolate);
+  return CachedApiSymbol(isolate, state != nullptr ? &state->nativeSymbol : nullptr,
+                         "interop.initializer.native");
+}
+
+struct InitializerHook {
+  InitializerHook(Isolate* isolate, const MethodMeta* meta, Class hookClass)
+      : isolateWrapper(isolate), meta(meta), hookClass(hookClass) {}
+  IsolateWrapper isolateWrapper;
+  const MethodMeta* meta;
+  // The class the hook is installed on. Its subclasses inherit the hook, so this, not the
+  // receiver's class, is what the original implementation is looked up above.
+  Class hookClass;
+};
+
+// A construction Objective-C started, waiting for the constructor's super(...) to claim it.
+struct NativeConstruction {
+  id self;
+  Class klass;
+  // Null when adopting an object an initializer without a hook already initialized.
+  const InitializerHook* hook;
+  ffi_cif* cif;
+  void** argValues;
+  Local<Object> info;
+  Local<Value> prefill;
+  bool consumed = false;
+  bool initRan = false;
+  id result = nil;
+  // The error super(...) threw because the initializer answered nil, which the hook answers
+  // with nil too, unreported.
+  Global<Value> nilError;
+};
+
+// An initializer and the constructor it triggers run synchronously on one thread, so neither
+// list is ever read from another thread.
+thread_local std::vector<id> objectsUnderInit;
+thread_local std::vector<NativeConstruction*> nativeConstructions;
+
+bool IsUnderInit(id object) {
+  return std::find(objectsUnderInit.begin(), objectsUnderInit.end(), object) !=
+         objectsUnderInit.end();
+}
+
+class UnderInitScope {
+ public:
+  explicit UnderInitScope(id object) { objectsUnderInit.push_back(object); }
+  ~UnderInitScope() { objectsUnderInit.pop_back(); }
+};
+
+class NativeConstructionScope {
+ public:
+  explicit NativeConstructionScope(NativeConstruction* construction) {
+    nativeConstructions.push_back(construction);
+  }
+  ~NativeConstructionScope() { nativeConstructions.pop_back(); }
+};
+
+// The ES class object belongs to: its own class, or the one a runtime-created dynamic subclass
+// (KVO's NSKVONotifying_*) was made from. Nothing else can subclass a class the runtime
+// registered, so the first one found walking up is it.
+Class FindESClass(Isolate* isolate, id object) {
+  ESClassState* state = Caches::StateFor<ESClassState>(isolate);
+  if (state == nullptr) {
+    return nil;
+  }
+  Class objectClass = object_getClass(object);
+  auto memo = state->esClassOf.find(objectClass);
+  if (memo != state->esClassOf.end()) {
+    return memo->second;
+  }
+
+  Class esClass = nil;
+  for (Class klass = objectClass; klass != nil; klass = class_getSuperclass(klass)) {
+    if (state->classes.count(klass) != 0) {
+      esClass = klass;
+      break;
+    }
+  }
+  state->esClassOf.emplace(objectClass, esClass);
+  return esClass;
+}
+
+void CallSuperInitializer(ffi_cif* cif, void* retValue, void** argValues, Class hookClass) {
+  SEL selector = *static_cast<SEL*>(argValues[1]);
+  IMP imp = class_getMethodImplementation(class_getSuperclass(hookClass), selector);
+  ffi_call(cif, FFI_FN(imp), retValue, argValues);
+}
+
+// The initializer's arguments as JS values, without the trailing NSError** an error-out
+// initializer takes: neither constructor tokens nor JS callers ever see it.
+std::vector<Local<Value>> NativeInitializerArgs(Local<Context> context, const MethodMeta* meta,
+                                                void** argValues) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  int count = meta->encodings()->count - 1;
+  if (meta->hasErrorOutParameter()) {
+    count--;
+  }
+  std::vector<Local<Value>> args;
+  const TypeEncoding* typeEncoding = meta->encodings()->first();
+  for (int i = 0; i < count; i++) {
+    typeEncoding = typeEncoding->next();
+    BaseCall call(static_cast<uint8_t*>(argValues[i + 2]));
+    Local<Value> value = Interop::GetResult(context, typeEncoding, &call, true);
+    args.push_back(value.IsEmpty() ? Local<Value>(v8::Undefined(isolate)) : value);
+  }
+  return args;
+}
+
+Local<Object> NewInitializerInfo(Local<Context> context, ESClassState* state, SEL selector,
+                                 std::vector<Local<Value>> args) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  Local<Value> selectorValue = v8::Null(isolate);
+  if (selector != nullptr) {
+    auto name = state->selectorNames.find(selector);
+    if (name == state->selectorNames.end()) {
+      name = state->selectorNames
+                 .emplace(selector, Global<v8::String>(
+                                        isolate, tns::ToV8String(isolate, sel_getName(selector))))
+                 .first;
+    }
+    selectorValue = name->second.Get(isolate);
+  }
+  Local<Object> info = Object::New(isolate);
+  bool success =
+      info->CreateDataProperty(context, CachedString(isolate, state->selectorKey, "selector"),
+                               selectorValue)
+          .FromMaybe(false) &&
+      info->CreateDataProperty(context, CachedString(isolate, state->argsKey, "args"),
+                               v8::Array::New(isolate, args.data(), args.size()))
+          .FromMaybe(false) &&
+      info->SetIntegrityLevel(context, IntegrityLevel::kFrozen).FromMaybe(false);
+  tns::Assert(success, isolate);
+  return info;
+}
+
+Local<Object> NewTokensObject(Local<Context> context, ESClassState* state, const MethodMeta* meta,
+                              const std::vector<Local<Value>>& args) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  auto keys = state->tokenKeys.find(meta);
+  if (keys == state->tokenKeys.end()) {
+    std::vector<Global<v8::String>> tokenKeys;
+    for (const std::string& token : ArgConverter::ConstructorTokens(meta)) {
+      tokenKeys.emplace_back(isolate, tns::ToV8String(isolate, token));
+    }
+    keys = state->tokenKeys.emplace(meta, std::move(tokenKeys)).first;
+  }
+  Local<Object> tokensObject = Object::New(isolate);
+  // Every token is a key, even a parameterless initializer's (initWithEmpty -> { empty }), so a
+  // copy of this object names the same initializer.
+  for (size_t i = 0; i < keys->second.size(); i++) {
+    Local<Value> value = i < args.size() ? args[i] : Local<Value>(v8::Undefined(isolate));
+    tns::Assert(tokensObject->CreateDataProperty(context, keys->second[i].Get(isolate), value)
+                    .FromMaybe(false),
+                isolate);
+  }
+  return tokensObject;
+}
+
+// The class an ES class's initializers end up in: the superclass of the first ES class above
+// its native (or legacy) base, which is where that class's hooks pass through to.
+Class InitializerSuperclass(ESClassState* state, Class klass) {
+  Class root = klass;
+  for (Class c = class_getSuperclass(klass); c != nil && state->classes.count(c) != 0;
+       c = class_getSuperclass(c)) {
+    root = c;
+  }
+  return class_getSuperclass(root);
+}
+
+// An object literal or a spread of one; a class instance passed straight to super(...) is the
+// positional form this contract replaces.
+bool IsOptionsObject(Isolate* isolate, ESClassState* state, Local<Value> value) {
+  // Native wrappers and struct objects are built from templates with an internal field.
+  if (!value->IsObject() || value->IsFunction() || value->IsArray() || value->IsProxy() ||
+      value.As<Object>()->InternalFieldCount() > 0) {
+    return false;
+  }
+  if (state->objectPrototype.IsEmpty()) {
+    state->objectPrototype.Reset(isolate, Object::New(isolate)->GetPrototype().As<Object>());
+  }
+  Local<Value> prototype = value.As<Object>()->GetPrototype();
+  return prototype->IsNull() || prototype->StrictEquals(state->objectPrototype.Get(isolate));
+}
+
+void InitializerHookCallback(ffi_cif* cif, void* retValue, void** argValues, void* userData) {
+  InitializerHook* hook = static_cast<InitializerHook*>(userData);
+  id self = *static_cast<const id*>(argValues[0]);
+  if (IsUnderInit(self)) {
+    CallSuperInitializer(cif, retValue, argValues, hook->hookClass);
+    return;
+  }
+
+  Isolate* isolate = hook->isolateWrapper.Isolate();
+  // Declared before all V8 scopes: an ObjC exception must never unwind through a live V8 scope.
+  NSException* __strong pendingThrow = nil;
+  id result = nil;
+  {
+    IsolatePin pin = hook->isolateWrapper.Pin();
+    if (!pin || !hook->isolateWrapper.IsValid()) {
+      CallSuperInitializer(cif, retValue, argValues, hook->hookClass);
+      return;
+    }
+    v8::Locker locker(isolate);
+    if (!hook->isolateWrapper.IsValid()) {
+      CallSuperInitializer(cif, retValue, argValues, hook->hookClass);
+      return;
+    }
+    Isolate::Scope isolate_scope(isolate);
+    HandleScope handle_scope(isolate);
+    std::shared_ptr<Caches> cache = Caches::Get(isolate);
+    Local<Context> context = cache->GetContext();
+    Context::Scope context_scope(context);
+
+    ESClassState* state = Caches::StateFor<ESClassState>(isolate);
+    Class klass = FindESClass(isolate, self);
+    if (state == nullptr || klass == nil) {
+      CallSuperInitializer(cif, retValue, argValues, hook->hookClass);
+      return;
+    }
+    auto ctorIt = state->constructors.find(klass);
+    if (ctorIt == state->constructors.end()) {
+      CallSuperInitializer(cif, retValue, argValues, hook->hookClass);
+      return;
+    }
+    Local<v8::Function> ctor = ctorIt->second.Get(isolate);
+
+    std::vector<Local<Value>> args = NativeInitializerArgs(context, hook->meta, argValues);
+    Local<Object> info = NewInitializerInfo(context, state, hook->meta->selector(), args);
+    // Frozen: super(...) forwards Objective-C's own arguments while this object is passed on
+    // unchanged, so an edit in place would be silently dropped. A replacement object is honored.
+    Local<Object> prefill = NewTokensObject(context, state, hook->meta, args);
+    tns::Assert(prefill->SetIntegrityLevel(context, IntegrityLevel::kFrozen).FromMaybe(false),
+                isolate);
+    Local<Object> options = Object::New(isolate);
+    tns::Assert(options->CreateDataProperty(context, InitializerNativeSymbol(isolate), info)
+                        .FromMaybe(false) &&
+                    options->CreateDataProperty(context, InitializerArgsSymbol(isolate), prefill)
+                        .FromMaybe(false),
+                isolate);
+
+    NativeConstruction construction{self, klass, hook, cif, argValues, info, prefill};
+    bool constructed = false;
+    {
+      TryCatch tc(isolate);
+      NativeConstructionScope scope(&construction);
+      Local<Value> optionsValue = options;
+      Local<Value> instance;
+      constructed = ctor->CallAsConstructor(context, 1, &optionsValue).ToLocal(&instance);
+      if (!constructed && tc.HasCaught() && !construction.nilError.IsEmpty() &&
+          tc.Exception()->StrictEquals(construction.nilError.Get(isolate))) {
+        tc.Reset();
+      } else if (!constructed) {
+        pendingThrow = ArgConverter::HandleBoundaryException(context, tc);
+      } else if (!construction.consumed) {
+        Local<Value> error = Exception::Error(tns::ToV8String(
+            isolate, std::string("The constructor of ") + class_getName(klass) +
+                         " finished without calling super(...), so " +
+                         sel_getName(hook->meta->selector()) +
+                         " never ran and the instance Objective-C allocated was discarded."));
+        NativeScriptException::ReportToJsHandlersAndLog(isolate, error,
+                                                        Exception::CreateMessage(isolate, error));
+      }
+    }
+
+    if (constructed && construction.consumed && construction.result != nil) {
+      result = construction.result;
+    } else if (construction.initRan) {
+      // The caller's reference; a JS instance bound to the object holds its own.
+      [construction.result release];
+    } else {
+      // Never initialized: give back the caller's allocation, as a failing initializer does.
+      [self release];
+    }
+  }  // all V8 scopes destruct here
+
+  if (pendingThrow != nil) {
+    @throw pendingThrow;
+  }
+  *static_cast<id*>(retValue) = result;
+}
+
 }  // namespace
+
+static std::vector<const MethodMeta*> HookableInitializers(Isolate* isolate, Class nativeBase);
+// Set by NativeClass on the class it decorates. A private symbol is an own property only, so a
+// decorated base does not mark its undecorated subclasses.
+static Local<v8::Private> NativeClassMark(Isolate* isolate) {
+  return v8::Private::ForApi(isolate, tns::ToV8String(isolate, "tns::NativeClassDecorated"));
+}
+
+// NativeClass({ ios: { protocols, exposedMethods } }) on the class it decorates. Private, so code
+// in the class body cannot set them.
+static Local<v8::Private> NativeClassProtocols(Isolate* isolate) {
+  return v8::Private::ForApi(isolate, tns::ToV8String(isolate, "tns::NativeClassProtocols"));
+}
+
+static Local<v8::Private> NativeClassExposedMethods(Isolate* isolate) {
+  return v8::Private::ForApi(isolate, tns::ToV8String(isolate, "tns::NativeClassExposedMethods"));
+}
+
+// NativeClass({ name }). Own only: a subclass does not register under its base's name.
+static Local<v8::Private> NativeClassName(Isolate* isolate) {
+  return v8::Private::ForApi(isolate, tns::ToV8String(isolate, "tns::NativeClassName"));
+}
+
+static void WarnToConsole(Local<Context> context, const std::string& message) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  TryCatch tc(isolate);
+  Local<Value> console;
+  Local<Value> warn;
+  if (context->Global()->Get(context, tns::ToV8String(isolate, "console")).ToLocal(&console) &&
+      console->IsObject() &&
+      console.As<Object>()->Get(context, tns::ToV8String(isolate, "warn")).ToLocal(&warn) &&
+      warn->IsFunction()) {
+    Local<Value> argv[] = {tns::ToV8String(isolate, message)};
+    if (!warn.As<v8::Function>()->Call(context, console, 1, argv).IsEmpty()) {
+      return;
+    }
+  }
+  Log(@"%s", message.c_str());
+}
+
+static std::string ClassNameForMessage(Isolate* isolate, Local<v8::Function> ctorFunc) {
+  std::string name = tns::ToString(isolate, ctorFunc->GetName());
+  return name.empty() ? "<anonymous>" : name;
+}
+
+// Every native ES subclass must be decorated with NativeClass, so tooling can find it and the
+// runtime knows it at definition time. An undecorated one still registers, with a warning.
+static void WarnIfNotDecorated(Local<Context> context, Local<v8::Function> ctorFunc,
+                               std::vector<std::string>& warnings) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  bool decorated = false;
+  if (ctorFunc->HasPrivate(context, NativeClassMark(isolate)).To(&decorated) && decorated) {
+    return;
+  }
+  warnings.push_back("NativeClass: class \"" + ClassNameForMessage(isolate, ctorFunc) +
+                     "\" extends a native class but is not decorated with NativeClass. "
+                     "Every native subclass must be: add @NativeClass, imported from "
+                     "\"ns:interop\", to its declaration.");
+}
+
+// Set on a constructor while EnsureExtendedClass registers it. Registration runs JS (static
+// getters, accessors on the prototype), and a use of the class from there would otherwise
+// register a second, suffixed class for the same constructor.
+class RegistrationInProgress {
+ public:
+  RegistrationInProgress(Local<Context> context, Local<v8::Function> ctorFunc)
+      : context_(context), ctorFunc_(ctorFunc), key_(Key(v8::Isolate::GetCurrent())) {
+    Isolate* isolate = v8::Isolate::GetCurrent();
+    bool registering = false;
+    if (ctorFunc->HasPrivate(context, key_).To(&registering) && registering) {
+      std::string message = "NativeClass: class \"" + ClassNameForMessage(isolate, ctorFunc) +
+                            "\" was used by code that runs while it is being registered (a "
+                            "static getter, or an accessor on its prototype).";
+      throw NativeScriptException(isolate, Exception::TypeError(tns::ToV8String(isolate, message)),
+                                  message);
+    }
+    ctorFunc->SetPrivate(context, key_, v8::True(isolate)).FromMaybe(false);
+  }
+  ~RegistrationInProgress() { ctorFunc_->DeletePrivate(context_, key_).FromMaybe(false); }
+  RegistrationInProgress(const RegistrationInProgress&) = delete;
+  RegistrationInProgress& operator=(const RegistrationInProgress&) = delete;
+
+ private:
+  static Local<v8::Private> Key(Isolate* isolate) {
+    return v8::Private::ForApi(isolate, tns::ToV8String(isolate, "tns::NativeClassRegistering"));
+  }
+  Local<Context> context_;
+  Local<v8::Function> ctorFunc_;
+  Local<v8::Private> key_;
+};
+
+static NativeScriptException TypeErrorException(Isolate* isolate, const std::string& message) {
+  return NativeScriptException(isolate, Exception::TypeError(tns::ToV8String(isolate, message)),
+                               message);
+}
+
+// The types GetTypeEncodingType accepts: an interop.types type, a class, a protocol, a native
+// object or a pointer type.
+static bool TryGetTypeEncodingType(Isolate* isolate, Local<Value> value,
+                                   BinaryTypeEncodingType* type) {
+  BaseDataWrapper* wrapper = tns::GetValue(isolate, value);
+  if (wrapper == nullptr) {
+    return false;
+  }
+  switch (wrapper->Type()) {
+    case WrapperType::ObjCClass:
+    case WrapperType::ObjCProtocol:
+    case WrapperType::ObjCObject:
+      *type = BinaryTypeEncodingType::IdEncoding;
+      return true;
+    case WrapperType::Primitive:
+      *type = static_cast<PrimitiveDataWrapper*>(wrapper)->TypeEncoding()->type;
+      return true;
+    case WrapperType::PointerType:
+      *type = BinaryTypeEncodingType::PointerEncoding;
+      return true;
+    default:
+      return false;
+  }
+}
+
+static std::string DescribeForMessage(Isolate* isolate, Local<Value> value) {
+  if (value->IsFunction()) {
+    std::string name = tns::ToString(isolate, value.As<v8::Function>()->GetName());
+    return name.empty() ? "an anonymous function" : name;
+  }
+  if (value->IsNullOrUndefined()) {
+    return value->IsNull() ? "null" : "undefined";
+  }
+  return std::string("a value of type ") + tns::ToString(isolate, value->TypeOf(isolate)).c_str();
+}
+
+// What ExposeDynamicMethods would otherwise reject with an abort, as a TypeError naming the class
+// and the entry, before anything is registered with the Objective-C runtime. Reads run JS (getters
+// on the entries), so the caller holds a TryCatch and `false` means one of them threw. Each entry
+// of `exposedMethods`, a map the caller built, is replaced with a plain copy of what was validated,
+// so installing it runs no JS.
+static bool ValidateIosClassOptions(Local<Context> context, const std::string& className,
+                                    Local<Object> exposedMethods, Local<v8::Array> protocols) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  for (uint32_t i = 0; i < protocols->Length(); i++) {
+    Local<Value> element;
+    if (!protocols->Get(context, i).ToLocal(&element)) {
+      return false;
+    }
+    BaseDataWrapper* wrapper = element->IsFunction() ? tns::GetValue(isolate, element) : nullptr;
+    if (wrapper == nullptr || wrapper->Type() != WrapperType::ObjCProtocol) {
+      throw TypeErrorException(isolate, "NativeClass: class \"" + className + "\" lists " +
+                                            DescribeForMessage(isolate, element) +
+                                            " among its protocols, which is not an "
+                                            "Objective-C protocol.");
+    }
+  }
+
+  Local<v8::Array> names;
+  if (!exposedMethods->GetOwnPropertyNames(context).ToLocal(&names)) {
+    return false;
+  }
+  Local<v8::String> returnsKey = tns::ToV8String(isolate, "returns");
+  Local<v8::String> paramsKey = tns::ToV8String(isolate, "params");
+  const char* typeExpected = ": expected an interop.types type, a class or a protocol.";
+  for (uint32_t i = 0; i < names->Length(); i++) {
+    Local<Value> name;
+    Local<Value> entry;
+    if (!names->Get(context, i).ToLocal(&name) ||
+        !exposedMethods->Get(context, name).ToLocal(&entry)) {
+      return false;
+    }
+    std::string method = "NativeClass: exposed method \"" + tns::ToString(isolate, name) +
+                         "\" of class \"" + className + "\"";
+    if (!entry->IsObject()) {
+      throw TypeErrorException(isolate, method + " must be an object { returns, params }.");
+    }
+    Local<Value> returns;
+    Local<Value> params;
+    if (!entry.As<Object>()->Get(context, returnsKey).ToLocal(&returns) ||
+        !entry.As<Object>()->Get(context, paramsKey).ToLocal(&params)) {
+      return false;
+    }
+    BinaryTypeEncodingType type;
+    if (!TryGetTypeEncodingType(isolate, returns, &type)) {
+      throw TypeErrorException(isolate, method + " has an invalid `returns`" + typeExpected);
+    }
+    if (!params->IsNullOrUndefined() && !params->IsArray()) {
+      throw TypeErrorException(isolate, method + " has an invalid `params`: expected an array.");
+    }
+    // More params than colons is allowed: target-action selectors such as "tap" take the sender.
+    std::string selector = tns::ToString(isolate, name);
+    size_t colons = std::count(selector.begin(), selector.end(), ':');
+    uint32_t paramCount = params->IsArray() ? params.As<v8::Array>()->Length() : 0;
+    if (paramCount < colons) {
+      throw TypeErrorException(isolate,
+                               method + " lists " + std::to_string(paramCount) +
+                                   " `params` for a selector with " + std::to_string(colons) +
+                                   (colons == 1 ? " colon" : " colons") + ": give one per colon.");
+    }
+    // The installed callback counts its arguments in a uint8_t.
+    if (paramCount > UINT8_MAX) {
+      throw TypeErrorException(isolate, method + " lists " + std::to_string(paramCount) +
+                                            " `params`; at most " + std::to_string(UINT8_MAX) +
+                                            " are supported.");
+    }
+    Local<v8::Array> resolvedParams = v8::Array::New(isolate, paramCount);
+    for (uint32_t p = 0; p < paramCount; p++) {
+      Local<Value> param;
+      if (!params.As<v8::Array>()->Get(context, p).ToLocal(&param)) {
+        return false;
+      }
+      if (!TryGetTypeEncodingType(isolate, param, &type)) {
+        throw TypeErrorException(
+            isolate, method + " has an invalid `params[" + std::to_string(p) + "]`" + typeExpected);
+      }
+      if (type == BinaryTypeEncodingType::VoidEncoding) {
+        throw TypeErrorException(isolate, method + " has `void` as `params[" + std::to_string(p) +
+                                              "]`, which only a return type can be.");
+      }
+      resolvedParams->CreateDataProperty(context, p, param).FromMaybe(false);
+    }
+    if (name->IsName()) {
+      Local<Object> resolved = Object::New(isolate);
+      resolved->CreateDataProperty(context, returnsKey, returns).FromMaybe(false);
+      resolved->CreateDataProperty(context, paramsKey, resolvedParams).FromMaybe(false);
+      exposedMethods->CreateDataProperty(context, name.As<v8::Name>(), resolved).FromMaybe(false);
+    }
+  }
+  return true;
+}
+
+struct IosClassOption {
+  Local<v8::Private> key;   // where NativeClass stores the option
+  const char* staticName;   // the deprecated static carrying the same value
+  const char* optionName;   // its key under NativeClass({ ios })
+  const char* description;  // what it declares, for the warnings
+  const char* example;      // the option's shape, for the warnings
+};
+
+// A class option gathered from this class and every class it extends, base first so a subclass's
+// entries win. Each level contributes its NativeClass option or, without one, its own static: a
+// subclass overriding a method declared by a base still finds its signature. The static is
+// deprecated; the class being registered is warned about its own. Reads run JS (static getters),
+// so the caller holds a TryCatch and an empty result means one of them threw.
+static MaybeLocal<Object> CollectIosClassOption(Local<Context> context,
+                                                Local<v8::Function> ctorFunc,
+                                                const IosClassOption& option, bool isArray,
+                                                std::vector<std::string>& warnings) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  Local<v8::String> staticName = tns::ToV8String(isolate, option.staticName);
+
+  std::vector<Local<Object>> levels;
+  for (Local<Value> current = ctorFunc; current->IsFunction();
+       current = current.As<Object>()->GetPrototype()) {
+    levels.push_back(current.As<Object>());
+  }
+
+  Local<Object> result = isArray ? Local<Object>(v8::Array::New(isolate)) : Object::New(isolate);
+  uint32_t length = 0;
+  for (auto it = levels.rbegin(); it != levels.rend(); ++it) {
+    Local<Object> level = *it;
+    bool hasOption = level->HasPrivate(context, option.key).FromMaybe(false);
+    bool hasStatic = false;
+    if (!level->HasOwnProperty(context, staticName).To(&hasStatic)) {
+      return MaybeLocal<Object>();
+    }
+
+    if (level == ctorFunc && hasStatic) {
+      std::string name = ClassNameForMessage(isolate, ctorFunc);
+      std::string ios = std::string("NativeClass({ ios: { ") + option.optionName;
+      warnings.push_back(hasOption ? "NativeClass: class \"" + name + "\" has a static " +
+                                         option.staticName + ", which is ignored because " + ios +
+                                         " } }) sets its " + option.description + ". Remove it."
+                                   : "NativeClass: class \"" + name + "\" declares its " +
+                                         option.description + " as a static " + option.staticName +
+                                         ", which is deprecated. Pass " + "them as " + ios + ": " +
+                                         option.example + " } }) instead.");
+    }
+
+    Local<Value> value;
+    if (hasOption) {
+      if (!level->GetPrivate(context, option.key).ToLocal(&value)) {
+        return MaybeLocal<Object>();
+      }
+    } else if (!hasStatic) {
+      continue;
+    } else if (!level->Get(context, staticName).ToLocal(&value)) {
+      return MaybeLocal<Object>();
+    }
+
+    // Defined, not assigned: a "__proto__" entry stays an own key of the result.
+    if (isArray) {
+      if (!value->IsArray()) {
+        continue;
+      }
+      Local<v8::Array> entries = value.As<v8::Array>();
+      for (uint32_t i = 0; i < entries->Length(); i++) {
+        Local<Value> entry;
+        if (!entries->Get(context, i).ToLocal(&entry)) {
+          return MaybeLocal<Object>();
+        }
+        result->CreateDataProperty(context, length++, entry).FromMaybe(false);
+      }
+    } else if (value->IsObject()) {
+      Local<v8::Array> names;
+      if (!value.As<Object>()->GetOwnPropertyNames(context).ToLocal(&names)) {
+        return MaybeLocal<Object>();
+      }
+      for (uint32_t i = 0; i < names->Length(); i++) {
+        Local<Value> name;
+        Local<v8::String> key;
+        Local<Value> entry;
+        if (!names->Get(context, i).ToLocal(&name) || !name->ToString(context).ToLocal(&key) ||
+            !value.As<Object>()->Get(context, key).ToLocal(&entry)) {
+          return MaybeLocal<Object>();
+        }
+        result->CreateDataProperty(context, key, entry).FromMaybe(false);
+      }
+    }
+  }
+  return result;
+}
+
+static void ThrowIfOverridesInitializer(Local<Context> context, Class nativeBase,
+                                        Local<Object> implementationObject,
+                                        const std::string& className);
 
 Local<FunctionTemplate> ClassBuilder::GetExtendFunction(Isolate* isolate,
                                                         const InterfaceMeta* interfaceMeta) {
@@ -215,9 +890,11 @@ void ClassBuilder::ExtendedClassConstructorCallback(const FunctionCallbackInfo<V
   try {
     CacheItem* item = static_cast<CacheItem*>(
         info.Data().As<External>()->Value(v8::kExternalPointerTypeTagDefault));
-    Class klass = item->data_;
+    bool esDerived = false;
+    Class klass =
+        ClassBuilder::ResolveConstructedClass(context, info.NewTarget(), item->data_, &esDerived);
 
-    ArgConverter::ConstructObject(context, info, klass, nullptr, CanaryKind::kExtended);
+    ArgConverter::ConstructObject(context, info, klass, nullptr, CanaryKind::kExtended, esDerived);
   } catch (NativeScriptException& ex) {
     ex.ReThrowToV8(isolate);
   }
@@ -360,114 +1037,7 @@ void ClassBuilder::RegisterNativeTypeScriptExtendsFunction(Local<Context> contex
         class_addMethod(object_getClass(extendedClass), @selector(initialize), newInitialize,
                         "v@:");
 
-        // The rooted lifetime mode reads native ownership from retain counts
-        // when a major collection starts, so it needs no swizzle.
-        if (GetWrapperLifetimeMode() == WrapperLifetimeMode::kResurrecting) {
-          /// We swizzle the retain and release methods for the following reason:
-          /// When we instantiate a native class via a JavaScript call we add it to the object
-          /// instances map thus incrementing the retainCount by 1. Then, when the native object is
-          /// referenced somewhere else its count will become more than 1. Since we want to keep the
-          /// corresponding JavaScript object alive even if it is not used anywhere, we call
-          /// GcProtect on it. Whenever the native object is released so that its retainCount is 1
-          /// (the object instances map), we unprotect the corresponding JavaScript object in order
-          /// to make both of them destroyable/GC-able. When the JavaScript object is GC-ed we
-          /// release the native counterpart as well.
-          id (*retain)(id, SEL) =
-              (id (*)(id, SEL))FindNotOverridenMethod(extendedClass, @selector(retain));
-          IMP newRetain = imp_implementationWithBlock(^id(id self) {
-            if (!isolateWrapper.IsValid()) {
-              return retain(self, @selector(retain));
-            }
-            if ([self retainCount] == 1) {
-              auto runtime = Runtime::GetRuntime(isolate);
-              void* weakSelf = (__bridge void*)self;
-              auto gcProtect = [isolateWrapper, weakSelf, isolate]() {
-                auto innerCache = isolateWrapper.GetCache();
-                auto it = innerCache->Instances.find((id)weakSelf);
-                if (it != innerCache->Instances.end()) {
-                  v8::Locker locker(isolate);
-                  Isolate::Scope isolate_scope(isolate);
-                  HandleScope handle_scope(isolate);
-                  Local<Value> value = it->second->Get(isolate);
-                  BaseDataWrapper* wrapper = tns::GetValue(isolate, value);
-                  if (wrapper != nullptr && wrapper->Type() == WrapperType::ObjCObject) {
-                    ObjCDataWrapper* objcWrapper = static_cast<ObjCDataWrapper*>(wrapper);
-                    if (objcWrapper->OwnershipState() != nullptr) {
-                      ObjectManager::ReconcileOwnership(isolate, objcWrapper);
-                    } else {
-                      objcWrapper->GcProtect();
-                    }
-                  }
-                }
-              };
-              // After the retain: reconciling reads the new retain count.
-              id result = retain(self, @selector(retain));
-              if (!runtime->IsOnRuntimeThread()) {
-                // bare entry: the closure does its own Locker ceremony, exactly
-                // like the performed block it replaces
-                runtime->GetEventLoop()->PostInternalBare(gcProtect);
-              } else {
-                gcProtect();
-              }
-              return result;
-            }
-
-            return retain(self, @selector(retain));
-          });
-          class_addMethod(extendedClass, @selector(retain), newRetain, "@@:");
-
-          void (*release)(id, SEL) =
-              (void (*)(id, SEL))FindNotOverridenMethod(extendedClass, @selector(release));
-          IMP newRelease = imp_implementationWithBlock(^(id self) {
-            if (!isolateWrapper.IsValid()) {
-              release(self, @selector(release));
-              return;
-            }
-
-            if ([self retainCount] == 2) {
-              void* weakSelf = (__bridge void*)self;
-              auto gcUnprotect = [isolateWrapper, weakSelf, isolate]() {
-                auto innerCache = isolateWrapper.GetCache();
-                auto it = innerCache->Instances.find((id)weakSelf);
-                if (it != innerCache->Instances.end()) {
-                  v8::Locker locker(isolate);
-                  Isolate::Scope isolate_scope(isolate);
-                  HandleScope handle_scope(isolate);
-                  if (it->second != nullptr) {
-                    Local<Value> value = it->second->Get(isolate);
-                    BaseDataWrapper* wrapper = tns::GetValue(isolate, value);
-                    if (wrapper != nullptr && wrapper->Type() == WrapperType::ObjCObject) {
-                      ObjCDataWrapper* objcWrapper = static_cast<ObjCDataWrapper*>(wrapper);
-                      if (objcWrapper->OwnershipState() != nullptr) {
-                        ObjectManager::ReconcileOwnership(isolate, objcWrapper);
-                      } else {
-                        objcWrapper->GcUnprotect();
-                      }
-                    }
-                  }
-                }
-              };
-              auto runtime = Runtime::GetRuntime(isolate);
-              // After the release: reconciling reads the new retain count, and
-              // the Instances entry still holds the object.
-              release(self, @selector(release));
-              if (!runtime->IsOnRuntimeThread()) {
-                // bare entry: the closure does its own Locker ceremony, exactly
-                // like the performed block it replaces
-                runtime->GetEventLoop()->PostInternalBare(gcUnprotect);
-              } else {
-                gcUnprotect();
-              }
-              return;
-            }
-
-            release(self, @selector(release));
-          });
-          class_addMethod(extendedClass, @selector(release), newRelease, "v@:");
-          if (auto* tracked = Caches::StateFor<RetainTrackedClasses>(isolate)) {
-            tracked->classes.insert((__bridge void*)extendedClass);
-          }
-        }
+        ClassBuilder::SwizzleRetainRelease(isolate, extendedClass);
 
         info.GetReturnValue().SetUndefined();
       }).ToLocalChecked();
@@ -477,6 +1047,751 @@ void ClassBuilder::RegisterNativeTypeScriptExtendsFunction(Local<Context> contex
       global->DefineOwnProperty(context, tns::ToV8String(isolate, "__extends"), extendsFunc, flags)
           .FromMaybe(false);
   tns::Assert(success, isolate);
+}
+
+// Brings the wrapper of `self` in sync with its retain count: reconciles a wrapper whose
+// ownership ObjectManager tracks, else protects or unprotects it, as `protect` says or, without
+// it, as the current count says. The caller holds the isolate's lock and is inside it.
+static void SyncGcProtection(Isolate* isolate, Caches* cache, id self,
+                             std::optional<bool> protect) {
+  auto it = cache->Instances.find(self);
+  if (it == cache->Instances.end() || it->second == nullptr) {
+    return;
+  }
+  HandleScope handle_scope(isolate);
+  BaseDataWrapper* wrapper = tns::GetValue(isolate, it->second->Get(isolate));
+  if (wrapper == nullptr || wrapper->Type() != WrapperType::ObjCObject) {
+    return;
+  }
+  ObjCDataWrapper* objcWrapper = static_cast<ObjCDataWrapper*>(wrapper);
+  if (objcWrapper->OwnershipState() != nullptr) {
+    ObjectManager::ReconcileOwnership(isolate, objcWrapper);
+  } else if (protect.value_or([self retainCount] > 1)) {
+    objcWrapper->GcProtect();
+  } else {
+    objcWrapper->GcUnprotect();
+  }
+}
+
+// Syncs the GC protection of self's JS object directly when this thread is already inside its
+// isolate and holds the lock, as for native code called from JS. That skips the liveness check,
+// the Locker, the isolate scope and the thread check the general path needs. Returns false when
+// this thread is not inside the isolate, so the caller takes that path.
+static bool SyncGcProtectionInIsolate(const IsolateWrapper& isolateWrapper, Isolate* isolate,
+                                      id self, bool protect) {
+  if (Isolate::TryGetCurrent() != isolate || !v8::Locker::IsLocked(isolate) ||
+      !isolateWrapper.BelongsTo(isolate)) {
+    return false;
+  }
+  void* raw = isolate->GetData(tns::Constants::CACHES_ISOLATE_SLOT);
+  if (raw == nullptr) {
+    return true;
+  }
+  Caches* cache = reinterpret_cast<std::shared_ptr<Caches>*>(raw)->get();
+  if (!cache->IsTearingDown()) {
+    SyncGcProtection(isolate, cache, self, protect);
+  }
+  return true;
+}
+
+// The general path, for a thread outside the isolate. On the isolate's runtime thread it syncs
+// inline; elsewhere it posts to the runtime's loop, which by the time the task runs may have seen
+// other retains and releases, so the task follows the count then. Off the runtime thread it reads
+// nothing of the isolate or the runtime, either of which a teardown may be freeing: a loop that
+// shut down drops the post.
+static void SyncGcProtectionOutsideIsolate(const IsolateWrapper& isolateWrapper, Isolate* isolate,
+                                           const std::weak_ptr<EventLoop>& weakLoop, id self) {
+  void* weakSelf = (__bridge void*)self;
+  auto sync = [isolateWrapper, weakSelf, isolate]() {
+    v8::Locker locker(isolate);
+    if (!isolateWrapper.IsValid()) {
+      return;
+    }
+    Isolate::Scope isolate_scope(isolate);
+    SyncGcProtection(isolate, isolateWrapper.GetCache().get(), (id)weakSelf, std::nullopt);
+  };
+  Runtime* current = Runtime::GetCurrentRuntime();
+  if (current != nullptr && current->GetIsolate() == isolate && isolateWrapper.BelongsTo(isolate)) {
+    sync();
+  } else if (std::shared_ptr<EventLoop> loop = weakLoop.lock()) {
+    // bare entry: the closure does its own Locker ceremony
+    loop->PostInternalBare(sync);
+  }
+}
+
+void ClassBuilder::SwizzleRetainRelease(Isolate* isolate, Class extendedClass) {
+  // The rooted and canary lifetime modes read native ownership from retain
+  // counts when a major collection starts, so they need no swizzle.
+  if (GetWrapperLifetimeMode() != WrapperLifetimeMode::kResurrecting) {
+    return;
+  }
+  IsolateWrapper isolateWrapper(isolate);
+  Runtime* runtime = Runtime::GetRuntime(isolate);
+  std::weak_ptr<EventLoop> weakLoop =
+      runtime != nullptr ? runtime->GetEventLoop() : std::shared_ptr<EventLoop>();
+
+  /// We swizzle the retain and release methods for the following reason:
+  /// When we instantiate a native class via a JavaScript call we add it to the object
+  /// instances map thus incrementing the retainCount by 1. Then, when the native object is
+  /// referenced somewhere else its count will become more than 1. Since we want to keep the
+  /// corresponding JavaScript object alive even if it is not used anywhere, we call GcProtect
+  /// on it. Whenever the native object is released so that its retainCount is 1 (the object
+  /// instances map), we unprotect the corresponding JavaScript object in order to make both
+  /// of them destroyable/GC-able. When the JavaScript object is GC-ed we release the native
+  /// counterpart as well.
+  id (*retain)(id, SEL) = (id (*)(id, SEL))FindNotOverridenMethod(extendedClass, @selector(retain));
+  IMP newRetain = imp_implementationWithBlock(^id(id self) {
+    // Only the 1 -> 2 transition changes anything, so other counts skip the isolate checks.
+    if ([self retainCount] != 1) {
+      return retain(self, @selector(retain));
+    }
+    // After the retain: reconciling reads the new retain count.
+    id result = retain(self, @selector(retain));
+    if (!SyncGcProtectionInIsolate(isolateWrapper, isolate, self, true)) {
+      SyncGcProtectionOutsideIsolate(isolateWrapper, isolate, weakLoop, self);
+    }
+    return result;
+  });
+  class_addMethod(extendedClass, @selector(retain), newRetain, "@@:");
+
+  void (*release)(id, SEL) =
+      (void (*)(id, SEL))FindNotOverridenMethod(extendedClass, @selector(release));
+  IMP newRelease = imp_implementationWithBlock(^(id self) {
+    // Only the 2 -> 1 transition changes anything, so other counts skip the isolate checks.
+    if ([self retainCount] != 2) {
+      release(self, @selector(release));
+      return;
+    }
+    // After the release: reconciling reads the new retain count, and the
+    // Instances entry still holds the object.
+    release(self, @selector(release));
+    if (!SyncGcProtectionInIsolate(isolateWrapper, isolate, self, false)) {
+      SyncGcProtectionOutsideIsolate(isolateWrapper, isolate, weakLoop, self);
+    }
+  });
+  class_addMethod(extendedClass, @selector(release), newRelease, "v@:");
+  if (auto* tracked = Caches::StateFor<RetainTrackedClasses>(isolate)) {
+    tracked->classes.insert((__bridge void*)extendedClass);
+  }
+}
+
+void ClassBuilder::RegisterNativeClassFunction(Local<Context> context, Local<Object> binding) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  Local<v8::Function> registerFunc =
+      v8::Function::New(context, [](const FunctionCallbackInfo<Value>& info) {
+        Isolate* isolate = info.GetIsolate();
+        Local<Context> context = isolate->GetCurrentContext();
+
+        if (info.Length() < 1 || !info[0]->IsFunction()) {
+          info.GetReturnValue().Set(false);
+          return;
+        }
+
+        // Eager registration exists so the class answers to its source name
+        // (storyboards, NSClassFromString, UIApplicationMain). A worker's
+        // classes are isolate-suffixed, so there is no name to claim and the
+        // request is dropped; the class still registers lazily on first use.
+        if (Runtime::IsWorker()) {
+          info.GetReturnValue().Set(false);
+          return;
+        }
+
+        try {
+          Local<v8::Function> ctorFunc = info[0].As<v8::Function>();
+          Class klass = ClassBuilder::EnsureExtendedClass(context, ctorFunc);
+          if (klass == nil) {
+            throw TypeErrorException(isolate, "NativeClass: class \"" +
+                                                  ClassNameForMessage(isolate, ctorFunc) +
+                                                  "\" does not extend an Objective-C class.");
+          }
+          info.GetReturnValue().Set(true);
+        } catch (NativeScriptException& ex) {
+          ex.ReThrowToV8(isolate);
+        }
+      }).ToLocalChecked();
+
+  Local<v8::Function> markFunc =
+      v8::Function::New(context, [](const FunctionCallbackInfo<Value>& info) {
+        Isolate* isolate = info.GetIsolate();
+        if (info.Length() < 1 || !info[0]->IsFunction()) {
+          return;
+        }
+        Local<Context> context = isolate->GetCurrentContext();
+        Local<v8::Function> target = info[0].As<v8::Function>();
+        target->SetPrivate(context, NativeClassMark(isolate), v8::True(isolate)).FromMaybe(false);
+        if (info.Length() > 1 && info[1]->IsArray()) {
+          target->SetPrivate(context, NativeClassProtocols(isolate), info[1]).FromMaybe(false);
+        }
+        if (info.Length() > 2 && info[2]->IsObject()) {
+          target->SetPrivate(context, NativeClassExposedMethods(isolate), info[2]).FromMaybe(false);
+        }
+        if (info.Length() > 3 && info[3]->IsString()) {
+          target->SetPrivate(context, NativeClassName(isolate), info[3]).FromMaybe(false);
+        }
+      }).ToLocalChecked();
+
+  bool success =
+      binding->Set(context, tns::ToV8String(isolate, "registerNativeClass"), registerFunc)
+          .FromMaybe(false) &&
+      binding->Set(context, tns::ToV8String(isolate, "markNativeClass"), markFunc).FromMaybe(false);
+  tns::Assert(success, isolate);
+}
+
+Class ClassBuilder::EnsureExtendedClass(Local<Context> context, Local<v8::Function> ctorFunc) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
+
+  // Already registered (or a native/extended constructor that carries a class wrapper)
+  BaseDataWrapper* existingWrapper = tns::GetValue(isolate, ctorFunc);
+  if (existingWrapper != nullptr) {
+    if (existingWrapper->Type() == WrapperType::ObjCClass) {
+      return static_cast<ObjCClassWrapper*>(existingWrapper)->Klass();
+    }
+    return nil;
+  }
+
+  Local<Value> parentValue = ctorFunc->GetPrototype();
+  if (parentValue.IsEmpty() || !parentValue->IsFunction()) {
+    return nil;
+  }
+
+  // The parent is native, legacy `.extend()`-created, already registered, or an
+  // ES class that is registered here first so it can be this class's superclass.
+  Class baseClass = ClassBuilder::EnsureExtendedClass(context, parentValue.As<v8::Function>());
+  if (baseClass == nil) {
+    return nil;
+  }
+  // The parent's registration runs JS (its warnings' console.warn), which may have registered
+  // this class.
+  existingWrapper = tns::GetValue(isolate, ctorFunc);
+  if (existingWrapper != nullptr) {
+    return existingWrapper->Type() == WrapperType::ObjCClass
+               ? static_cast<ObjCClassWrapper*>(existingWrapper)->Klass()
+               : nil;
+  }
+
+  auto cache = Caches::Get(isolate);
+  auto isolateId = cache->getGateId();
+
+  std::string baseClassName = class_getName(baseClass);
+
+  BaseDataWrapper* parentWrapper = tns::GetValue(isolate, parentValue);
+  bool parentIsESClass = parentWrapper != nullptr &&
+                         parentWrapper->Type() == WrapperType::ObjCClass &&
+                         static_cast<ObjCClassWrapper*>(parentWrapper)->ESDerivedClass();
+
+  RegistrationInProgress registering(context, ctorFunc);
+  std::string nameForMessage = ClassNameForMessage(isolate, ctorFunc);
+
+  // Everything that runs JS or can fail happens before the class pair is registered, so a
+  // failure leaves no Objective-C class behind.
+  std::vector<std::string> warnings;
+  Local<Object> implementationObject;
+  std::string className;
+  Local<Object> exposedMethods;
+  Local<Object> exposedProtocols;
+  Local<Object> implementations;
+  {
+    TryCatch tc(isolate);
+    Local<Value> prototypeValue;
+    if (!ctorFunc->Get(context, tns::ToV8String(isolate, "prototype")).ToLocal(&prototypeValue)) {
+      throw NativeScriptException(isolate, tc, "Cannot register class " + nameForMessage);
+    }
+    if (!prototypeValue->IsObject()) {
+      throw TypeErrorException(
+          isolate, "NativeClass: class \"" + nameForMessage + "\" has no prototype object.");
+    }
+    implementationObject = prototypeValue.As<Object>();
+
+    Class nativeBase = class_conformsToProtocol(baseClass, @protocol(TNSDerivedClass))
+                           ? ClassBuilder::FindNativeClass(baseClass)
+                           : baseClass;
+    ThrowIfOverridesInitializer(context, nativeBase, implementationObject,
+                                tns::ToString(isolate, ctorFunc->GetName()));
+    WarnIfNotDecorated(context, ctorFunc, warnings);
+
+    Local<Value> explicitName;
+    if (!ctorFunc->GetPrivate(context, NativeClassName(isolate)).ToLocal(&explicitName) ||
+        !CollectIosClassOption(context, ctorFunc,
+                               {NativeClassExposedMethods(isolate), "ObjCExposedMethods",
+                                "exposedMethods", "exposed methods", "{ ... }"},
+                               false, warnings)
+             .ToLocal(&exposedMethods) ||
+        !CollectIosClassOption(
+             context, ctorFunc,
+             {NativeClassProtocols(isolate), "ObjCProtocols", "protocols", "protocols", "[...]"},
+             true, warnings)
+             .ToLocal(&exposedProtocols) ||
+        !ValidateIosClassOptions(context, nameForMessage, exposedMethods,
+                                 exposedProtocols.As<v8::Array>()) ||
+        !ClassBuilder::ResolveExposedImplementations(context, baseClass, exposedMethods,
+                                                     implementationObject)
+             .ToLocal(&implementations)) {
+      throw NativeScriptException(isolate, tc, "Cannot register class " + nameForMessage);
+    }
+    if (!explicitName.IsEmpty() && explicitName->IsString()) {
+      className = tns::ToString(isolate, explicitName);
+    }
+  }
+  if (className.empty()) {
+    className = tns::ToString(isolate, ctorFunc->GetName());
+  }
+
+  ScopeClassNameToIsolate(className, isolateId);
+  Class extendedClass = ClassBuilder::GetExtendedClass(
+      baseClassName, className, isolateId, parentIsESClass ? nullptr : kConstructedIvar);
+  tns::Assert(extendedClass != nil, isolate);
+  class_addProtocol(extendedClass, @protocol(TNSDerivedClass));
+  class_addProtocol(object_getClass(extendedClass), @protocol(TNSDerivedClass));
+  // Once per hierarchy: a JS-defined base already carries the hook, and its subclasses inherit
+  // it.
+  if (!class_conformsToProtocol(baseClass, @protocol(TNSDerivedClass))) {
+    WrapperLifetimeCanary::InstallDeallocHook(extendedClass);
+  }
+
+  ClassBuilder::ExposeDynamicMethods(context, extendedClass, exposedMethods, exposedProtocols,
+                                     implementationObject, implementations);
+
+  tns::SetValue(isolate, ctorFunc, new ObjCClassWrapper(extendedClass, true, true));
+
+  std::string extendedClassName = class_getName(extendedClass);
+
+  auto extendedPersistent = std::make_unique<Persistent<v8::Function>>(isolate, ctorFunc);
+  extendedPersistent->SetWrapperClassId(Constants::ClassTypes::DataWrapper);
+  cache->CtorFuncs.emplace(extendedClassName, std::move(extendedPersistent));
+  if (ESClassState* esClasses = Caches::StateFor<ESClassState>(isolate)) {
+    esClasses->classes.insert(extendedClass);
+    esClasses->esClassOf[extendedClass] = extendedClass;
+    esClasses->constructors.emplace(extendedClass, Global<v8::Function>(isolate, ctorFunc));
+  }
+
+  cache->ClassPrototypes.emplace(
+      extendedClassName, std::make_unique<Persistent<Object>>(isolate, implementationObject));
+
+  ClassBuilder::SwizzleRetainRelease(isolate, extendedClass);
+
+  // Installed once, on the first ES class above the native (or legacy) base; ES subclasses
+  // inherit the hooks and construct through them.
+  if (!parentIsESClass) {
+    ClassBuilder::InstallInitializerHooks(isolate, extendedClass);
+  }
+
+  // Last: a console.warn handler that uses the class finds it registered.
+  for (const std::string& warning : warnings) {
+    WarnToConsole(context, warning);
+  }
+
+  return extendedClass;
+}
+
+bool ClassBuilder::MayBeESClass(Local<Value> function) {
+  return !function.IsEmpty() && function->IsFunction() &&
+         function.As<v8::Function>()->ScriptId() != UnboundScript::kNoScriptId;
+}
+
+Class ClassBuilder::ResolveConstructedClass(Local<Context> context, Local<Value> newTarget,
+                                            Class fallback, bool* esDerived) {
+  if (esDerived != nullptr) {
+    *esDerived = false;
+  }
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  if (!newTarget.IsEmpty() && newTarget->IsProxy()) {
+    newTarget = tns::UnwrapProxyOrThrow(isolate, newTarget);
+  }
+  if (!MayBeESClass(newTarget)) {
+    return fallback;
+  }
+
+  Local<v8::Function> newTargetFunc = newTarget.As<v8::Function>();
+
+  BaseDataWrapper* wrapper = tns::GetValue(isolate, newTargetFunc);
+  if (wrapper == nullptr) {
+    if (ClassBuilder::EnsureExtendedClass(context, newTargetFunc) == nil) {
+      return fallback;
+    }
+    wrapper = tns::GetValue(isolate, newTargetFunc);
+  }
+  if (wrapper == nullptr || wrapper->Type() != WrapperType::ObjCClass) {
+    return fallback;
+  }
+  ObjCClassWrapper* classWrapper = static_cast<ObjCClassWrapper*>(wrapper);
+  if (esDerived != nullptr) {
+    *esDerived = classWrapper->ESDerivedClass();
+  }
+  return classWrapper->Klass();
+}
+
+void ClassBuilder::ConstructESObject(Local<Context> context,
+                                     const FunctionCallbackInfo<Value>& info, Class klass,
+                                     CanaryKind thisKind) {
+  Isolate* isolate = info.GetIsolate();
+  auto cache = Caches::Get(isolate);
+
+  Local<Object> options;
+  ESClassState* state = Caches::StateFor<ESClassState>(isolate);
+  if (state == nullptr) {
+    throw NativeScriptException("The runtime is shutting down");
+  }
+
+  if (info.Length() > 0 && !(info.Length() == 1 && info[0]->IsUndefined())) {
+    if (info.Length() > 1 || !IsOptionsObject(isolate, state, info[0])) {
+      throw NativeScriptException(
+          std::string("super(...) in ") + class_getName(klass) +
+          " takes no arguments or a single options object; choose the initializer with "
+          "super({ [interop.initializer.args]: { frame } }). Positional arguments are not "
+          "supported.");
+    }
+    options = info[0].As<Object>();
+  }
+
+  Local<Value> selection;
+  Local<Value> nativeInfo;
+  if (!options.IsEmpty()) {
+    TryCatch tc(isolate);
+    if (!options->Get(context, InitializerArgsSymbol(isolate)).ToLocal(&selection) ||
+        !options->Get(context, InitializerNativeSymbol(isolate)).ToLocal(&nativeInfo)) {
+      throw NativeScriptException(isolate, tc, "Cannot read the super(...) options");
+    }
+  }
+  bool hasSelection = !selection.IsEmpty() && !selection->IsUndefined();
+  bool hasNativeInfo = !nativeInfo.IsEmpty() && !nativeInfo->IsUndefined();
+
+  NativeConstruction* construction = nullptr;
+  if (!nativeConstructions.empty()) {
+    NativeConstruction* top = nativeConstructions.back();
+    if (!top->consumed && top->klass == klass &&
+        (!hasNativeInfo || nativeInfo->StrictEquals(top->info))) {
+      construction = top;
+    }
+  }
+  if (construction == nullptr && hasNativeInfo) {
+    throw TypeErrorException(
+        isolate, "[interop.initializer.native] belongs to the construction Objective-C started; it "
+                 "cannot be passed on to another one.");
+  }
+
+  if (construction == nullptr && !options.IsEmpty() && !hasSelection) {
+    std::vector<Local<Value>> unused;
+    const MethodMeta* lookalike =
+        ArgConverter::FindInitializerByTokens(context, klass, options, unused, false);
+    if (lookalike != nullptr && strlen(lookalike->constructorTokens()) > 0) {
+      throw NativeScriptException(
+          std::string("super({ ... }) does not choose an initializer by its keys. To run ") +
+          lookalike->selectorAsString() +
+          ", pass them as super({ [interop.initializer.args]: { ... } }).");
+    }
+  }
+
+  id self = construction != nullptr ? construction->self : [klass alloc];
+  if (construction != nullptr) {
+    construction->consumed = true;
+  }
+  if (ArgConverter::FindCachedInstance(isolate, cache, self) != nullptr) {
+    if (construction == nullptr) {
+      [self release];
+    }
+    throw NativeScriptException(
+        std::string("This ") + class_getName(klass) +
+        " instance already has a JS object; it cannot be constructed twice.");
+  }
+
+  // Bound before any initializer runs: overrides it calls find `self` in Instances and so see
+  // the instance under construction.
+  CanaryKind kind = thisKind;
+  Local<Object> thiz = ArgConverter::ThisForCanaryKind(context, info, info.This(), self, &kind);
+  ObjCDataWrapper* wrapper = new ObjCDataWrapper(self);
+  tns::SetValue(isolate, thiz, wrapper);
+  std::shared_ptr<Persistent<Value>> poThiz = ObjectManager::Register(context, thiz);
+  cache->Instances.emplace(self, poThiz);
+  auto unbind = [&](id object) {
+    cache->Instances.erase(object);
+    tns::SetValue(isolate, thiz, nullptr);
+    delete wrapper;
+  };
+
+  id result = self;
+  bool adopting = construction != nullptr && construction->hook == nullptr;
+  if (!adopting) {
+    // Once an initializer raised, who owns `self` is unknowable; leaking it beats an
+    // over-release.
+    bool initRaised = false;
+    try {
+      UnderInitScope underInit(self);
+      @try {
+        // Sent straight to the implementation the hooks pass through to: going through
+        // objc_msgSend would land in the hook only to be forwarded there again.
+        Class superclass = construction != nullptr
+                               ? class_getSuperclass(construction->hook->hookClass)
+                               : InitializerSuperclass(state, klass);
+        if (construction != nullptr &&
+            (!hasSelection || selection->StrictEquals(construction->prefill))) {
+          // The initializer Objective-C sent, with its own arguments.
+          SEL selector = *static_cast<SEL*>(construction->argValues[1]);
+          ffi_arg returned = 0;
+          ffi_call(construction->cif, FFI_FN(class_getMethodImplementation(superclass, selector)),
+                   &returned, construction->argValues);
+          result = reinterpret_cast<id>(static_cast<uintptr_t>(returned));
+        } else if (!hasSelection) {
+          struct objc_super sup = {self, superclass};
+          result = reinterpret_cast<id (*)(struct objc_super*, SEL)>(objc_msgSendSuper)(
+              &sup, @selector(init));
+        } else {
+          if (!selection->IsObject() || selection.As<Object>()->InternalFieldCount() > 0) {
+            throw NativeScriptException(
+                "[interop.initializer.args] must be an object of initializer tokens, e.g. "
+                "{ frame }.");
+          }
+          std::vector<Local<Value>> args;
+          const MethodMeta* initializer = ArgConverter::FindInitializerByTokens(
+              context, klass, selection.As<Object>(), args, true);
+          V8VectorArgs vectorArgs(args);
+          void* errorOut = nullptr;
+          const MethodMeta* sent = construction != nullptr ? construction->hook->meta : nullptr;
+          if (sent != nullptr && sent->hasErrorOutParameter()) {
+            // The caller's NSError**, which no JS value can stand for.
+            errorOut = *static_cast<void**>(construction->argValues[sent->encodings()->count]);
+          }
+          result = Interop::CallInitializer(context, initializer, self, klass, vectorArgs,
+                                            superclass, errorOut);
+        }
+      } @catch (NSException* e) {
+        initRaised = true;
+        Interop::ThrowAsJSError(e);
+      }
+    } catch (NativeScriptException&) {
+      unbind(self);
+      if (initRaised) {
+        if (construction != nullptr) {
+          construction->initRan = true;
+        }
+      } else if (construction == nullptr) {
+        // Never initialized. A hook gives back its caller's allocation itself.
+        [self release];
+      }
+      throw;
+    }
+    if (construction != nullptr) {
+      construction->initRan = true;
+    }
+  }
+
+  if (result == nil) {
+    unbind(self);
+    std::string message =
+        std::string("The initializer of ") + class_getName(klass) + " returned nil.";
+    Local<Value> error = Exception::Error(tns::ToV8String(isolate, message));
+    if (construction != nullptr) {
+      construction->nilError.Reset(isolate, error);
+    }
+    throw NativeScriptException(isolate, error, message);
+  }
+
+  if (result != self) {
+    cache->Instances.erase(self);
+    auto existing = ArgConverter::FindCachedInstance(isolate, cache, result);
+    if (existing != nullptr) {
+      // An initializer that answered with an already wrapped object (a singleton, a cached
+      // instance): that object is the result of super(...).
+      tns::SetValue(isolate, thiz, nullptr);
+      delete wrapper;
+      if (construction != nullptr) {
+        construction->result = result;
+      } else {
+        [result release];
+      }
+      info.GetReturnValue().Set(existing->Get(isolate));
+      return;
+    }
+    delete wrapper;
+    wrapper = new ObjCDataWrapper(result);
+    Local<Object> resultThis = ArgConverter::ThisForCanaryKind(context, info, thiz, result, &kind);
+    if (resultThis != thiz) {
+      tns::SetValue(isolate, thiz, nullptr);
+      thiz = resultThis;
+      poThiz = ObjectManager::Register(context, thiz);
+    }
+    tns::SetValue(isolate, thiz, wrapper);
+    cache->Instances.emplace(result, poThiz);
+  }
+
+  if (construction != nullptr) {
+    // The Instances entry needs its own reference; the caller keeps the one the initializer
+    // returned (or, when adopting, the one it already held).
+    [result retain];
+    construction->result = result;
+  }
+
+  // An initializer can answer with an existing object whose release is still waiting (see
+  // ArgConverter::CreateJsWrapper); the entry already holds a reference of its own.
+  if (ObjectManager::TakeDeferredRelease(isolate, result)) {
+    [result release];
+    // Only releases of objects that first reached JS on the runtime's thread are ever queued.
+    wrapper->SetBornOnRuntimeThread();
+  }
+  // Native owners an adopted or substituted object already had are past the 1 -> 2 retain that
+  // protects the wrapper.
+  ObjectManager::ProtectIfNativelyRetained(isolate, result, wrapper);
+  WrapperLifetime::Adopt(isolate, wrapper, poThiz, result, kind);
+  ExternalMemory::ChargeEstimatedSize(isolate, thiz);
+
+  // An adopted instance counts as constructed once its constructor returns
+  // (TryAdoptNativeInstance).
+  if (Class esClass = adopting ? nil : FindESClass(isolate, result)) {
+    if (uint8_t* constructedFlag = ConstructedFlag(state, esClass, result)) {
+      *constructedFlag = 1;
+    }
+  }
+}
+
+ClassBuilder::Adoption ClassBuilder::TryAdoptNativeInstance(Local<Context> context, id target,
+                                                            Local<Value>& result) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  // Runs for every object's first wrap; set lookups keep that path flat.
+  Class klass = FindESClass(isolate, target);
+  if (klass == nil || IsUnderInit(target)) {
+    return Adoption::kNotApplicable;
+  }
+  for (NativeConstruction* construction : nativeConstructions) {
+    if (construction->self == target) {
+      return Adoption::kNotApplicable;
+    }
+  }
+
+  ESClassState* state = Caches::StateFor<ESClassState>(isolate);
+  if (state == nullptr) {
+    return Adoption::kNotApplicable;
+  }
+  uint8_t* constructedFlag = ConstructedFlag(state, klass, target);
+  if (constructedFlag != nullptr && *constructedFlag != 0) {
+    return Adoption::kConstructed;
+  }
+  auto ctorIt = state->constructors.find(klass);
+  if (ctorIt == state->constructors.end()) {
+    return Adoption::kNotApplicable;
+  }
+  Local<v8::Function> ctor = ctorIt->second.Get(isolate);
+
+  Local<Object> info = NewInitializerInfo(context, state, nullptr, {});
+  Local<Object> options = Object::New(isolate);
+  tns::Assert(
+      options->CreateDataProperty(context, InitializerNativeSymbol(isolate), info).FromMaybe(false),
+      isolate);
+
+  NativeConstruction construction{target, klass, nullptr, nullptr, nullptr, info, Local<Value>()};
+  bool threw = false;
+  {
+    // Runs wherever an object first crosses into JS, including inside callbacks from native
+    // code, where nothing could catch a rethrow: a failing constructor is reported instead.
+    TryCatch tc(isolate);
+    NativeConstructionScope scope(&construction);
+    Local<Value> optionsValue = options;
+    Local<Value> instance;
+    if (!ctor->CallAsConstructor(context, 1, &optionsValue).ToLocal(&instance)) {
+      threw = true;
+      if (tc.HasCaught()) {
+        NativeScriptException::ReportToJsHandlersAndLog(isolate, tc.Exception(), tc.Message());
+        tc.Reset();
+      }
+    }
+  }
+
+  if (!construction.consumed && !threw) {
+    Local<Value> error = Exception::Error(tns::ToV8String(
+        isolate, std::string("The constructor of ") + class_getName(klass) +
+                     " finished without calling super(...), so the instance Objective-C "
+                     "created reaches JS unconstructed."));
+    NativeScriptException::ReportToJsHandlersAndLog(isolate, error,
+                                                    Exception::CreateMessage(isolate, error));
+    return Adoption::kNotApplicable;
+  }
+  auto cached = ArgConverter::FindCachedInstance(isolate, Caches::Get(isolate), target);
+  if (cached == nullptr) {
+    return Adoption::kNotApplicable;
+  }
+  result = cached->Get(isolate);
+  if (constructedFlag != nullptr && !threw) {
+    *constructedFlag = 1;
+  }
+  return Adoption::kAdopted;
+}
+
+void ClassBuilder::RegisterInitializerSymbols(Local<Context> context, Local<Object> interop) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  Local<Object> initializer = Object::New(isolate);
+  bool success =
+      initializer->Set(context, tns::ToV8String(isolate, "args"), InitializerArgsSymbol(isolate))
+          .FromMaybe(false) &&
+      initializer
+          ->Set(context, tns::ToV8String(isolate, "native"), InitializerNativeSymbol(isolate))
+          .FromMaybe(false) &&
+      initializer->SetIntegrityLevel(context, IntegrityLevel::kFrozen).FromMaybe(false) &&
+      interop->Set(context, tns::ToV8String(isolate, "initializer"), initializer).FromMaybe(false);
+  tns::Assert(success, isolate);
+}
+
+// Initializers the metadata lists for nativeBase's chain that nativeBase actually implements;
+// optional protocol initializers it does not implement must not start answering
+// respondsToSelector: on a subclass. Variadic ones cannot be forwarded by a fixed-signature
+// hook.
+static std::vector<const MethodMeta*> HookableInitializers(Isolate* isolate, Class nativeBase) {
+  std::vector<const MethodMeta*> result;
+  const Meta* meta = ArgConverter::FindMeta(nativeBase);
+  if (meta == nullptr || meta->type() != MetaType::Interface) {
+    return result;
+  }
+  auto cache = Caches::Get(isolate);
+  std::set<SEL> seen;
+  for (const InterfaceMeta* interfaceMeta = static_cast<const InterfaceMeta*>(meta);
+       interfaceMeta != nullptr; interfaceMeta = interfaceMeta->baseMeta()) {
+    for (const MethodMeta* initializer : ArgConverter::GetInitializers(
+             cache.get(), objc_getClass(interfaceMeta->name()), interfaceMeta)) {
+      SEL selector = initializer->selector();
+      if (initializer->isVariadic() || !seen.insert(selector).second ||
+          class_getInstanceMethod(nativeBase, selector) == nullptr) {
+        continue;
+      }
+      result.push_back(initializer);
+    }
+  }
+  return result;
+}
+
+void ClassBuilder::InstallInitializerHooks(Isolate* isolate, Class extendedClass) {
+  Class nativeBase = class_getSuperclass(extendedClass);
+  for (const MethodMeta* initializer : HookableInitializers(isolate, nativeBase)) {
+    SEL selector = initializer->selector();
+    InitializerHook* hook = new InitializerHook(isolate, initializer, extendedClass);
+    IMP imp =
+        Interop::CreateMethod(2, initializer->encodings()->count - 1,
+                              initializer->encodings()->first(), InitializerHookCallback, hook);
+    // The implemented method's own type string: exact for every signature, where one
+    // rebuilt from metadata cannot express all of them.
+    Method method = class_getInstanceMethod(nativeBase, selector);
+    class_addMethod(extendedClass, selector, imp, method_getTypeEncoding(method));
+  }
+}
+
+// The constructor runs for every initializer, so a JS method of the same name would replace the
+// hook that runs it, and so would one exposed under the initializer's selector.
+static void ThrowIfOverridesInitializer(Local<Context> context, Class nativeBase,
+                                        Local<Object> implementationObject,
+                                        const std::string& className) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  for (const MethodMeta* initializer : HookableInitializers(isolate, nativeBase)) {
+    std::string selector = initializer->selectorAsString();
+    for (const std::string& name : {std::string(initializer->jsName()), selector}) {
+      bool own = false;
+      if (!implementationObject->HasOwnProperty(context, tns::ToV8String(isolate, name)).To(&own) ||
+          !own) {
+        continue;
+      }
+      throw NativeScriptException(
+          "Class " + className + " defines " + name + "(), which overrides the initializer " +
+          selector +
+          ". A class extending a native type runs its constructor for every initializer: move "
+          "this logic to the constructor, and choose the super initializer with "
+          "super({ [interop.initializer.args]: { ... } }).");
+    }
+  }
 }
 
 void ClassBuilder::ExposeDynamicMembers(v8::Local<v8::Context> context, Class extendedClass,
@@ -655,34 +1970,116 @@ std::string ClassBuilder::GetAccessorTypeEncoding(const TypeEncoding* typeEncodi
 }
 
 BinaryTypeEncodingType ClassBuilder::GetTypeEncodingType(Isolate* isolate, Local<Value> value) {
-  if (BaseDataWrapper* wrapper = tns::GetValue(isolate, value)) {
-    if (wrapper->Type() == WrapperType::ObjCClass) {
-      return BinaryTypeEncodingType::IdEncoding;
-    } else if (wrapper->Type() == WrapperType::ObjCProtocol) {
-      return BinaryTypeEncodingType::IdEncoding;
-    } else if (wrapper->Type() == WrapperType::Primitive) {
-      PrimitiveDataWrapper* pdw = static_cast<PrimitiveDataWrapper*>(wrapper);
-      return pdw->TypeEncoding()->type;
-    } else if (wrapper->Type() == WrapperType::ObjCObject) {
-      return BinaryTypeEncodingType::IdEncoding;
-    } else if (wrapper->Type() == WrapperType::PointerType) {
-      return BinaryTypeEncodingType::PointerEncoding;
+  BinaryTypeEncodingType type = BinaryTypeEncodingType::VoidEncoding;
+  tns::Assert(TryGetTypeEncodingType(isolate, value, &type), isolate);
+  return type;
+}
+
+MaybeLocal<Object> ClassBuilder::ResolveExposedImplementations(Local<Context> context,
+                                                               Class superclass,
+                                                               Local<Value> exposedMethods,
+                                                               Local<Object> implementationObject) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  // Without a prototype, a "__proto__" selector stays an own key and reads run no JS.
+  Local<Object> result = Object::New(isolate, v8::Null(isolate), nullptr, nullptr, 0);
+  bool inheritsJsClass = class_conformsToProtocol(superclass, @protocol(TNSDerivedClass));
+
+  if (!exposedMethods.IsEmpty() && exposedMethods->IsObject()) {
+    Local<v8::Array> names;
+    if (!exposedMethods.As<Object>()->GetOwnPropertyNames(context).ToLocal(&names)) {
+      return MaybeLocal<Object>();
+    }
+    for (uint32_t i = 0; i < names->Length(); i++) {
+      Local<Value> name;
+      if (!names->Get(context, i).ToLocal(&name)) {
+        return MaybeLocal<Object>();
+      }
+      if (!name->IsName()) {
+        continue;
+      }
+      Local<v8::Name> key = name.As<v8::Name>();
+      bool own = !inheritsJsClass;
+      if (!own && !implementationObject->HasOwnProperty(context, key).To(&own)) {
+        return MaybeLocal<Object>();
+      }
+      // A subclass of a JS-defined class installs a selector it only inherits in JS when no
+      // superclass implements it, and only a JS function: a native prototype's method would
+      // call back into this selector.
+      if (!own && class_respondsToSelector(
+                      superclass, sel_registerName(tns::ToString(isolate, name).c_str()))) {
+        continue;
+      }
+      Local<Value> method;
+      if (!implementationObject->Get(context, key).ToLocal(&method)) {
+        return MaybeLocal<Object>();
+      }
+      if (!own && (!method->IsFunction() ||
+                   method.As<v8::Function>()->ScriptId() == UnboundScript::kNoScriptId)) {
+        continue;
+      }
+      result->CreateDataProperty(context, key, method).FromMaybe(false);
     }
   }
 
-  //  TODO: Unknown encoding type
-  tns::Assert(false, isolate);
-  return BinaryTypeEncodingType::VoidEncoding;
+  // An inherited iterator only when no superclass enumerates natively: NSArray's prototype
+  // iterator, or a JS superclass's, already backs that enumeration.
+  Local<v8::Symbol> iterator = Symbol::GetIterator(isolate);
+  bool ownsIterator = false;
+  if (!implementationObject->HasOwnProperty(context, iterator).To(&ownsIterator)) {
+    return MaybeLocal<Object>();
+  }
+  bool inheritsEnumeration =
+      class_respondsToSelector(superclass, @selector(countByEnumeratingWithState:objects:count:));
+  if (ownsIterator || !inheritsEnumeration) {
+    Local<Value> method;
+    if (!implementationObject->Get(context, iterator).ToLocal(&method)) {
+      return MaybeLocal<Object>();
+    }
+    result->CreateDataProperty(context, iterator, method).FromMaybe(false);
+  }
+  return result;
 }
 
 void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedClass,
                                         Local<Value> exposedMethods, Local<Value> exposedProtocols,
-                                        Local<Object> implementationObject) {
+                                        Local<Object> implementationObject,
+                                        Local<Object> implementations) {
   Isolate* isolate = v8::Isolate::GetCurrent();
+  // A read that threw stays pending for the caller.
+  if (implementations.IsEmpty() &&
+      !ResolveExposedImplementations(context, class_getSuperclass(extendedClass), exposedMethods,
+                                     implementationObject)
+           .ToLocal(&implementations)) {
+    return;
+  }
+  auto resolvedImplementation = [&](Local<v8::Name> key, Local<Value>& method) {
+    bool found = false;
+    return implementations->HasOwnProperty(context, key).To(&found) && found &&
+           implementations->Get(context, key).ToLocal(&method);
+  };
   // The methods native code calls: exposed ones, and those implementing a
   // native class's or protocol's method.
   std::vector<std::string> nativeCalled;
+  // A subclass of a JS-defined class inherits its parent's implementations through the
+  // Objective-C hierarchy; installing what it only inherits in JS would duplicate them.
+  bool inheritsJsClass =
+      class_conformsToProtocol(class_getSuperclass(extendedClass), @protocol(TNSDerivedClass));
+  // What a subclass of a JS-defined class must install itself although it only inherits the JS
+  // method: a selector it exposes, or a method of a protocol it adds, that no superclass
+  // implements. Only a JS function: a native prototype's method would call back into this
+  // selector.
+  Class superclass = class_getSuperclass(extendedClass);
+  auto inheritedImplementation = [&](Local<v8::Name> key, SEL selector) -> Local<v8::Function> {
+    Local<Value> method;
+    if (class_respondsToSelector(superclass, selector) ||
+        !implementationObject->Get(context, key).ToLocal(&method) || !method->IsFunction() ||
+        method.As<v8::Function>()->ScriptId() == UnboundScript::kNoScriptId) {
+      return Local<v8::Function>();
+    }
+    return method.As<v8::Function>();
+  };
   std::vector<const ProtocolMeta*> protocols;
+  std::vector<const ProtocolMeta*> addedProtocols;
   if (!exposedProtocols.IsEmpty() && exposedProtocols->IsArray()) {
     Local<v8::Array> protocolsArray = exposedProtocols.As<v8::Array>();
     for (uint32_t i = 0; i < protocolsArray->Length(); i++) {
@@ -701,6 +2098,10 @@ void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedCl
       }
 
       protocols.push_back(protoWrapper->ProtoMeta());
+      if (inheritsJsClass && proto != nil && protoWrapper->ProtoMeta() != nullptr &&
+          !class_conformsToProtocol(superclass, proto)) {
+        addedProtocols.push_back(protoWrapper->ProtoMeta());
+      }
     }
   }
 
@@ -715,13 +2116,18 @@ void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedCl
       bool success = methodNames->Get(context, i).ToLocal(&methodName);
       tns::Assert(success, isolate);
 
+      if (!methodName->IsName()) {
+        continue;
+      }
+
+      Local<Value> method;
+      if (!resolvedImplementation(methodName.As<v8::Name>(), method)) {
+        continue;
+      }
+
       Local<Value> methodSignature;
       success = exposedMethods.As<Object>()->Get(context, methodName).ToLocal(&methodSignature);
       tns::Assert(success && methodSignature->IsObject(), isolate);
-
-      Local<Value> method;
-      success = implementationObject->Get(context, methodName).ToLocal(&method);
-      tns::Assert(success, isolate);
 
       if (method.IsEmpty() || !method->IsFunction()) {
         Log(@"No implementation found for exposed method \"%s\"",
@@ -806,19 +2212,29 @@ void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedCl
 
   const BaseClassMeta* extendedClassMeta = static_cast<const BaseClassMeta*>(m);
 
+  auto installMetaMethod = [&](const MethodMeta* methodMeta, Local<Value> method) {
+    std::shared_ptr<Persistent<Value>> poCallback =
+        std::make_shared<Persistent<Value>>(isolate, method);
+    const TypeEncoding* typeEncoding = methodMeta->encodings()->first();
+    uint8_t argsCount = methodMeta->encodings()->count - 1;
+    SEL selector = methodMeta->selector();
+    MethodCallbackWrapper* userData = new MethodCallbackWrapper(
+        isolate, poCallback, 2, argsCount, typeEncoding,
+        ArgConverter::ReturnOwnership(selector, methodMeta),
+        Interop::ConsumedObjectArgumentIndex(selector, typeEncoding, argsCount));
+    IMP methodBody =
+        Interop::CreateMethod(2, argsCount, typeEncoding, ArgConverter::MethodCallback, userData);
+    std::string typeInfo = GetTypeEncoding(typeEncoding, argsCount);
+    class_replaceMethod(extendedClass, selector,
+                        WrapperLifetimeCanary::WrapDealloc(selector, methodBody), typeInfo.c_str());
+  };
+
   Local<v8::Array> propertyNames;
 
-  // An inherited iterator only when no superclass enumerates natively: NSArray's
-  // prototype iterator, or a JS superclass's, already backs that enumeration.
   Local<Value> symbolIterator;
   bool ownsIterator =
       implementationObject->HasOwnProperty(context, Symbol::GetIterator(isolate)).FromMaybe(false);
-  bool inheritsEnumeration = class_respondsToSelector(
-      class_getSuperclass(extendedClass), @selector(countByEnumeratingWithState:objects:count:));
-  bool success =
-      (!ownsIterator && inheritsEnumeration) ||
-      implementationObject->Get(context, Symbol::GetIterator(isolate)).ToLocal(&symbolIterator);
-  tns::Assert(success, isolate);
+  resolvedImplementation(Symbol::GetIterator(isolate), symbolIterator);
 
   if (!symbolIterator.IsEmpty() && symbolIterator->IsFunction()) {
     Local<v8::Function> symbolIteratorFunc = symbolIterator.As<v8::Function>();
@@ -843,7 +2259,14 @@ void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedCl
         isolate);
   }
 
-  tns::Assert(implementationObject->GetOwnPropertyNames(context).ToLocal(&propertyNames), isolate);
+  // Use ALL_PROPERTIES so that non-enumerable members are picked up too - methods and accessors
+  // declared with ES class syntax are non-enumerable, unlike the plain object literals passed to
+  // the legacy `.extend()` API.
+  PropertyFilter propertyFilter =
+      static_cast<PropertyFilter>(PropertyFilter::ALL_PROPERTIES | PropertyFilter::SKIP_SYMBOLS);
+  tns::Assert(
+      implementationObject->GetOwnPropertyNames(context, propertyFilter).ToLocal(&propertyNames),
+      isolate);
   for (uint32_t i = 0; i < propertyNames->Length(); i++) {
     Local<Value> key;
     bool success = propertyNames->Get(context, i).ToLocal(&key);
@@ -853,6 +2276,10 @@ void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedCl
     }
 
     std::string methodName = tns::ToString(isolate, key);
+
+    if (methodName == "constructor") {
+      continue;
+    }
 
     Local<Value> propertyDescriptor;
     tns::Assert(implementationObject->GetOwnPropertyDescriptor(context, key.As<v8::Name>())
@@ -903,24 +2330,41 @@ void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedCl
       nativeCalled.push_back(methodName);
     }
 
-    for (int j = 0; j < methodMetas.size(); j++) {
-      const MethodMeta* methodMeta = methodMetas[j];
-      std::shared_ptr<Persistent<Value>> poCallback =
-          std::make_shared<Persistent<Value>>(isolate, method);
-      const TypeEncoding* typeEncoding = methodMeta->encodings()->first();
-      uint8_t argsCount = methodMeta->encodings()->count - 1;
-      SEL selector = methodMeta->selector();
-      MethodCallbackWrapper* userData = new MethodCallbackWrapper(
-          isolate, poCallback, 2, argsCount, typeEncoding,
-          ArgConverter::ReturnOwnership(selector, methodMeta),
-          Interop::ConsumedObjectArgumentIndex(selector, typeEncoding, argsCount));
-      IMP methodBody =
-          Interop::CreateMethod(2, argsCount, typeEncoding, ArgConverter::MethodCallback, userData);
-      std::string typeInfo = GetTypeEncoding(typeEncoding, argsCount);
-      class_replaceMethod(extendedClass, selector,
-                          WrapperLifetimeCanary::WrapDealloc(selector, methodBody),
-                          typeInfo.c_str());
+    for (const MethodMeta* methodMeta : methodMetas) {
+      installMetaMethod(methodMeta, method);
     }
+  }
+
+  // Methods of a protocol this class adds that only a JS-defined base implements, as an
+  // ordinary method its native superclass never exposed.
+  std::set<const ProtocolMeta*> visitedProtocols;
+  std::function<void(const ProtocolMeta*)> installInherited = [&](const ProtocolMeta* meta) {
+    if (!visitedProtocols.insert(meta).second) {
+      return;
+    }
+    for (auto it = meta->instanceMethods->begin(); it != meta->instanceMethods->end(); it++) {
+      const MethodMeta* methodMeta = (*it).valuePtr();
+      Local<v8::String> key = tns::ToV8String(isolate, methodMeta->jsName());
+      bool own = false;
+      if (methodMeta->isInitializer() ||
+          (implementationObject->HasOwnProperty(context, key).To(&own) && own) ||
+          ImplementsItself(extendedClass, methodMeta->selector())) {
+        continue;
+      }
+      Local<v8::Function> method = inheritedImplementation(key, methodMeta->selector());
+      if (!method.IsEmpty()) {
+        installMetaMethod(methodMeta, method);
+      }
+    }
+    for (auto it = meta->protocols->begin(); it != meta->protocols->end(); it++) {
+      const Meta* base = ArgConverter::GetMeta((*it).valuePtr());
+      if (base != nullptr && base->type() == MetaType::ProtocolType) {
+        installInherited(static_cast<const ProtocolMeta*>(base));
+      }
+    }
+  };
+  for (const ProtocolMeta* protocolMeta : addedProtocols) {
+    installInherited(protocolMeta);
   }
 
   MetadataBuilder::GuardNativeCalledMethods(
@@ -1169,20 +2613,23 @@ void ClassBuilder::SuperAccessorGetterCallback(const FunctionCallbackInfo<Value>
     receiver = target.As<Object>();
   }
 
-  // receiver -> extended class prototype -> implementation object -> base
-  // class prototype.
-  Local<Value> superPrototype = receiver;
-  for (int i = 0; i < 3; i++) {
-    if (!superPrototype->IsObject()) {
-      return;
-    }
-    superPrototype = superPrototype.As<Object>()->GetPrototype();
+  // Resolved from the class that owns this accessor, not from the receiver: an ES subclass of a
+  // legacy class puts more prototypes between the instance and the implementation object.
+  CacheItem* item = static_cast<CacheItem*>(
+      info.Data().As<External>()->Value(v8::kExternalPointerTypeTagDefault));
+  auto cache = Caches::Get(isolate);
+  auto it = cache->ClassPrototypes.find(std::string_view(class_getName(item->data_)));
+  if (it == cache->ClassPrototypes.end()) {
+    return;
+  }
+  Local<Value> implementationObject = it->second->Get(isolate)->GetPrototype();
+  if (!implementationObject->IsObject()) {
+    return;
   }
 
   // An alias owns no wrapper, so it is not registered with ObjectManager.
-  Local<Object> superValue =
-      ArgConverter::NewEmptyInstance(context, Caches::Get(isolate)->EmptyObjCtorFunc.get());
-  superValue->SetPrototype(context, superPrototype).ToChecked();
+  Local<Object> superValue = ArgConverter::NewEmptyInstance(context, cache->EmptyObjCtorFunc.get());
+  superValue->SetPrototype(context, implementationObject.As<Object>()->GetPrototype()).ToChecked();
   superValue->SetInternalField(0, receiver);
   superValue->SetInternalField(1, tns::ToV8String(isolate, "super"));
 
@@ -1190,6 +2637,14 @@ void ClassBuilder::SuperAccessorGetterCallback(const FunctionCallbackInfo<Value>
 }
 
 Class ClassBuilder::FindNativeClass(Class klass) {
+  // Every native call on an extended instance asks this, and a class's superclass chain never
+  // changes once registered, so the walk runs once per class. Per thread, so the hot path takes
+  // no lock.
+  thread_local robin_hood::unordered_map<Class, Class> nativeClasses;
+  auto it = nativeClasses.find(klass);
+  if (it != nativeClasses.end()) {
+    return it->second;
+  }
   // Walks the whole chain: key-value observing puts a subclass that does not
   // conform below the JS class, and class_conformsToProtocol does not look at
   // superclasses.
@@ -1199,6 +2654,7 @@ Class ClassBuilder::FindNativeClass(Class klass) {
       native = class_getSuperclass(cls);
     }
   }
+  nativeClasses.emplace(klass, native);
   return native;
 }
 

@@ -28,3 +28,33 @@ typedef struct TNSCStructure {
 @interface TNSTestObject : NSObject
 - (id)initWithURL:(NSURL*)x;
 @end
+
+// Instances come only from a factory that runs an initializer this header does not declare, so
+// the metadata never lists it (the shape of +[UIButton buttonWithType:]).
+@interface TNSPrivateInitializerObject : NSObject
++ (instancetype)createPrivately;
+// Adds the instance to `owner` before answering it.
++ (instancetype)createPrivatelyKeptIn:(NSMutableArray*)owner;
+@property(readonly) BOOL initializedPrivately;
+@end
+
+@interface TNSNilInitializerObject : NSObject
+// Answers nil.
+- (instancetype)initReturningNil;
+@end
+
+// Sends initializers to classes from Objective-C.
+@interface TNSInitializerSender : NSObject
+// Sends -initWithParameter1:parameter2:error: to a new instance of `cls`; answers the domain of
+// the error it reports, or nil.
++ (NSString*)errorDomainFromInitWithParametersOf:(Class)cls;
+// Whether -initReturningNil, sent to a new instance of `cls`, answers nil.
++ (BOOL)initReturningNilAnswersNil:(Class)cls;
+// Sends -initWithObject: to a new instance of `cls`, passing that instance itself.
++ (id)initWithObjectSelfOf:(Class)cls;
+@end
+
+@interface TNSRaisingInitializerObject : NSObject
+// Raises an NSException named TNSInitializerException.
+- (instancetype)initRaising;
+@end

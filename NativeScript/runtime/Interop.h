@@ -65,6 +65,9 @@ struct MethodCall {
   bool ownsReturnedObject_;
   bool returnsUnmanaged_;
   bool isInitializer_;
+  // The receiver was allocated for this call (`X.alloc().init…()`), so the +1
+  // an initializer returns is new rather than the receiver's own passing
+  // through.
   bool receiverAllocatedForCall_ = false;
 };
 
@@ -110,9 +113,18 @@ class Interop {
                           const uint8_t argsCount,
                           const TypeEncoding* typeEncoding,
                           FFIMethodCallback callback, void* userData);
+  // Throws the NSException `exception` as a NativeScriptException carrying a JS
+  // Error with its name, reason and the wrapped exception as `nativeException`.
+  [[noreturn]] static void ThrowAsJSError(id exception);
+  // With superclass, the initializer is sent to target as a super send to
+  // that class instead of through objc_msgSend, and target stays the caller's
+  // to release when the arguments cannot be converted; otherwise it is
+  // released then, as the initializer would have consumed it. `errorOut`, an
+  // NSError**, replaces the trailing argument of an error-out initializer.
   static id CallInitializer(v8::Local<v8::Context> context,
                             const MethodMeta* methodMeta, id target,
-                            Class clazz, V8Args& args);
+                            Class clazz, V8Args& args, Class superclass = nil,
+                            void* errorOut = nullptr);
   static v8::Local<v8::Value> CallFunction(ObjCMethodCall& methodCall);
   static v8::Local<v8::Value> CallFunction(CMethodCall& methodCall);
   // Whether a method answers in place of its receiver, consuming the caller's

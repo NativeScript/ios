@@ -3,8 +3,8 @@
 // The global `interop`: a compatibility layer assembled from ns:interop,
 // ns:interop/ios and ns:runtime, so every member is the module's own object.
 // Unlike the module exports it is not frozen; apps have always been able to
-// add to it. A lazy global (LazyGlobals.cpp): it runs on the first read of the
-// name.
+// add to it. Also backs the global `NativeClass`, ns:interop's own function.
+// Lazy globals (LazyGlobals.cpp): this runs on the first read of either name.
 
 const interop = require("ns:interop");
 const apple = require("ns:interop/ios");
@@ -47,5 +47,8 @@ exports.interop = {
   getExternalSize: runtime.getExternalSize,
   sizeof: interop.sizeof,
   escapeException: runtime.escapeException,
+  initializer: interop.initializer,
   types,
 };
+
+exports.NativeClass = interop.NativeClass;

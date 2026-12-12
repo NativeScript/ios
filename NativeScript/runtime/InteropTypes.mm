@@ -1,6 +1,7 @@
 #include <Foundation/Foundation.h>
 #include "ArgConverter.h"
 #include "Caches.h"
+#include "ClassBuilder.h"
 #include "Constants.h"
 #include "ExternalMemory.h"
 #include "FunctionReference.h"
@@ -105,6 +106,8 @@ MaybeLocal<Object> Interop::NsInteropBinding(Local<Context> context) {
   RegisterFreeFunction(context, binding);
   RegisterHandleOfFunction(context, binding);
   RegisterStringFromCString(context, binding);
+  ClassBuilder::RegisterInitializerSymbols(context, binding);
+  ClassBuilder::RegisterNativeClassFunction(context, binding);
   if (!binding->Set(context, tns::ToV8String(isolate, "types"), cTypes).FromMaybe(false)) {
     return MaybeLocal<Object>();
   }

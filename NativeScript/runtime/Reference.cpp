@@ -4,6 +4,7 @@
 #include "Constants.h"
 #include "Helpers.h"
 #include "Interop.h"
+#include "NativeScriptException.h"
 #include "ObjectManager.h"
 #include "Pointer.h"
 #include "WrapperLifetime.h"
@@ -160,10 +161,15 @@ v8::Intercepted Reference::IndexedPropertySetCallback(
   }
   void* ptr = (uint8_t*)data + index * size;
 
-  if (typeEncoding != nullptr) {
-    Interop::WriteValue(context, typeEncoding, ptr, value);
-  } else {
-    Interop::WriteTypeValue(context, pair.typeWrapper_, ptr, value);
+  try {
+    if (typeEncoding != nullptr) {
+      Interop::WriteValue(context, typeEncoding, ptr, value);
+    } else {
+      Interop::WriteTypeValue(context, pair.typeWrapper_, ptr, value);
+    }
+  } catch (NativeScriptException& ex) {
+    ex.ReThrowToV8(isolate);
+    return v8::Intercepted::kYes;
   }
   // Not intercepted: the native write is done, but V8 must still perform
   // the ordinary store, which is what the old void-returning callback did

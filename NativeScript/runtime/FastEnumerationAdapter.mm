@@ -1,5 +1,6 @@
 #include "FastEnumerationAdapter.h"
 #import <Foundation/Foundation.h>
+#include "ArgConverter.h"
 #include "Helpers.h"
 #include "Interop.h"
 #include "NativeScriptException.h"
@@ -21,7 +22,8 @@ NSUInteger FastEnumerationAdapter(Isolate* isolate, id self, NSFastEnumerationSt
       Local<Context> context = isolate->GetCurrentContext();
       Local<v8::Function> iteratorFunc = poIteratorFunc->Get(isolate);
       TryCatch tc(isolate);
-      if (!iteratorFunc->Call(context, context->Global(), 0, {}).ToLocal(&iteratorRes)) {
+      NativeCallbackSelf receiver(context, self);
+      if (!iteratorFunc->Call(context, receiver.Get(), 0, {}).ToLocal(&iteratorRes)) {
         // JS threw while obtaining the iterator. Surface it to V8 (the
         // outer catch ReThrowsToV8) rather than aborting the process.
         // NOTE: this native fast-enumeration boundary runs under the

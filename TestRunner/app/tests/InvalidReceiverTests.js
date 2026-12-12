@@ -92,8 +92,12 @@ describe(module.id, function () {
         expect(extended.answer()).toBe(42);
         expect(extended.isEqual(extended)).toBe(true);
 
-        class ESSubclass extends NSMutableArray {}
-        expect(ESSubclass.arrayWithArray([1, 2]).count).toBe(2);
+        // Not a class cluster: an ES subclass is a real Objective-C subclass, and one of
+        // NSMutableArray would have to implement its primitive methods.
+        class ESSubclass extends NSObject {}
+        expect(ESSubclass.isSubclassOfClass(NSObject)).toBe(true);
+        var unboundStatic = ESSubclass.isSubclassOfClass;
+        expect(unboundStatic.call(ESSubclass, NSObject)).toBe(true);
     });
 
     it("leaves the runtime usable after rejecting an invalid receiver", function () {
