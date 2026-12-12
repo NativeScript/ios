@@ -5,6 +5,7 @@
 #include <mach/mach.h>
 #include <os/proc.h>
 
+#include <algorithm>
 #include <cmath>
 
 #include "HeapGrowthPolicy.h"
@@ -85,12 +86,15 @@ Settings ReadSettings() {
 
   id ceilingMb = options[@"maxOldGenerationSizeMb"];
   if (ceilingMb != nil) {
-    if (IsFiniteNumber(ceilingMb) && [ceilingMb doubleValue] >= 0) {
+    double bytes = IsFiniteNumber(ceilingMb) ? [ceilingMb doubleValue] * kBytesPerMegabyte : -1;
+    // Converting 2^64 or more to uint64_t is undefined.
+    if (bytes >= 0 && bytes < 0x1p64) {
+      // Zero means no ceiling, so a positive ceiling keeps at least one byte.
       settings.policy.ceilingBytes =
-          static_cast<uint64_t>([ceilingMb doubleValue] * kBytesPerMegabyte);
+          bytes == 0 ? 0 : std::max<uint64_t>(1, static_cast<uint64_t>(bytes));
     } else {
       Log("NativeScript: \"ios.heapGrowth.maxOldGenerationSizeMb\" must be a non-negative "
-          "number; ignoring it.");
+          "number below 2^44; ignoring it.");
     }
   }
 
