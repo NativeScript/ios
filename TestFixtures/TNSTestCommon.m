@@ -30,6 +30,19 @@ bool TNSLeakProbeDeclineIsolates(bool decline) {
     return true;
 }
 
+NSDictionary* TNSLeakProbeSnapshotSummary(void) {
+  bool (*summarize)(uint64_t*, uint64_t*, uint64_t*) =
+      (bool (*)(uint64_t*, uint64_t*, uint64_t*))dlsym(RTLD_DEFAULT,
+                                                       "NativeScriptLeakProbeSummarizeSnapshot");
+  uint64_t objects = 0;
+  uint64_t bytes = 0;
+  uint64_t edges = 0;
+  if (summarize == NULL || !summarize(&objects, &bytes, &edges)) {
+    return nil;
+  }
+  return @{@"objects" : @(objects), @"bytes" : @(bytes), @"edges" : @(edges)};
+}
+
 NSString* TNSGetOutput() {
     if (TNSTestOutput == nil) {
         TNSTestOutput = [NSMutableString new];

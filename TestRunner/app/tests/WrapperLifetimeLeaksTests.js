@@ -167,8 +167,95 @@ describe("Wrapper lifetime leak cycles", function () {
         }).toThrowError(TypeError);
     });
 
+    describe("prepareHeapSnapshot", function () {
+        // Owns its element through collection storage: an edge only the
+        // native walk adds.
+        var owner = NSMutableArray.arrayWithObject(NSObject.new());
+
+        // What the probe added to a fresh heap snapshot of this isolate.
+        function snapshot() {
+            var summary = TNSLeakProbeSnapshotSummary();
+            return {
+                objects: summary.objectForKey("objects"),
+                bytes: summary.objectForKey("bytes"),
+                edges: summary.objectForKey("edges"),
+            };
+        }
+
+        function expectPlain(summary) {
+            expect(summary.objects).toBeGreaterThan(0);
+            expect(summary.bytes).toBe(0);
+            expect(summary.edges).toBe(0);
+        }
+
+        function expectWalked(summary) {
+            expect(summary.bytes).toBeGreaterThan(0);
+            expect(summary.edges).toBeGreaterThan(0);
+        }
+
+        it("gives the next snapshot only the native graph", function () {
+            expect(owner.count).toBe(1);
+            expectPlain(snapshot());
+            for (var i = 0; i < 3; i++) {
+                expect(runtime.prepareHeapSnapshot()).toEqual({ armed: true });
+                expectWalked(snapshot());
+                expectPlain(snapshot());
+            }
+        });
+
+        it("keeps the last arming when armed twice", function () {
+            runtime.prepareHeapSnapshot({ timeoutMs: 60000 });
+            expect(runtime.prepareHeapSnapshot({ strict: true })).toEqual({ armed: true });
+            expectWalked(snapshot());
+            expectPlain(snapshot());
+        });
+
+        // findLeakCycles walks its own snapshot and leaves the arming to the
+        // next one.
+        it("stays armed across findLeakCycles", function () {
+            runtime.prepareHeapSnapshot();
+            var report = runtime.findLeakCycles();
+            expect(Array.isArray(report.cycles)).toBe(true);
+            expect(report.nativeObjects).toBeGreaterThan(0);
+            expectWalked(snapshot());
+            expectPlain(snapshot());
+        });
+
+        it("frees an armed run whose release task has not run yet", function () {
+            runtime.prepareHeapSnapshot();
+            expectWalked(snapshot());
+            runtime.prepareHeapSnapshot();
+            expectWalked(snapshot());
+            expectPlain(snapshot());
+        });
+
+        it("disarms once timeoutMs passes without a snapshot", function (done) {
+            expect(runtime.prepareHeapSnapshot({ timeoutMs: 50 })).toEqual({ armed: true });
+            expect(runtime.prepareHeapSnapshot({ timeoutMs: 50, strict: true })).toEqual({ armed: true });
+            setTimeout(function () {
+                expectPlain(snapshot());
+                done();
+            }, 300);
+        });
+
+        it("rejects invalid options", function () {
+            expect(function () {
+                runtime.prepareHeapSnapshot(true);
+            }).toThrowError(TypeError);
+            expect(function () {
+                runtime.prepareHeapSnapshot({ timeoutMs: "1000" });
+            }).toThrowError(TypeError);
+            [0, -1, NaN, Infinity].forEach(function (timeoutMs) {
+                expect(function () {
+                    runtime.prepareHeapSnapshot({ timeoutMs: timeoutMs });
+                }).toThrowError(RangeError);
+            });
+            expectPlain(snapshot());
+        });
+    });
+
     describe("in a worker", function () {
-        // Calls both diagnostics in a fresh worker isolate and reports how each ended.
+        // Calls each diagnostic in a fresh worker isolate and reports how it ended.
         function callInWorker(done, check) {
             var worker = new Worker("~/shared/Workers/EvalWorker.js");
             worker.onmessage = function (msg) {
@@ -186,7 +273,7 @@ describe("Wrapper lifetime leak cycles", function () {
             worker.postMessage({
                 eval:
                     "var runtime = require('ns:runtime');" +
-                    "postMessage(['getWrapperClassCounts', 'findLeakCycles'].map(function (name) {" +
+                    "postMessage(['getWrapperClassCounts', 'findLeakCycles', 'prepareHeapSnapshot'].map(function (name) {" +
                     "  try {" +
                     "    var result = runtime[name]();" +
                     "    return { name: name, type: typeof result };" +
@@ -197,7 +284,7 @@ describe("Wrapper lifetime leak cycles", function () {
             });
         }
 
-        it("serves both diagnostics", function (done) {
+        it("serves the diagnostics", function (done) {
             callInWorker(done, function (results) {
                 results.forEach(function (result) {
                     expect(result.message).toBeUndefined();
@@ -211,7 +298,7 @@ describe("Wrapper lifetime leak cycles", function () {
         it("throws, naming the debug-only framework, without NativeScriptLeakProbe.framework", function (done) {
             expect(TNSLeakProbeDeclineIsolates(true)).toBe(true);
             callInWorker(done, function (results) {
-                expect(results.length).toBe(2);
+                expect(results.length).toBe(3);
                 results.forEach(function (result) {
                     expect(result.error).toBe("Error");
                     expect(result.message).toContain(result.name + " needs NativeScriptLeakProbe.framework");

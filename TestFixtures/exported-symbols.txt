@@ -61,6 +61,7 @@ _functionWithUShortPtr
 _TNSIsConfigurationDebug
 _TNSIsAddressSanitizerEnabled
 _TNSLeakProbeDeclineIsolates
+_TNSLeakProbeSnapshotSummary
 _TNSClearOutput
 _TNSConstant
 _TNSConstant10_0Plus

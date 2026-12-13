@@ -3808,6 +3808,7 @@
 					Foundation,
 					"-Wl,-exported_symbol,_NativeScriptLeakProbeConnect",
 					"-Wl,-exported_symbol,_NativeScriptLeakProbeDeclineIsolates",
+					"-Wl,-exported_symbol,_NativeScriptLeakProbeSummarizeSnapshot",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = org.nativescript.NativeScriptLeakProbe;
 				PRODUCT_NAME = "$(TARGET_NAME:c99extidentifier)";
@@ -3867,6 +3868,7 @@
 					Foundation,
 					"-Wl,-exported_symbol,_NativeScriptLeakProbeConnect",
 					"-Wl,-exported_symbol,_NativeScriptLeakProbeDeclineIsolates",
+					"-Wl,-exported_symbol,_NativeScriptLeakProbeSummarizeSnapshot",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = org.nativescript.NativeScriptLeakProbe;
 				PRODUCT_NAME = "$(TARGET_NAME:c99extidentifier)";

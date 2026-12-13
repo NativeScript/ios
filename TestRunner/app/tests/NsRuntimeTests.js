@@ -17,6 +17,7 @@ describe("ns:runtime", function () {
             "getExternalSize",
             "getWrapperClassCounts",
             "getWrapperLifetimeStats",
+            "prepareHeapSnapshot",
             "setConfig",
             "setExternalSize",
         ]);

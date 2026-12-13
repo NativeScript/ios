@@ -244,6 +244,14 @@ void GetWrapperClassCountsCallback(const FunctionCallbackInfo<Value>& info) {
   ThrowAbsent(info.GetIsolate(), "getWrapperClassCounts");
 }
 
+void PrepareHeapSnapshotCallback(const FunctionCallbackInfo<Value>& info) {
+  if (const Probe* probe = AttachedProbe(info.GetIsolate())) {
+    probe->prepareHeapSnapshot(info);
+    return;
+  }
+  ThrowAbsent(info.GetIsolate(), "prepareHeapSnapshot");
+}
+
 }  // namespace
 
 void LeakProbe::Init(Isolate* isolate) {
@@ -263,11 +271,15 @@ bool LeakProbe::RegisterFunctions(Local<Context> context, Local<Object> binding)
   Isolate* isolate = Isolate::GetCurrent();
   Local<v8::Function> counts;
   Local<v8::Function> cycles;
+  Local<v8::Function> prepare;
   return v8::Function::New(context, GetWrapperClassCountsCallback).ToLocal(&counts) &&
          v8::Function::New(context, FindLeakCyclesCallback).ToLocal(&cycles) &&
+         v8::Function::New(context, PrepareHeapSnapshotCallback).ToLocal(&prepare) &&
          binding->Set(context, ToV8String(isolate, "getWrapperClassCounts"), counts)
              .FromMaybe(false) &&
-         binding->Set(context, ToV8String(isolate, "findLeakCycles"), cycles).FromMaybe(false);
+         binding->Set(context, ToV8String(isolate, "findLeakCycles"), cycles).FromMaybe(false) &&
+         binding->Set(context, ToV8String(isolate, "prepareHeapSnapshot"), prepare)
+             .FromMaybe(false);
 }
 
 }  // namespace tns
