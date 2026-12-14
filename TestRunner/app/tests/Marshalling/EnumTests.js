@@ -54,6 +54,25 @@ describe(module.id, function () {
         expect(CLAuthorizationStatus.kCLAuthorizationStatusRestricted).toBe(1);
     });
 
+    it("enums are frozen", function () {
+        "use strict";
+        expect(Object.isFrozen(TNSEnums)).toBe(true);
+        expect(function () { TNSEnums.TNSEnum1 = 5; }).toThrowError(TypeError);
+        expect(function () { TNSEnums.Extra = 5; }).toThrowError(TypeError);
+        expect(TNSEnums.TNSEnum1).toBe(-1);
+        expect(TNSEnums.Extra).toBeUndefined();
+    });
+
+    it("enums with many members keep every name and reverse mapping", function () {
+        expect(UIViewContentMode.ScaleToFill).toBe(0);
+        expect(UIViewContentMode.BottomRight).toBe(12);
+        expect(UIViewContentMode.UIViewContentModeScaleAspectFit).toBe(1);
+        expect(UIViewContentMode.UIViewContentModeBottomRight).toBe(12);
+        expect(UIViewContentMode[1]).toBe("UIViewContentModeScaleAspectFit");
+        expect(UIViewContentMode[12]).toBe("UIViewContentModeBottomRight");
+        expect(Object.keys(UIViewContentMode).length).toBe(39);
+    });
+
     it("UIKit enums", function () {
         expect(UIPageViewControllerNavigationOrientation.Horizontal).toBe(0);
         expect(UIPageViewControllerTransitionStyle.Scroll).toBe(1);

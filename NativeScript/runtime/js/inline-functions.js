@@ -3,6 +3,7 @@ const {
     FunctionPrototypeApply,
     ObjectAssign,
     ObjectDefineProperty,
+    ObjectFreeze,
     ObjectGetOwnPropertyDescriptor,
     ObjectKeys,
 } = primordials;
@@ -110,6 +111,20 @@ ObjectAssign(global, {
 
 });
 
+// Defined, not assigned: computed-key stores (result[key] = value) switch V8
+// objects to slow dictionary properties past ~20 names, which many UIKit
+// enums exceed. The null prototype keeps an Object.prototype "get"/"set"
+// from turning the descriptor into an accessor.
+function defineEnumMember(target, key, value) {
+    ObjectDefineProperty(target, key, {
+        __proto__: null,
+        value: value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+    });
+}
+
 ObjectDefineProperty(global, "__tsEnum", {
     writable: false,
     enumerable: false,
@@ -121,9 +136,9 @@ ObjectDefineProperty(global, "__tsEnum", {
         var keys = ObjectKeys(obj);
         for (var i = 0; i < keys.length; i++) {
             var key = keys[i];
-            result[key] = obj[key];
-            result[obj[key]] = key;
+            defineEnumMember(result, key, obj[key]);
+            defineEnumMember(result, obj[key], key);
         }
-        return result;
+        return ObjectFreeze(result);
     }
 });
