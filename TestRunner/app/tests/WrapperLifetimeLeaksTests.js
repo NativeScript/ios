@@ -517,6 +517,15 @@ describe("Wrapper lifetime leak cycles", function () {
             });
         });
 
+        // The prepared snapshot's run keeps retains on what it modeled until a
+        // posted task frees it, and that task has not run yet here.
+        it("reports a leak right after a prepared snapshot", function () {
+            expect(runtime.prepareHeapSnapshot()).toEqual({ armed: true });
+            expect(TNSLeakProbeSnapshotSummary().objectForKey("edges")).toBeGreaterThan(0);
+            var report = runtime.findLeakCycles();
+            expect(cyclesNaming(report, "TNSLeakBlockCycle").length).toBeGreaterThan(0);
+        });
+
         it("reports an over-explained object's cycle only when strict, marked uncertain", function () {
             var found = cyclesNaming(reports.strict, "TNSLeakUnexplained");
             expect(found.length > 0).toBe(rooted || canary);

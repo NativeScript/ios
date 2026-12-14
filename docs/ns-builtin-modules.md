@@ -413,6 +413,11 @@ isolate shuts down). One snapshot takes the arming, or none once `timeoutMs`
 `findLeakCycles`' own snapshot neither takes nor clears it. V8's object ids
 are kept, so DevTools can still compare snapshots.
 
+Call both from the runtime's thread. Called from JS running on another thread
+(a native callback on a background queue), they can only schedule the releases
+queued for the runtime's thread, so the snapshot or report that follows can
+still include objects those releases would free.
+
 | option | effect |
 |---|---|
 | `strict: true` | Objects with *fewer* retains than references found (some found reference does not own: an MRC `assign` ivar, weak storage) are not treated as owned from outside, so cycles through them are reported too, with `uncertain: true` and the reasons. Every cycle the default run finds on the same heap is reported first, as that run reports it. |

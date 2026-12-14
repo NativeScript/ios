@@ -1699,6 +1699,8 @@ bool HasObjectIds(HeapProfiler* profiler, Local<Context> context) {
 // (retain accounting, root, reached), to explain a missing or unexpected cycle.
 MaybeLocal<Object> FindLeakCycles(Isolate* isolate, Local<Context> context, bool strict,
                                   const std::vector<std::string>& inspect = {}) {
+  // A spent run's retains would read as owners from outside.
+  FreeSpentRuns(isolate, nullptr);
   // First: the drains run JS, which can define classes and build wrappers.
   Settle(isolate);
   ProbeRun run;
