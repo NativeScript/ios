@@ -189,6 +189,8 @@ describe("primordials", function () {
             withTampered([
                 [Object, "create"],
                 [Object, "keys"],
+                [Object, "defineProperty"],
+                [Object, "freeze"],
                 [Object, "setPrototypeOf"],
                 [Object.prototype, "hasOwnProperty"],
                 [Function.prototype, "call"],
@@ -205,5 +207,21 @@ describe("primordials", function () {
         expect(Derived.staticMember).toBe(1);
         expect(enumerated.First).toBe(0);
         expect(enumerated[0]).toBe("First");
+    });
+
+    it("__tsEnum defines data members while Object.prototype has get/set", function () {
+        let enumerated = null;
+        try {
+            Object.prototype.get = function () { return "accessor"; };
+            Object.prototype.set = function () { };
+            enumerated = global.__tsEnum({ First: 0, Second: 1 });
+        } finally {
+            delete Object.prototype.get;
+            delete Object.prototype.set;
+        }
+
+        expect(enumerated.First).toBe(0);
+        expect(enumerated[1]).toBe("Second");
+        expect(Object.getOwnPropertyDescriptor(enumerated, "First").value).toBe(0);
     });
 });
