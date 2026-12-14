@@ -1,0 +1,9 @@
+{
+  "name": "sdk-typings-check",
+  "private": true,
+  "description": "Type-checks the iOS SDK typings tools/sdk-typings/generate.sh writes.",
+  "type": "module",
+  "devDependencies": {
+    "typescript": "6.0.3"
+  }
+}
