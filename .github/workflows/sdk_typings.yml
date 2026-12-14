@@ -6,7 +6,6 @@ name: iOS SDK typings
 # types-ios-modules (ns:native/ios/<Module> modules plus the same globals).
 # Runs only when dispatched. See tools/sdk-typings/generate.sh.
 on:
-  pull_request:
   workflow_dispatch:
     inputs:
       runner:
@@ -22,14 +21,14 @@ permissions:
 jobs:
   generate:
     name: Generate
-    runs-on: ${{ inputs.runner || 'xcode-27' }}
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 60
     env:
       OUT: ${{ github.workspace }}/sdk-typings
     steps:
       - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
         with:
-          xcode-version: ${{ inputs.xcode-version || 'latest-stable' }}
+          xcode-version: ${{ inputs.xcode-version }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

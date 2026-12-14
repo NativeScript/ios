@@ -52,6 +52,8 @@ REQUIRED=(ObjectiveC Foundation CoreFoundation CoreGraphics QuartzCore UIKit Dar
 MIN_MODULES=150
 
 rm -rf "$OUT"
+mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd)
 RAW="$OUT/raw"
 mkdir -p "$RAW"
 
