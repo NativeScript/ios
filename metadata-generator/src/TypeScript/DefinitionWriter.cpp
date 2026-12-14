@@ -18,6 +18,16 @@ static std::unordered_set<std::string> hiddenMethods = {
     "retain",        "release", "autorelease",
     "allocWithZone", "zone",    "countByEnumeratingWithStateObjectsCount"};
 
+// Text placed inside a /* */ comment: a type may carry its own comment
+// (`any /* Protocol */`), whose terminator would end the enclosing one.
+static std::string insideBlockComment(std::string text) {
+  for (size_t at = text.find("*/"); at != std::string::npos;
+       at = text.find("*/", at)) {
+    text.replace(at, 2, "* /");
+  }
+  return text;
+}
+
 static std::unordered_set<std::string> bannedIdentifiers = {"function",
                                                             "arguments", "in"};
 
@@ -557,8 +567,8 @@ void DefinitionWriter::forEachClassMember(
                 if (!signature.empty() && signature.back() == ';') {
                   signature.pop_back();
                 }
-                return method->jsName + ": any; /* " + signature + " */" +
-                       suffix;
+                return method->jsName + ": any; /* " +
+                       insideBlockComment(signature) + " */" + suffix;
               },
               [&]() {
                 return _docSet.getCommentFor(method, owner).toString("\t");
@@ -1364,7 +1374,7 @@ std::string DefinitionWriter::writeProperty(PropertyMeta* meta,
 
   std::string returnType = tsifyType(*meta->getter->signature[0]);
   if (optOutTypeChecking) {
-    output << ": any; /*" << returnType << " */";
+    output << ": any; /*" << insideBlockComment(returnType) << " */";
   } else {
     output << ": " << returnType << ";";
   }
