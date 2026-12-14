@@ -524,6 +524,14 @@ void DefinitionWriter::forEachClassMember(
     *initializerTokenTypesOut = std::move(initializerTokenTypes);
   }
 
+  // A method named like an inherited property shadows it on the prototype, so
+  // JS sees a function there; TypeScript cannot override a property with a
+  // method, so the method is written as an untyped property instead.
+  CompoundMemberMap<PropertyMeta> shadowableInstanceProperties(
+      protocolInheritedInstanceProperties);
+  getInheritedMembersRecursive(meta, nullptr, nullptr, nullptr,
+                               &shadowableInstanceProperties);
+
   for (auto& methodPair : compoundInstanceMethods) {
     if (ownInstanceProperties.find(methodPair.first) !=
         ownInstanceProperties.end()) {
@@ -532,9 +540,25 @@ void DefinitionWriter::forEachClassMember(
 
     MethodMeta* method = methodPair.second.second;
     BaseClassMeta* owner = methodPair.second.first;
+    bool shadowsProperty = shadowableInstanceProperties.find(methodPair.first) !=
+                           shadowableInstanceProperties.end();
     callback({ClassMember::Instance, method, owner, true,
-              [&]() {
-                return writeMethod(methodPair, meta, immediateProtocols, true);
+              [&, shadowsProperty]() {
+                std::string output =
+                    writeMethod(methodPair, meta, immediateProtocols, true);
+                if (!shadowsProperty || output.empty()) {
+                  return output;
+                }
+                size_t comment = output.find(" // inherited from ");
+                std::string signature = output.substr(0, comment);
+                std::string suffix = comment == std::string::npos
+                                         ? std::string()
+                                         : output.substr(comment);
+                if (!signature.empty() && signature.back() == ';') {
+                  signature.pop_back();
+                }
+                return method->jsName + ": any; /* " + signature + " */" +
+                       suffix;
               },
               [&]() {
                 return _docSet.getCommentFor(method, owner).toString("\t");
@@ -890,8 +914,7 @@ std::string DefinitionWriter::propertyLine(
   }
   std::string declaration =
       writeProperty(propertyMeta, target, optOutTypeChecking);
-  // The global output keeps writing the bare modifiers of a hidden property.
-  if (declaration.empty() && _scope) {
+  if (declaration.empty()) {
     return std::string();
   }
   output << declaration;
