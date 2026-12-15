@@ -25,8 +25,8 @@ INCLUDED_SOURCE_FILE_NAMES[sdk=*] = $(inherited) $(NS_EMBEDDED_DEBUG_FRAMEWORKS)
 // * Uncomment this setting to generate TypeScript declarations for the iOS SDK and all linked libraries.
 // * They will be generated on each build, so you can find them after running "ns build ios" in "YOUR_APP/platforms/ios".
 // NS_TYPESCRIPT_DECLARATIONS_PATH = $(SRCROOT)/typescript-declarations
-// * Their form: modules (default) for ns:native modules with their global aliases, global for the
-// * objc!<Module>.d.ts global declarations only, or both for the modules plus objc! files referencing them.
+// * Their form: modules (default) for ns:native modules only, global for the objc!<Module>.d.ts global
+// * declarations only, or moduleGlobalCompat for the modules plus their global aliases, with objc! files referencing those.
 // NS_TYPESCRIPT_DECLARATIONS_FORMAT = modules
 
 // * Uncomment this setting to generate human readable metadata for the iOS SDK and all linked libraries.

@@ -116,12 +116,12 @@ enable_modules = env_bool("CLANG_ENABLE_MODULES")
 preprocessor_defs = env_or_empty("GCC_PREPROCESSOR_DEFINITIONS")
 preprocessor_defs_parsed = map_and_list((lambda s: "-D" + s), shlex.split(preprocessor_defs, '\''))
 typescript_output_folder = env_or_none("NS_TYPESCRIPT_DECLARATIONS_PATH") or env_or_none("TNS_TYPESCRIPT_DECLARATIONS_PATH")
-# modules: ns:native modules with their global aliases. global: the objc! global declarations only.
-# both: modules, plus objc! files referencing the modules' global aliases.
+# modules: ns:native modules only. global: the objc! global declarations only. moduleGlobalCompat: the modules,
+# plus their global aliases and objc! files referencing those.
 typescript_format = (env_or_none("NS_TYPESCRIPT_DECLARATIONS_FORMAT") or env_or_none("TNS_TYPESCRIPT_DECLARATIONS_FORMAT")
                      or "modules").lower()
-if typescript_output_folder is not None and typescript_format not in ("modules", "global", "both"):
-    print("Error: unknown TypeScript declarations format '{}': use modules, global or both.".format(typescript_format))
+if typescript_output_folder is not None and typescript_format not in ("modules", "global", "moduleglobalcompat"):
+    print("Error: unknown TypeScript declarations format '{}': use modules, global or moduleGlobalCompat.".format(typescript_format))
     sys.exit(1)
 docset_path = os.path.join(os.path.expanduser("~"),
                            "Library/Developer/Shared/Documentation/DocSets/com.apple.adc.documentation.{}.docset"
@@ -139,6 +139,13 @@ def remove_typescript_declarations(folder):
         generated = name in ("index.d.ts", "globals.d.ts") or \
             (name.endswith(".d.ts") and name.startswith(("objc!", "ns!", "global!")))
         if generated:
+            os.remove(os.path.join(folder, name))
+
+
+# The generator always writes the aliases with the modules.
+def remove_global_aliases(folder):
+    for name in os.listdir(folder):
+        if name == "globals.d.ts" or (name.startswith("global!") and name.endswith(".d.ts")):
             os.remove(os.path.join(folder, name))
 
 
@@ -228,8 +235,11 @@ def generate_metadata(arch):
         print(error_stream_content)
         sys.exit(1)
 
-    if current_typescript_output_folder is not None and typescript_format == "both":
-        write_global_entries(current_typescript_output_folder)
+    if current_typescript_output_folder is not None:
+        if typescript_format == "modules":
+            remove_global_aliases(current_typescript_output_folder)
+        elif typescript_format == "moduleglobalcompat":
+            write_global_entries(current_typescript_output_folder)
 
     # Generated during linking, but also an input of the link (-sectcreate):
     # replacing unchanged metadata would make Xcode relink on every build.
