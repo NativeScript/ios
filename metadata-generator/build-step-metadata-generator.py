@@ -116,11 +116,37 @@ enable_modules = env_bool("CLANG_ENABLE_MODULES")
 preprocessor_defs = env_or_empty("GCC_PREPROCESSOR_DEFINITIONS")
 preprocessor_defs_parsed = map_and_list((lambda s: "-D" + s), shlex.split(preprocessor_defs, '\''))
 typescript_output_folder = env_or_none("NS_TYPESCRIPT_DECLARATIONS_PATH") or env_or_none("TNS_TYPESCRIPT_DECLARATIONS_PATH")
+# modules: ns:native modules with their global aliases. global: the objc! global declarations only.
+# both: modules, plus objc! files referencing the modules' global aliases.
+typescript_format = (env_or_none("NS_TYPESCRIPT_DECLARATIONS_FORMAT") or env_or_none("TNS_TYPESCRIPT_DECLARATIONS_FORMAT")
+                     or "modules").lower()
+if typescript_output_folder is not None and typescript_format not in ("modules", "global", "both"):
+    print("Error: unknown TypeScript declarations format '{}': use modules, global or both.".format(typescript_format))
+    sys.exit(1)
 docset_path = os.path.join(os.path.expanduser("~"),
                            "Library/Developer/Shared/Documentation/DocSets/com.apple.adc.documentation.{}.docset"
                            .format(docset_platform))
 yaml_output_folder = env_or_none("NS_DEBUG_METADATA_PATH") or env_or_none("TNS_DEBUG_METADATA_PATH")
 strict_includes = env_or_none("NS_DEBUG_METADATA_STRICT_INCLUDES") or env_or_none("TNS_DEBUG_METADATA_STRICT_INCLUDES")
+
+
+# Files of modules no longer used would otherwise stay and still be included, and the objc! global
+# form clashes with the module form's global aliases.
+def remove_typescript_declarations(folder):
+    if not os.path.isdir(folder):
+        return
+    for name in os.listdir(folder):
+        generated = name in ("index.d.ts", "globals.d.ts") or \
+            (name.endswith(".d.ts") and name.startswith(("objc!", "ns!", "global!")))
+        if generated:
+            os.remove(os.path.join(folder, name))
+
+
+def write_global_entries(folder):
+    for name in os.listdir(folder):
+        if name.startswith("global!") and name.endswith(".d.ts"):
+            entry = os.path.join(folder, "objc!" + name[len("global!"):])
+            save_stream_to_file(entry, "/// <reference path=\"./{}\" />\n".format(name))
 
 
 def save_stream_to_file(filename, stream):
@@ -141,10 +167,13 @@ def generate_metadata(arch):
         generator_call.extend(["-strict-includes={}".format(strict_includes)])
 
     # optionally add typescript output folder
+    current_typescript_output_folder = None
     if typescript_output_folder is not None:
         current_typescript_output_folder = os.path.join(typescript_output_folder, arch)
-        generator_call.extend(["-output-typescript", current_typescript_output_folder])
-        print("Generating TypeScript declarations in: \"{}\"".format(current_typescript_output_folder))
+        remove_typescript_declarations(current_typescript_output_folder)
+        typescript_option = "-output-typescript" if typescript_format == "global" else "-output-typescript-modules"
+        generator_call.extend([typescript_option, current_typescript_output_folder])
+        print("Generating TypeScript declarations ({}) in: \"{}\"".format(typescript_format, current_typescript_output_folder))
 
     # optionally add yaml output folder
     current_yaml_output_folder = None
@@ -198,6 +227,9 @@ def generate_metadata(arch):
         print("Error: Unable to generate metadata for {}.".format(arch))
         print(error_stream_content)
         sys.exit(1)
+
+    if current_typescript_output_folder is not None and typescript_format == "both":
+        write_global_entries(current_typescript_output_folder)
 
     # Generated during linking, but also an input of the link (-sectcreate):
     # replacing unchanged metadata would make Xcode relink on every build.
