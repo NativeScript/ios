@@ -43,6 +43,11 @@ static std::unordered_set<std::string> reservedWords = {
     "super",     "switch",     "this",      "throw",   "true",       "try",
     "typeof",    "var",        "void",      "while",   "with",       "yield"};
 
+// Names a type alias can't take, besides the reserved words.
+static std::unordered_set<std::string> predefinedTypeNames = {
+    "any",    "bigint", "boolean", "never",     "number",
+    "object", "string", "symbol",  "undefined", "unknown"};
+
 static const char* nativeModulePrefix = "ns:native/ios/";
 
 static std::string moduleFileName(const std::string& module) {
@@ -2034,6 +2039,25 @@ std::string DefinitionWriter::writeGlobalShim(
         output << "declare namespace " << name << " { type Initializers"
                << parameters << " = " << source << "." << meta->jsName
                << ".Initializers" << arguments << "; }" << std::endl;
+      } else if (meta->is(MetaType::Enum)) {
+        // Keeps member types (`let mode: UIViewContentMode.Redraw`) working
+        // through the alias, as they do with the global const enum.
+        EnumMeta& enumMeta = meta->as<EnumMeta>();
+        std::vector<EnumField>& fields = enumMeta.swiftNameFields.size() != 0
+                                             ? enumMeta.swiftNameFields
+                                             : enumMeta.fullNameFields;
+        std::ostringstream members;
+        for (EnumField& field : fields) {
+          if (!reservedWords.count(field.name) &&
+              !predefinedTypeNames.count(field.name)) {
+            members << " type " << field.name << " = " << source << "."
+                    << meta->jsName << "." << field.name << ";";
+          }
+        }
+        if (!members.str().empty()) {
+          output << "declare namespace " << name << " {" << members.str()
+                 << " }" << std::endl;
+        }
       }
     }
   }
@@ -2042,7 +2066,7 @@ std::string DefinitionWriter::writeGlobalShim(
 
 std::map<std::string, std::string> DefinitionWriter::writeModules(
     std::vector<ModuleMetas>& modules, TypeFactory& typeFactory,
-    const std::string& docSetPath) {
+    const std::string& docSetPath, bool globalAliases) {
   ModuleSet moduleSet;
   for (ModuleMetas& module : modules) {
     std::string name = module.first->getFullModuleName();
@@ -2121,6 +2145,10 @@ std::map<std::string, std::string> DefinitionWriter::writeModules(
     files[file] = writeModuleFile(name, moduleSet);
     index << "/// <reference path=\"./" << file << "\" />" << std::endl;
   }
+  files["index.d.ts"] = index.str();
+  if (!globalAliases) {
+    return files;
+  }
   // The shims are a separate entry: they double the declarations a program
   // loads, so only programs still using the global names should pay for them.
   // Each one also stands alone, aliasing what its module exports: it
@@ -2145,7 +2173,6 @@ std::map<std::string, std::string> DefinitionWriter::writeModules(
     globals << "/// <reference path=\"./" << globalFileName(name) << "\" />"
             << std::endl;
   }
-  files["index.d.ts"] = index.str();
   files["globals.d.ts"] = globals.str();
   return files;
 }

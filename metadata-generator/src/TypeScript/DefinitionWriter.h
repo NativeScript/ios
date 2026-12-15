@@ -26,10 +26,11 @@ class DefinitionWriter : Meta::MetaVisitor {
   // `ns!<Module>.d.ts` declares the module (and the members its categories
   // add to other modules' classes), `global!<Module>.d.ts` aliases its
   // declarations as globals. `index.d.ts` references every module file;
-  // `globals.d.ts` references index.d.ts and every alias file.
+  // `globals.d.ts` references index.d.ts and every alias file. Without
+  // `globalAliases`, neither the alias files nor globals.d.ts are written.
   static std::map<std::string, std::string> writeModules(
       std::vector<ModuleMetas>& modules, Meta::TypeFactory& typeFactory,
-      const std::string& docSetPath);
+      const std::string& docSetPath, bool globalAliases);
 
   static bool applyManualChanges;
 

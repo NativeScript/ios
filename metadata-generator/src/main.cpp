@@ -33,8 +33,15 @@ llvm::cl::opt<string> cla_outputDtsFolder("output-typescript", llvm::cl::desc("S
 llvm::cl::opt<string> cla_outputDtsModulesFolder(
     "output-typescript-modules",
     llvm::cl::desc("Specify the output folder for the .d.ts files of the "
-                   "ns:native/ios/<Module> modules and their global aliases"),
+                   "ns:native/ios/<Module> modules and, unless "
+                   "-output-typescript-global-aliases=false, their global "
+                   "aliases"),
     llvm::cl::value_desc("<dir_path>"));
+llvm::cl::opt<bool> cla_outputDtsGlobalAliases(
+    "output-typescript-global-aliases",
+    llvm::cl::desc("With -output-typescript-modules, whether to also write "
+                   "the global!<Module>.d.ts aliases and globals.d.ts"),
+    llvm::cl::init(true));
 llvm::cl::opt<string> cla_docSetFile("docset-path", llvm::cl::desc("Specify the path to the iOS SDK docset package"), llvm::cl::value_desc("<file_path>"));
 llvm::cl::opt<string> cla_blackListModuleRegexesFile("blacklist-modules-file", llvm::cl::desc("Specify the metadata entries blacklist file containing regexes of module names on each line"), llvm::cl::value_desc("file_path"));
 llvm::cl::opt<string> cla_whiteListModuleRegexesFile("whitelist-modules-file", llvm::cl::desc("Specify the metadata entries whitelist file containing regexes of module names on each line"), llvm::cl::value_desc("file_path"));
@@ -180,7 +187,7 @@ public:
      std::map<std::string, std::string> files =
          TypeScript::DefinitionWriter::writeModules(
              metasByModules, _visitor.getMetaFactory().getTypeFactory(),
-             docSetPath);
+             docSetPath, cla_outputDtsGlobalAliases);
      for (auto& entry : files) {
        llvm::SmallString<128> path;
        llvm::sys::path::append(path, cla_outputDtsModulesFolder, entry.first);
