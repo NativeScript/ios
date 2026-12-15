@@ -2009,7 +2009,7 @@ std::string DefinitionWriter::writeGlobalShim(
 
 std::map<std::string, std::string> DefinitionWriter::writeModules(
     std::vector<ModuleMetas>& modules, TypeFactory& typeFactory,
-    const std::string& docSetPath) {
+    const std::string& docSetPath, bool globalAliases) {
   ModuleSet moduleSet;
   for (ModuleMetas& module : modules) {
     std::string name = module.first->getFullModuleName();
@@ -2088,6 +2088,10 @@ std::map<std::string, std::string> DefinitionWriter::writeModules(
     files[file] = writeModuleFile(name, moduleSet);
     index << "/// <reference path=\"./" << file << "\" />" << std::endl;
   }
+  files["index.d.ts"] = index.str();
+  if (!globalAliases) {
+    return files;
+  }
   // The shims are a separate entry: they double the declarations a program
   // loads, so only programs still using the global names should pay for them.
   // Each one also stands alone, aliasing what its module exports: it
@@ -2112,7 +2116,6 @@ std::map<std::string, std::string> DefinitionWriter::writeModules(
     globals << "/// <reference path=\"./" << globalFileName(name) << "\" />"
             << std::endl;
   }
-  files["index.d.ts"] = index.str();
   files["globals.d.ts"] = globals.str();
   return files;
 }

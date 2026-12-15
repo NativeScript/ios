@@ -142,13 +142,6 @@ def remove_typescript_declarations(folder):
             os.remove(os.path.join(folder, name))
 
 
-# The generator always writes the aliases with the modules.
-def remove_global_aliases(folder):
-    for name in os.listdir(folder):
-        if name == "globals.d.ts" or (name.startswith("global!") and name.endswith(".d.ts")):
-            os.remove(os.path.join(folder, name))
-
-
 def write_global_entries(folder):
     for name in os.listdir(folder):
         if name.startswith("global!") and name.endswith(".d.ts"):
@@ -180,6 +173,8 @@ def generate_metadata(arch):
         remove_typescript_declarations(current_typescript_output_folder)
         typescript_option = "-output-typescript" if typescript_format == "global" else "-output-typescript-modules"
         generator_call.extend([typescript_option, current_typescript_output_folder])
+        if typescript_format == "modules":
+            generator_call.append("-output-typescript-global-aliases=false")
         print("Generating TypeScript declarations ({}) in: \"{}\"".format(typescript_format, current_typescript_output_folder))
 
     # optionally add yaml output folder
@@ -235,11 +230,8 @@ def generate_metadata(arch):
         print(error_stream_content)
         sys.exit(1)
 
-    if current_typescript_output_folder is not None:
-        if typescript_format == "modules":
-            remove_global_aliases(current_typescript_output_folder)
-        elif typescript_format == "moduleglobalcompat":
-            write_global_entries(current_typescript_output_folder)
+    if current_typescript_output_folder is not None and typescript_format == "moduleglobalcompat":
+        write_global_entries(current_typescript_output_folder)
 
     # Generated during linking, but also an input of the link (-sectcreate):
     # replacing unchanged metadata would make Xcode relink on every build.
