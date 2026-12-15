@@ -16,6 +16,7 @@ const {
   getWrapperLifetimeStats,
   getWrapperClassCounts,
   findLeakCycles,
+  prepareHeapSnapshot,
 } = binding;
 const { ObjectFreeze } = primordials;
 
@@ -27,4 +28,5 @@ exports.getExternalSize = getExternalSize;
 exports.getWrapperLifetimeStats = getWrapperLifetimeStats;
 exports.getWrapperClassCounts = getWrapperClassCounts;
 exports.findLeakCycles = findLeakCycles;
+exports.prepareHeapSnapshot = prepareHeapSnapshot;
 ObjectFreeze(exports);

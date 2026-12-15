@@ -106,6 +106,7 @@ defined and validated natively; the module surface is a thin frozen wrapper.
 | `getWrapperLifetimeStats()` | Wrapper lifetime counters for the calling isolate (see [Wrapper lifetime counters](#wrapper-lifetime-counters)). |
 | `getWrapperClassCounts()` | Live wrappers per native class for the calling isolate (see [Leak diagnostics](#leak-diagnostics)). |
 | `findLeakCycles({ strict, inspect })` | JS ↔ native reference cycles keeping native objects alive (see [Leak diagnostics](#leak-diagnostics)). |
+| `prepareHeapSnapshot({ strict, timeoutMs })` | Gives the next heap snapshot of the calling isolate, DevTools' included, the native graph `findLeakCycles` walks (see [Leak diagnostics](#leak-diagnostics)). |
 
 `escapeException`, `setExternalSize` and `getExternalSize` are also members of the global `interop` (see
 [The global `interop`](#the-global-interop)); the module and the global hold
@@ -367,8 +368,9 @@ releases for leaks: a JS ↔ native cycle that `"resurrecting"` broke by
 releasing a native object under live JS stays alive. Two tools find them.
 
 Both live in `NativeScriptLeakProbe.framework`, which app templates embed in
-debug builds only (it is in `NS_DEBUG_FRAMEWORKS`). Without it, both functions
-throw an `Error` that names the framework, heap snapshots carry no native
+debug builds only (it is in `NS_DEBUG_FRAMEWORKS`). Without it,
+`getWrapperClassCounts`, `findLeakCycles` and `prepareHeapSnapshot` throw an
+`Error` that names the framework, heap snapshots carry no native
 objects, and the triggers below are off, `"leakProbe": true` included. To ship
 it in other builds, add `NativeScriptLeakProbe.framework` to
 `NS_SHIP_DEBUG_FRAMEWORKS` in the app's `build.xcconfig`.
@@ -395,8 +397,26 @@ retain count exceeds the retains found in that graph; everything else is
 marked from the V8 roots, and cycles among what stays unmarked are reported. A
 `WeakMap` value is marked only once both its key and its map are. Every heap
 snapshot, DevTools' included, carries the runtime's edges while the framework
-is embedded, except `ns:block-callback`: only `findLeakCycles` walks native
-memory, which is where it finds JS blocks.
+is embedded, except `ns:block-callback`: JS blocks are found only by walking
+native memory, which `findLeakCycles` and `prepareHeapSnapshot` do.
+
+`prepareHeapSnapshot({ strict, timeoutMs })` has the next heap snapshot anyone
+takes of the calling isolate walked the same way, so DevTools' Memory panel
+shows the native objects wrapped ones own, their sizes, the owning edges
+between them, `ns:block-callback`, and as roots the native objects owned from
+outside. A DevTools client sends `Runtime.evaluate` of
+`require("ns:runtime").prepareHeapSnapshot()` right before
+`HeapProfiler.takeHeapSnapshot`. It runs the same collections and releases as
+`findLeakCycles` first, and returns `{ armed: true }` (`false` only while the
+isolate shuts down). One snapshot takes the arming, or none once `timeoutMs`
+(default 30000) has passed; calling again re-arms with the new options.
+`findLeakCycles`' own snapshot neither takes nor clears it. V8's object ids
+are kept, so DevTools can still compare snapshots.
+
+Call both from the runtime's thread. Called from JS running on another thread
+(a native callback on a background queue), they can only schedule the releases
+queued for the runtime's thread, so the snapshot or report that follows can
+still include objects those releases would free.
 
 | option | effect |
 |---|---|

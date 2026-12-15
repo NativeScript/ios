@@ -171,6 +171,21 @@ declare module "ns:runtime" {
     inspect?: string[];
   }
 
+  export interface PrepareHeapSnapshotOptions {
+    /**
+     * As for {@link findLeakCycles}: native objects with fewer retains than
+     * references found to them are not marked as roots.
+     */
+    strict?: boolean;
+    /** Disarms if no heap snapshot is taken within this many milliseconds. Default 30000. */
+    timeoutMs?: number;
+  }
+
+  export interface PrepareHeapSnapshotResult {
+    /** False only while the isolate is shutting down. */
+    armed: boolean;
+  }
+
   export interface LeakCycle {
     /**
      * The cycle rotated canonically, with addresses, V8 ids, element indices and
@@ -331,4 +346,27 @@ declare module "ns:runtime" {
    * `NS_SHIP_DEBUG_FRAMEWORKS` to ship it in other builds.
    */
   export function findLeakCycles(options?: LeakCycleOptions): LeakCycleReport;
+
+  /**
+   * Gives the next heap snapshot anyone takes of the calling isolate (in
+   * practice DevTools' "Take heap snapshot", after `Runtime.evaluate` of this
+   * call) the native graph {@link findLeakCycles} walks: the native objects
+   * wrapped ones own, with their sizes and the owning references between them,
+   * JS blocks' callbacks, and as roots the native objects owned from outside.
+   * Other snapshots carry only the wrapped native objects and the runtime's
+   * cross-heap edges.
+   *
+   * Runs the same collections and releases as {@link findLeakCycles} first,
+   * which can run JS-implemented `-dealloc` methods. One snapshot takes the
+   * arming, or none once `timeoutMs` has passed; calling again re-arms with
+   * the new options. {@link findLeakCycles}' own snapshot neither takes nor
+   * clears it. V8's object ids are kept, so DevTools can compare snapshots.
+   *
+   * @throws {Error} When the app does not embed `NativeScriptLeakProbe.framework`,
+   * which app templates embed in debug builds only; list it in
+   * `NS_SHIP_DEBUG_FRAMEWORKS` to ship it in other builds.
+   * @throws {TypeError} When `options` is not an object or `timeoutMs` not a number.
+   * @throws {RangeError} When `timeoutMs` is not positive and finite.
+   */
+  export function prepareHeapSnapshot(options?: PrepareHeapSnapshotOptions): PrepareHeapSnapshotResult;
 }

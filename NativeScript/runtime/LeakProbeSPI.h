@@ -23,7 +23,7 @@
 namespace tns {
 namespace leakprobe {
 
-constexpr uint32_t kVersion = 3;
+constexpr uint32_t kVersion = 4;
 
 constexpr const char* kConnectSymbol = "NativeScriptLeakProbeConnect";
 
@@ -134,9 +134,11 @@ struct Probe {
   // Called once per isolate when it starts. False leaves the isolate without
   // the probe, as if the framework were absent.
   bool (*attach)(v8::Isolate* isolate, bool mainIsolate);
-  // ns:runtime's findLeakCycles and getWrapperClassCounts.
+  // ns:runtime's findLeakCycles, getWrapperClassCounts and
+  // prepareHeapSnapshot.
   v8::FunctionCallback findLeakCycles;
   v8::FunctionCallback getWrapperClassCounts;
+  v8::FunctionCallback prepareHeapSnapshot;
 };
 
 using ConnectFunction = const Probe* (*)(const Host* host);

@@ -7,16 +7,19 @@
 // cross-heap edges (wrapper -> object retain, object -> wrapper while native
 // code owns the object and that keeps the wrapper strong or resurrects it,
 // canary object -> state, adapter -> JS object). Any snapshot gets these,
-// DevTools' included. JS block -> callback edges are added by findLeakCycles()
-// only: the runtime keeps no list of its JS blocks, and never wraps one made
-// for the same isolate, so only its native walk finds them.
+// DevTools' included. JS block -> callback edges come only with the native
+// walk below: the runtime keeps no list of its JS blocks, and never wraps one
+// made for the same isolate.
 //
-// findLeakCycles() adds the native objects reachable from those through owning
-// references (strong object ivars, collection and block storage) and runs a
+// findLeakCycles() walks native memory for its own snapshot: it adds the
+// native objects reachable from those through owning references (strong
+// object ivars, collection and block storage), with their sizes, and runs a
 // trial deletion: a native object is a root only while its retain count is not
 // explained by the graph (the runtime's own retain plus incoming owning edges);
 // the global handles that stand for native -> JS edges are not roots. What the
 // marking does not reach and that lies on a cycle is reported.
+// prepareHeapSnapshot() has the next snapshot anyone takes of the isolate,
+// DevTools' in practice, walked the same way, roots included.
 //
 // Blind spots: retains made by code without an owning ivar or storage pointer
 // (manual retain/release bookkeeping, C++ members, associated objects) read as
@@ -39,6 +42,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdarg>
 #include <deque>
 #include <map>
@@ -158,8 +162,8 @@ struct NativeEntry {
   bool block = false;
   // Wrapped by this isolate or holding JS state in it.
   bool seed = false;
-  // Retained for this isolate's wrapper. Only this isolate's thread releases
-  // that retain, and the probe runs on it: the object outlives the probe.
+  // Retained for this isolate's wrapper. That retain is released only under
+  // the isolate's Locker, which the probe holds: the object outlives the probe.
   bool held = false;
   // No longer the object that was found at this address: freed, or freed and
   // reused, while the probe ran.
@@ -207,8 +211,9 @@ struct Calibration {
   size_t layerCountOffset = 0;
 };
 
-// One findLeakCycles call. The snapshot's embedder graph callback runs on the
-// calling thread, inside TakeHeapSnapshot.
+// One findLeakCycles call, or the snapshot prepareHeapSnapshot armed. The
+// embedder graph callback runs inside TakeHeapSnapshot, on the thread holding
+// the isolate's Locker.
 struct ProbeRun {
   ProbeRun() = default;
   ProbeRun(const ProbeRun&) = delete;
@@ -248,7 +253,38 @@ struct ProbeRun {
   }
 };
 
+// findLeakCycles' run, for the snapshot it takes on this thread.
 thread_local ProbeRun* activeRun_ = nullptr;
+
+struct Triggers;
+
+// One per attached isolate, used under its Locker only.
+struct IsolateProbe {
+  IsolateProbe() = default;
+  IsolateProbe(const IsolateProbe&) = delete;
+  IsolateProbe& operator=(const IsolateProbe&) = delete;
+  ~IsolateProbe();
+
+  // prepareHeapSnapshot's arming, taken up by the next snapshot that is not
+  // findLeakCycles' own until `armedUntil`, whichever thread takes it: the
+  // inspector takes one in a task on the isolate's event loop, or at once on
+  // the thread paused in the debugger.
+  bool armed = false;
+  bool armedStrict = false;
+  std::chrono::steady_clock::time_point armedUntil;
+  // Runs of armed snapshots. V8 reads the edge labels after the embedder graph
+  // callback returns, and a last release of `retained` can run JS, so they
+  // are freed by a task posted from the callback, or by the next
+  // prepareHeapSnapshot when that task cannot be posted.
+  std::vector<std::unique_ptr<ProbeRun>> spent;
+  Poster* poster = nullptr;
+  Triggers* triggers = nullptr;
+};
+
+// Null once the isolate's teardown has begun.
+IsolateProbe* GetIsolateProbe(Isolate* isolate) {
+  return static_cast<IsolateProbe*>(host_->isolateState(isolate));
+}
 
 // A tagged pointer carries its value in the pointer itself: no heap block.
 // Only x86_64 macOS and Mac Catalyst tag the low bit.
@@ -1149,8 +1185,8 @@ bool BuildNativeGraph(Isolate* isolate, ProbeRun* run) {
       }
       return;
     }
-    // A queued retain is released only on this thread, by a drain, so it
-    // keeps the object readable until the probe ends.
+    // A queued retain is released only by a drain, under the isolate's Locker,
+    // so it keeps the object readable until the probe ends.
     uintptr_t p = reinterpret_cast<uintptr_t>(instance.object);
     if (instance.queued == 0 || IsTaggedPointer(p)) {
       return;
@@ -1250,8 +1286,7 @@ class NativeObjectNode : public EmbedderGraph::Node {
   std::string name_;
 };
 
-void BuildEmbedderGraph(Isolate* isolate, EmbedderGraph* graph, void*) {
-  ProbeRun* run = activeRun_;
+void AddToGraph(Isolate* isolate, EmbedderGraph* graph, ProbeRun* run) {
   ClassSet ownClasses;
   if (run != nullptr) {
     if (!BuildNativeGraph(isolate, run)) {
@@ -1348,6 +1383,42 @@ void BuildEmbedderGraph(Isolate* isolate, EmbedderGraph* graph, void*) {
         modeled(callback);
       }
     }
+  }
+}
+
+void FreeSpentRuns(Isolate* isolate, void*) {
+  if (IsolateProbe* probe = GetIsolateProbe(isolate)) {
+    // Releases can run JS, which can arm and take another snapshot.
+    std::vector<std::unique_ptr<ProbeRun>> spent;
+    spent.swap(probe->spent);
+  }
+}
+
+void BuildEmbedderGraph(Isolate* isolate, EmbedderGraph* graph, void*) {
+  if (activeRun_ != nullptr) {
+    AddToGraph(isolate, graph, activeRun_);
+    return;
+  }
+  IsolateProbe* probe = GetIsolateProbe(isolate);
+  if (probe == nullptr || !probe->armed) {
+    AddToGraph(isolate, graph, nullptr);
+    return;
+  }
+  probe->armed = false;
+  if (std::chrono::steady_clock::now() > probe->armedUntil) {
+    AddToGraph(isolate, graph, nullptr);
+    return;
+  }
+  auto run = std::make_unique<ProbeRun>();
+  run->strict = probe->armedStrict;
+  // Measured by prepareHeapSnapshot, outside the snapshot.
+  run->calibration = GetCalibration();
+  // Here rather than when armed: JS that ran since can have defined classes.
+  run->classes = LoadClasses();
+  AddToGraph(isolate, graph, run.get());
+  probe->spent.push_back(std::move(run));
+  if (probe->poster != nullptr) {
+    host_->post(probe->poster, FreeSpentRuns, nullptr);
   }
 }
 
@@ -1606,10 +1677,30 @@ void Settle(Isolate* isolate) {
   }
 }
 
+// `hadObjectIds`: whether V8 assigned ids before the snapshot. A snapshot
+// leaves V8 assigning ids and tracking object moves until the ids are cleared.
+// Ids that already existed belong to DevTools or allocation tracking, and stay.
+void DeleteSnapshot(HeapProfiler* profiler, const HeapSnapshot* snapshot, bool hadObjectIds) {
+  const_cast<HeapSnapshot*>(snapshot)->Delete();
+  if (profiler->GetSnapshotCount() == 0) {
+    // Frees the strings the snapshot interned.
+    profiler->DeleteAllHeapSnapshots();
+    if (!hadObjectIds) {
+      profiler->ClearObjectIds();
+    }
+  }
+}
+
+bool HasObjectIds(HeapProfiler* profiler, Local<Context> context) {
+  return profiler->GetObjectId(context->Global()) != HeapProfiler::kUnknownObjectId;
+}
+
 // `inspect` lists class-name prefixes whose native objects the report details
 // (retain accounting, root, reached), to explain a missing or unexpected cycle.
 MaybeLocal<Object> FindLeakCycles(Isolate* isolate, Local<Context> context, bool strict,
                                   const std::vector<std::string>& inspect = {}) {
+  // A spent run's retains would read as owners from outside.
+  FreeSpentRuns(isolate, nullptr);
   // First: the drains run JS, which can define classes and build wrappers.
   Settle(isolate);
   ProbeRun run;
@@ -1618,23 +1709,11 @@ MaybeLocal<Object> FindLeakCycles(Isolate* isolate, Local<Context> context, bool
   auto t0 = std::chrono::steady_clock::now();
   run.classes = LoadClasses();
   HeapProfiler* profiler = isolate->GetHeapProfiler();
-  // A snapshot leaves V8 assigning ids and tracking object moves until the
-  // ids are cleared. Ids that already existed belong to DevTools or
-  // allocation tracking, and stay.
-  bool hadObjectIds = profiler->GetObjectId(context->Global()) != HeapProfiler::kUnknownObjectId;
+  bool hadObjectIds = HasObjectIds(profiler, context);
   activeRun_ = &run;
   const HeapSnapshot* snapshot = profiler->TakeHeapSnapshot();
   activeRun_ = nullptr;
-  auto deleteSnapshot = [&]() {
-    const_cast<HeapSnapshot*>(snapshot)->Delete();
-    if (profiler->GetSnapshotCount() == 0) {
-      // Frees the strings the snapshot interned.
-      profiler->DeleteAllHeapSnapshots();
-      if (!hadObjectIds) {
-        profiler->ClearObjectIds();
-      }
-    }
-  };
+  auto deleteSnapshot = [&]() { DeleteSnapshot(profiler, snapshot, hadObjectIds); };
   auto t1 = std::chrono::steady_clock::now();
   for (auto& native : run.natives) {
     if (!native.second.changed && !StillThere(&run, native.first, native.second)) {
@@ -2054,6 +2133,66 @@ void FindLeakCyclesCallback(const FunctionCallbackInfo<Value>& info) {
   }
 }
 
+constexpr double kDefaultPrepareTimeoutMs = 30000;
+// Keeps the deadline within steady_clock's range.
+constexpr double kMaxPrepareTimeoutMs = 1e12;
+
+void PrepareHeapSnapshotCallback(const FunctionCallbackInfo<Value>& info) {
+  Isolate* isolate = info.GetIsolate();
+  Local<Context> context = isolate->GetCurrentContext();
+  bool strict = false;
+  double timeoutMs = kDefaultPrepareTimeoutMs;
+  if (info.Length() > 0 && !info[0]->IsUndefined()) {
+    if (!info[0]->IsObject()) {
+      isolate->ThrowException(Exception::TypeError(ToV8String(
+          isolate, "prepareHeapSnapshot expects ({ strict?: boolean, timeoutMs?: number })")));
+      return;
+    }
+    Local<Value> value;
+    if (!info[0].As<Object>()->Get(context, ToV8String(isolate, "strict")).ToLocal(&value)) {
+      return;
+    }
+    strict = value->BooleanValue(isolate);
+    if (!info[0].As<Object>()->Get(context, ToV8String(isolate, "timeoutMs")).ToLocal(&value)) {
+      return;
+    }
+    if (!value->IsUndefined()) {
+      if (!value->IsNumber()) {
+        isolate->ThrowException(Exception::TypeError(
+            ToV8String(isolate, "prepareHeapSnapshot: timeoutMs must be a number")));
+        return;
+      }
+      timeoutMs = value.As<Number>()->Value();
+      if (!std::isfinite(timeoutMs) || timeoutMs <= 0) {
+        isolate->ThrowException(Exception::RangeError(
+            ToV8String(isolate, "prepareHeapSnapshot: timeoutMs must be positive and finite")));
+        return;
+      }
+    }
+  }
+  IsolateProbe* probe = GetIsolateProbe(isolate);
+  if (probe != nullptr) {
+    FreeSpentRuns(isolate, nullptr);
+    // Before the deadline starts: the collections take a while.
+    Settle(isolate);
+    GetCalibration();
+    if (probe->poster == nullptr) {
+      probe->poster = host_->createPoster(isolate);
+    }
+    probe->armed = true;
+    probe->armedStrict = strict;
+    std::chrono::duration<double, std::milli> timeout(std::min(timeoutMs, kMaxPrepareTimeoutMs));
+    probe->armedUntil = std::chrono::steady_clock::now() +
+                        std::chrono::duration_cast<std::chrono::steady_clock::duration>(timeout);
+  }
+  Local<Object> result = Object::New(isolate);
+  if (result
+          ->Set(context, ToV8String(isolate, "armed"), v8::Boolean::New(isolate, probe != nullptr))
+          .FromMaybe(false)) {
+    info.GetReturnValue().Set(result);
+  }
+}
+
 // ---- Triggers ------------------------------------------------------------
 
 bool TriggersEnabled() {
@@ -2230,7 +2369,8 @@ struct Triggers {
 };
 
 void OnMemoryWarning(Isolate* isolate) {
-  Triggers* triggers = static_cast<Triggers*>(host_->isolateState(isolate));
+  IsolateProbe* probe = GetIsolateProbe(isolate);
+  Triggers* triggers = probe != nullptr ? probe->triggers : nullptr;
   if (triggers == nullptr) {
     return;
   }
@@ -2282,18 +2422,21 @@ void RunTrigger(Isolate* isolate, void* trigger) {
   }
 }
 
-void InstallTriggers(Isolate* isolate) {
+IsolateProbe::~IsolateProbe() {
+  delete triggers;
+  if (poster != nullptr) {
+    host_->destroyPoster(poster);
+  }
+}
+
+void InstallTriggers(Isolate* isolate, IsolateProbe* probe) {
   Poster* poster = host_->createPoster(isolate);
   if (poster == nullptr) {
     return;
   }
   Triggers* triggers = new Triggers();
   triggers->gate->poster = poster;
-  if (!host_->setIsolateState(isolate, triggers,
-                              [](void* state) { delete static_cast<Triggers*>(state); })) {
-    delete triggers;
-    return;
-  }
+  probe->triggers = triggers;
   std::shared_ptr<TriggerGate> gate = triggers->gate;
 
   // By name: the framework does not link UIKit.
@@ -2331,10 +2474,58 @@ bool Attach(Isolate* isolate, bool mainIsolate) {
   if (declineIsolates_.load()) {
     return false;
   }
-  isolate->GetHeapProfiler()->AddBuildEmbedderGraphCallback(BuildEmbedderGraph, nullptr);
-  if (mainIsolate && TriggersEnabled()) {
-    InstallTriggers(isolate);
+  IsolateProbe* probe = new IsolateProbe();
+  if (!host_->setIsolateState(isolate, probe,
+                              [](void* state) { delete static_cast<IsolateProbe*>(state); })) {
+    delete probe;
+    probe = nullptr;
   }
+  isolate->GetHeapProfiler()->AddBuildEmbedderGraphCallback(BuildEmbedderGraph, nullptr);
+  if (probe != nullptr && mainIsolate && TriggersEnabled()) {
+    InstallTriggers(isolate, probe);
+  }
+  return true;
+}
+
+// For the test suite: a heap snapshot of the current isolate, taken the way
+// the inspector takes one, summarized.
+bool SummarizeSnapshot(uint64_t* objects, uint64_t* bytes, uint64_t* edges) {
+  Isolate* isolate = Isolate::TryGetCurrent();
+  if (isolate == nullptr) {
+    return false;
+  }
+  HandleScope handleScope(isolate);
+  Local<Context> context = isolate->GetCurrentContext();
+  if (context.IsEmpty()) {
+    return false;
+  }
+  HeapProfiler* profiler = isolate->GetHeapProfiler();
+  bool hadObjectIds = HasObjectIds(profiler, context);
+  const HeapSnapshot* snapshot = profiler->TakeHeapSnapshot();
+  if (snapshot == nullptr) {
+    return false;
+  }
+  auto native = [&](const HeapGraphNode* node) {
+    return node->GetType() == HeapGraphNode::kNative &&
+           NodeName(isolate, node).rfind("ObjC ", 0) == 0;
+  };
+  *objects = 0;
+  *bytes = 0;
+  *edges = 0;
+  for (int i = 0; i < snapshot->GetNodesCount(); i++) {
+    const HeapGraphNode* node = snapshot->GetNode(i);
+    if (!native(node)) {
+      continue;
+    }
+    (*objects)++;
+    *bytes += node->GetShallowSize();
+    for (int j = 0; j < node->GetChildrenCount(); j++) {
+      if (native(node->GetChild(j)->GetToNode())) {
+        (*edges)++;
+      }
+    }
+  }
+  DeleteSnapshot(profiler, snapshot, hadObjectIds);
   return true;
 }
 
@@ -2344,6 +2535,7 @@ const leakprobe::Probe kProbe = {
     .attach = Attach,
     .findLeakCycles = FindLeakCyclesCallback,
     .getWrapperClassCounts = GetWrapperClassCountsCallback,
+    .prepareHeapSnapshot = PrepareHeapSnapshotCallback,
 };
 
 }  // namespace
@@ -2365,4 +2557,11 @@ NativeScriptLeakProbeConnect(const tns::leakprobe::Host* host) {
 extern "C" __attribute__((visibility("default"))) void NativeScriptLeakProbeDeclineIsolates(
     bool decline) {
   tns::declineIsolates_.store(decline);
+}
+
+// The "ObjC" nodes of a heap snapshot of the current isolate, their bytes, and
+// the edges between them. False without a current isolate and context.
+extern "C" __attribute__((visibility("default"))) bool NativeScriptLeakProbeSummarizeSnapshot(
+    uint64_t* objects, uint64_t* bytes, uint64_t* edges) {
+  return tns::SummarizeSnapshot(objects, bytes, edges);
 }

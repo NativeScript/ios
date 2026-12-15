@@ -10,6 +10,11 @@ bool TNSIsAddressSanitizerEnabled();
 // as in an app that does not embed it. False when the framework is absent.
 bool TNSLeakProbeDeclineIsolates(bool decline);
 
+// Takes a heap snapshot of the calling isolate and counts what
+// NativeScriptLeakProbe.framework added to it: "objects", their "bytes", and
+// the "edges" between them. Nil when the framework is absent.
+NSDictionary* TNSLeakProbeSnapshotSummary(void);
+
 NSString* TNSGetOutput();
 
 void TNSLog(NSString*);
