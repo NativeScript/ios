@@ -1327,7 +1327,10 @@ Rules:
   object on its chain wins, and the newest one on the same prototype.
 - **A node's description comes from `describe(value)`**, called with the
   Proxy's target for a Proxy, inside a try/catch and without running
-  microtasks. A throw, a result that is not a non-empty string, and a value
+  microtasks. As in Chrome, where labels are native, building a remote
+  object never pauses: breakpoints, `debugger` statements and exception
+  pauses are off while `describe` runs, and the pause-on-exceptions setting
+  is restored after it. A throw, a result that is not a non-empty string, and a value
   described from inside `describe` (a `console.log` there) get the
   constructor's name instead. Descriptions are cut at 1000 characters. The
   frontend reads them as `name#id.class`.

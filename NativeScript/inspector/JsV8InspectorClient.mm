@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <tuple>
 
+#include "src/debug/debug-interface.h"
 #include "src/inspector/v8-console-message.h"
+#include "src/inspector/v8-debugger.h"
 #include "src/inspector/v8-inspector-impl.h"
 #include "src/inspector/v8-inspector-session-impl.h"
 #include "src/inspector/v8-runtime-agent-impl.h"
@@ -1327,8 +1329,20 @@ std::unique_ptr<StringBuffer> JsV8InspectorClient::descriptionForValueSubtype(
   Local<Value> description;
   if (!subtype->describe.IsEmpty() && !this->describing_ && !isolate->IsExecutionTerminating()) {
     Local<Function> describe = subtype->describe.Get(isolate);
+    // As in Chrome, where labels are native, building a remote object never
+    // pauses: no breakpoint, `debugger` statement or exception pause inside
+    // describe. Exception pauses are switched off the way V8's own silent
+    // evaluation does it; DisableBreakScope does not cover them.
+    V8Debugger* debugger = reinterpret_cast<V8InspectorImpl*>(inspector_.get())->debugger();
+    std::optional<v8::debug::ExceptionBreakState> pauseOnExceptions;
+    if (debugger->enabled() &&
+        debugger->getPauseOnExceptionsState() != v8::debug::NoBreakOnException) {
+      pauseOnExceptions = debugger->getPauseOnExceptionsState();
+      debugger->setPauseOnExceptionsState(v8::debug::NoBreakOnException);
+    }
     this->describing_ = true;
     {
+      v8::debug::DisableBreakScope noBreaks(isolate);
       TryCatch tc(isolate);
       MicrotasksScope microtasks(context, MicrotasksScope::kDoNotRunMicrotasks);
       Local<Value> args[] = {instance};
@@ -1337,6 +1351,10 @@ std::unique_ptr<StringBuffer> JsV8InspectorClient::descriptionForValueSubtype(
       }
     }
     this->describing_ = false;
+    // setPauseOnExceptionsState requires an enabled debugger.
+    if (pauseOnExceptions.has_value() && debugger->enabled()) {
+      debugger->setPauseOnExceptionsState(*pauseOnExceptions);
+    }
   }
   // The frontend reads a node's description as `name#id.class` and shows
   // only the start of a long one.

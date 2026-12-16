@@ -113,7 +113,9 @@ declare module "ns:inspector" {
     /**
      * The object's description, read by the frontend as `name#id.class`
      * (`"Label#title.big"`). Called only for objects that already have the
-     * subtype, under a try/catch and without running microtasks; a throw, a
+     * subtype, under a try/catch and without running microtasks. The
+     * debugger never pauses inside it: breakpoints, `debugger` statements and
+     * exception pauses are off for the call, so debug it with logging. A throw, a
      * non-string or an empty string falls back to the constructor's name, as
      * does a value logged from inside `describe`.
      */
