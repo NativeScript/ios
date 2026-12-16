@@ -1,21 +1,26 @@
 "use strict";
 
-// The `ns:inspector` builtin module: JS domains for the inspector protocol.
-// A domain registered here gets every command its name prefixes, from any
-// connected frontend; the runtime keeps who enabled it, answers each frontend
-// under its own ids, and tells the domain when a frontend leaves. See
-// docs/ns-builtin-modules.md for the contract.
+// The `ns:inspector` builtin module: inspector protocol domains served from
+// JavaScript, by any number of independent parties. The runtime keeps which
+// frontend enabled which domain; `provide` makes a domain answer `enable` and
+// `disable`, `handle` adds a command handler to a per-method chain, `on`
+// observes enables, disables and departures, and `emit` sends events to the
+// frontends that enabled a domain. `subtype` makes the frontend treat objects
+// as DOM nodes. See docs/ns-builtin-modules.md for the contract.
 //
-// The native side (inspector/InspectorModule.mm) routes commands here through
-// the router passed to `attach`, and is the only way out to a frontend. It is
-// inert in release builds and in workers, where `available` is false.
+// The native side (inspector/InspectorModule.mm) routes every command V8 does
+// not implement through the router passed to `attach`, and is the only way
+// out to a frontend. In release builds and in workers there is no client:
+// `available` is false, no frontend ever connects, and every call still
+// validates its arguments the same way.
 
 const {
   available,
   attach,
   checkDomain,
-  register,
-  unregister,
+  passOn,
+  addSubtype,
+  removeSubtype,
   connections,
   send,
   wrapObject,
@@ -34,6 +39,7 @@ const {
   String,
   TypeError,
   ArrayIsArray,
+  ArrayPrototypeIndexOf,
   ArrayPrototypePush,
   ArrayPrototypeSlice,
   ArrayPrototypeSplice,
@@ -44,12 +50,8 @@ const {
   MapPrototypeGet,
   MapPrototypeSet,
   NumberIsInteger,
-  ObjectCreate,
   ObjectDefineProperty,
   ObjectFreeze,
-  ObjectGetPrototypeOf,
-  ObjectPrototype,
-  ObjectPrototypeHasOwnProperty,
   PromisePrototypeThen,
   PromiseResolve,
   RegExpPrototypeTest,
@@ -58,11 +60,19 @@ const {
   SetPrototypeDelete,
   SetPrototypeHas,
   SetPrototypeValues,
+  StringPrototypeIndexOf,
+  StringPrototypeSlice,
+  SymbolDispose,
 } = primordials;
 
 const kDomainName = /^[A-Z][A-Za-z0-9]*$/;
-const kHooks = ["enabled", "disabled", "sessionEnabled", "sessionDisabled", "sessionClosed"];
+const kMemberName = /^[A-Za-z][A-Za-z0-9]*$/;
 const kServerError = -32000;
+// Answered on the socket thread before any domain is asked.
+const kNativeMethods = ["Network.loadNetworkResource"];
+const kBuckets = { __proto__: null, pre: 0, post: 2 };
+// Embedder subtypes the frontend gives behavior to.
+const kSubtypes = ["node"];
 
 class ProtocolError extends Error {
   constructor(code, message) {
@@ -91,10 +101,26 @@ function setValues(set) {
   }
 }
 
-// Refused rather than coerced: a function is reserved for params built per session.
+function isParams(params) {
+  return params !== null && typeof params === "object" && !ArrayIsArray(params);
+}
+
+// `value` as JSON, which must be an object: `toJSON` may turn it into
+// anything, or into nothing.
+function serializeObject(value, message) {
+  if (!isParams(value)) {
+    throw new TypeError(message);
+  }
+  const json = JSONStringify(value);
+  if (typeof json !== "string" || json[0] !== "{") {
+    throw new TypeError(message);
+  }
+  return json;
+}
+
+// Refused rather than coerced, so that other forms stay free to mean something.
 function checkParams(params) {
-  if (params !== undefined &&
-      (params === null || typeof params !== "object" || ArrayIsArray(params))) {
+  if (params !== undefined && !isParams(params)) {
     throw new TypeError("emit expects params to be an object");
   }
 }
@@ -123,43 +149,46 @@ function report(error) {
   }
 }
 
-// Every hook is user code that may throw, or pause, during which the
-// frontend may leave or another may change the domain: callers record their
-// state before calling and check it again after.
-function callHook(owner, name, ...args) {
-  try {
-    const hook = owner[name];
-    if (typeof hook !== "function") {
-      return undefined;
-    }
-    return FunctionPrototypeApply(hook, owner, args);
-  } catch (error) {
-    report(error);
-    return undefined;
+function checkDomainName(domain, what) {
+  if (typeof domain !== "string" || !RegExpPrototypeTest(kDomainName, domain)) {
+    throw new TypeError(`${what} expects a domain name such as 'Network'`);
   }
 }
 
-// The handler `commands` has for `name`, own or inherited: a class instance
-// keeps its methods on its prototype. Object.prototype's members and
-// `constructor` are never commands.
-function findCommand(commands, name) {
-  if (commands === undefined || commands === null || name === "constructor") {
-    return undefined;
+// [domain, member] of a "Domain.member" name, or a TypeError.
+function splitMethod(method, what) {
+  const dot = typeof method === "string" ? StringPrototypeIndexOf(method, ".") : -1;
+  const domain = dot > 0 ? StringPrototypeSlice(method, 0, dot) : "";
+  const member = dot > 0 ? StringPrototypeSlice(method, dot + 1) : "";
+  if (!RegExpPrototypeTest(kDomainName, domain) || !RegExpPrototypeTest(kMemberName, member)) {
+    throw new TypeError(`${what} expects a name such as 'Network.${what === "emit" ? "requestWillBeSent" : "getResponseBody"}'`);
   }
-  for (let target = commands, i = 0; target !== null && target !== ObjectPrototype && i < 32; i++) {
-    if (ObjectPrototypeHasOwnProperty(target, name)) {
-      const handler = commands[name];
-      return typeof handler === "function" ? handler : undefined;
-    }
-    target = ObjectGetPrototypeOf(target);
-  }
-  return undefined;
+  return [domain, member];
 }
 
-// connectionId -> Session, for frontends that reached a JS domain.
+function checkFunction(value, what) {
+  if (typeof value !== "function") {
+    throw new TypeError(`${what} expects a function`);
+  }
+}
+
+function disposable(dispose) {
+  let disposed = false;
+  const run = () => {
+    if (!disposed) {
+      disposed = true;
+      dispose();
+    }
+  };
+  return ObjectFreeze(SymbolDispose === undefined
+    ? { dispose: run }
+    : { dispose: run, [SymbolDispose]: run });
+}
+
+// connectionId -> Session, for the frontends JS has been handed.
 const sessions = new Map();
-// name -> Domain
-const domains = new Map();
+// Connection ids are never reused, so one that left stays left.
+const departed = new Set();
 
 class Session {
   #connectionId;
@@ -174,14 +203,13 @@ class Session {
   }
 
   emit(method, params) {
-    if (typeof method !== "string") {
-      throw new TypeError("emit expects a method name");
-    }
+    splitMethod(method, "emit");
     checkParams(params);
     if (this.#closed) {
       return;
     }
-    send(this.#connectionId, JSONStringify({ method, params: params === undefined ? {} : params }));
+    const json = params === undefined ? "{}" : serializeObject(params, "emit expects params to be an object");
+    send(this.#connectionId, `{"method":${JSONStringify(method)},"params":${json}}`);
   }
 
   wrapObject(value, options) {
@@ -213,14 +241,15 @@ class Session {
   }
 
   addInspectedObject(get) {
-    if (typeof get !== "function") {
-      throw new TypeError("addInspectedObject expects a function");
-    }
+    checkFunction(get, "addInspectedObject");
     this.#ensureOpen();
     addInspectedObject(this.#connectionId, get);
   }
 
-  // Called by the router only.
+  static isSession(value) {
+    return value !== null && typeof value === "object" && #connectionId in value;
+  }
+
   static close(session) {
     session.#closed = true;
   }
@@ -240,7 +269,11 @@ function sessionFor(connectionId) {
   let session = MapPrototypeGet(sessions, connectionId);
   if (session === undefined) {
     session = new Session(connectionId);
-    MapPrototypeSet(sessions, connectionId, session);
+    if (SetPrototypeHas(departed, connectionId)) {
+      Session.close(session);
+    } else {
+      MapPrototypeSet(sessions, connectionId, session);
+    }
   }
   return session;
 }
@@ -249,14 +282,16 @@ function reply(session, id, result) {
   if (session.closed) {
     return;
   }
-  let message;
+  let json;
   try {
-    message = JSONStringify({ id, result: result === undefined || result === null ? {} : result });
+    json = result === undefined || result === null
+      ? "{}"
+      : serializeObject(result, "A command must answer with an object");
   } catch (error) {
     replyError(session, id, error);
     return;
   }
-  send(Session.connectionId(session), message);
+  send(Session.connectionId(session), `{"id":${JSONStringify(id)},"result":${json}}`);
 }
 
 function replyError(session, id, error) {
@@ -292,7 +327,8 @@ function replyError(session, id, error) {
   }));
 }
 
-// Answers once `value` settles, when it is a promise.
+// Calls onResult or onError once `value` settles, right away when it is not
+// a promise.
 function whenSettled(value, onResult, onError) {
   let thenable;
   try {
@@ -313,386 +349,543 @@ function whenSettled(value, onResult, onError) {
   }
 }
 
-class Domain {
-  #name;
-  #options;
-  #alwaysEnabled;
-  #registered = true;
-  // Sessions with the domain enabled, and those that enabled it or sent it a
-  // command, which get sessionClosed.
-  #enabled = new Set();
-  #enabledCount = 0;
-  #touched = new Set();
-  // Sessions whose sessionEnabled has not settled, with the replies to
-  // repeated enables that wait for it.
-  #initializing = new Map();
-  // Clients that enabled the domain before it was registered. They are
-  // enabled in a microtask, once registerDomain has returned, so the hooks
-  // can use the domain it returns.
-  #replaying = new Set();
+// --- Enable state ---------------------------------------------------------
 
-  constructor(name, options, alwaysEnabled) {
-    this.#name = name;
-    this.#options = options;
-    this.#alwaysEnabled = alwaysEnabled;
-  }
+// domain -> { count, alwaysEnabled }, for provided domains.
+const providers = new Map();
+// domain -> Set of connection ids that sent <domain>.enable and no disable
+// since, whether or not the domain was provided then.
+const recorded = new Map();
+const recordedDomains = [];
+// domain -> Set of connection ids the enable listeners were told about and
+// the disable listeners were not since: the clients that have the provided,
+// not alwaysEnabled, domain enabled.
+const active = new Map();
 
-  get name() {
-    return this.#name;
-  }
-
-  get enabled() {
-    if (!this.#registered) {
-      return false;
-    }
-    return this.#alwaysEnabled ? connections().length > 0 : this.#enabledCount > 0;
-  }
-
-  emit(event, params) {
-    if (typeof event !== "string") {
-      throw new TypeError("emit expects an event name");
-    }
-    checkParams(params);
-    if (!this.#registered) {
-      return;
-    }
-    const message = JSONStringify({
-      method: `${this.#name}.${event}`,
-      params: params === undefined ? {} : params,
-    });
-    if (this.#alwaysEnabled) {
-      const ids = connections();
-      for (let i = 0; i < ids.length; i++) {
-        send(ids[i], message);
-      }
-      return;
-    }
-    const enabled = setValues(this.#enabled);
-    for (let i = 0; i < enabled.length; i++) {
-      if (!enabled[i].closed) {
-        send(Session.connectionId(enabled[i]), message);
-      }
+function setFor(map, domain) {
+  let set = MapPrototypeGet(map, domain);
+  if (set === undefined) {
+    set = new Set();
+    MapPrototypeSet(map, domain, set);
+    if (map === recorded) {
+      ArrayPrototypePush(recordedDomains, domain);
     }
   }
+  return set;
+}
 
-  unregister() {
-    if (!this.#registered) {
-      return;
-    }
-    this.#registered = false;
-    MapPrototypeDelete(domains, this.#name);
-    // Its clients still get sessionClosed when they leave.
-    if (setValues(this.#touched).length !== 0) {
-      ArrayPrototypePush(retired, this);
-    }
-    // A later registration of the name finds them enabled again, those still
-    // waiting for their replay included.
-    const enabled = setValues(this.#enabled);
-    const replaying = setValues(this.#replaying);
-    for (let i = 0; i < replaying.length; i++) {
-      if (!SetPrototypeHas(this.#enabled, replaying[i])) {
-        ArrayPrototypePush(enabled, replaying[i]);
-      }
-    }
-    this.#replaying = new Set();
-    const stillEnabled = [];
-    for (let i = 0; i < enabled.length; i++) {
-      if (!enabled[i].closed) {
-        ArrayPrototypePush(stillEnabled, Session.connectionId(enabled[i]));
-      }
-    }
-    unregister(this.#name, stillEnabled);
+// Connection ids that have `domain` enabled: none unless it is provided.
+function enabledIds(domain) {
+  const provider = MapPrototypeGet(providers, domain);
+  if (provider === undefined) {
+    return [];
   }
-
-  // The router's side.
-
-  static dispatch(domain, session, id, command, params) {
-    return domain.#dispatch(session, id, command, params);
-  }
-
-  static replayEnables(domain, sessions) {
-    for (let i = 0; i < sessions.length; i++) {
-      SetPrototypeAdd(domain.#replaying, sessions[i]);
+  const ids = provider.alwaysEnabled ? connections() : setValues(setFor(active, domain));
+  const result = [];
+  for (let i = 0; i < ids.length; i++) {
+    if (!SetPrototypeHas(departed, ids[i])) {
+      ArrayPrototypePush(result, ids[i]);
     }
-    PromisePrototypeThen(PromiseResolve(), () => domain.#replay());
   }
+  return result;
+}
 
-  static close(domain, session) {
-    domain.#close(session);
+function isEnabledFor(domain, connectionId) {
+  return ArrayPrototypeIndexOf(enabledIds(domain), connectionId) !== -1;
+}
+
+// --- Listeners --------------------------------------------------------------
+
+// domain -> [entry], in registration order.
+const enableListeners = new Map();
+const disableListeners = new Map();
+const closeListeners = [];
+
+function addEntry(list, entry) {
+  ArrayPrototypePush(list, entry);
+  return disposable(() => {
+    entry.active = false;
+    const index = ArrayPrototypeIndexOf(list, entry);
+    if (index !== -1) {
+      ArrayPrototypeSplice(list, index, 1);
+    }
+  });
+}
+
+function listFor(map, key) {
+  let list = MapPrototypeGet(map, key);
+  if (list === undefined) {
+    list = [];
+    MapPrototypeSet(map, key, list);
   }
+  return list;
+}
 
-  static isDone(domain) {
-    return setValues(domain.#touched).length === 0;
+// Listeners are user code that may throw, or pause, during which the client
+// may leave or change the domain. Each runs from a copy of the list taken
+// before the first one, skips those disposed meanwhile, and stops once
+// `stillTrue` no longer holds.
+function fire(list, stillTrue, ...args) {
+  if (list === undefined || list.length === 0) {
+    return;
   }
-
-  #dispatch(session, id, command, params) {
-    if (command === "enable") {
-      SetPrototypeAdd(this.#touched, session);
-      if (this.#alwaysEnabled) {
-        reply(session, id);
-      } else {
-        this.#enable(session, params, () => reply(session, id));
-      }
-      return true;
+  const entries = ArrayPrototypeSlice(list);
+  for (let i = 0; i < entries.length && stillTrue(); i++) {
+    if (!entries[i].active) {
+      continue;
     }
-    if (command === "disable") {
-      SetPrototypeDelete(this.#replaying, session);
-      if (!this.#alwaysEnabled) {
-        this.#disable(session);
-      }
-      reply(session, id);
-      return true;
-    }
-
-    const commands = this.#options.commands;
-    const handler = findCommand(commands, command);
-    if (handler === undefined) {
-      return false;
-    }
-    SetPrototypeAdd(this.#touched, session);
-    let result;
     try {
-      result = FunctionPrototypeCall(handler, commands,
-        params === undefined ? {} : params, session);
-    } catch (error) {
-      replyError(session, id, error);
-      return true;
-    }
-    whenSettled(result, (value) => reply(session, id, value), (error) => replyError(session, id, error));
-    return true;
-  }
-
-  #enable(session, params, done) {
-    if (SetPrototypeHas(this.#enabled, session)) {
-      const waiting = MapPrototypeGet(this.#initializing, session);
-      if (waiting !== undefined) {
-        ArrayPrototypePush(waiting, done);
-      } else {
-        done();
-      }
-      return;
-    }
-    const first = this.#enabledCount === 0;
-    SetPrototypeAdd(this.#enabled, session);
-    this.#enabledCount++;
-    SetPrototypeAdd(this.#touched, session);
-    // Before any hook runs: a hook can pause, and the pause loop can hand
-    // this client's next enable to us meanwhile.
-    const waiting = [done];
-    MapPrototypeSet(this.#initializing, session, waiting);
-    const settled = () => {
-      // Not a newer one: the client may have disabled and enabled it again.
-      if (MapPrototypeGet(this.#initializing, session) === waiting) {
-        MapPrototypeDelete(this.#initializing, session);
-      }
-      for (let i = 0; i < waiting.length; i++) {
-        waiting[i]();
-      }
-    };
-    if (first) {
-      callHook(this.#options, "enabled");
-    }
-    // The client may have left, or disabled it again, while `enabled` ran.
-    if (session.closed || !SetPrototypeHas(this.#enabled, session)) {
-      settled();
-      return;
-    }
-    const result = callHook(this.#options, "sessionEnabled", session, params === undefined ? {} : params);
-    let thenable = false;
-    try {
-      thenable = isThenable(result);
+      FunctionPrototypeApply(entries[i].listener, undefined, args);
     } catch (error) {
       report(error);
-    }
-    if (!thenable) {
-      settled();
-      return;
-    }
-    whenSettled(result, settled, (error) => {
-      report(error);
-      settled();
-    });
-  }
-
-  #disable(session) {
-    if (!SetPrototypeDelete(this.#enabled, session)) {
-      return;
-    }
-    this.#enabledCount--;
-    // A later enable starts over; replies already waiting still go out when
-    // the pending sessionEnabled settles.
-    MapPrototypeDelete(this.#initializing, session);
-    callHook(this.#options, "sessionDisabled", session);
-    if (this.#enabledCount === 0) {
-      callHook(this.#options, "disabled");
-    }
-  }
-
-  #replay() {
-    const sessions = setValues(this.#replaying);
-    this.#replaying = new Set();
-    for (let i = 0; i < sessions.length; i++) {
-      if (this.#registered && !sessions[i].closed) {
-        this.#enable(sessions[i], undefined, () => {});
-      }
-    }
-  }
-
-  #close(session) {
-    SetPrototypeDelete(this.#replaying, session);
-    this.#disable(session);
-    if (SetPrototypeDelete(this.#touched, session)) {
-      callHook(this.#options, "sessionClosed", session);
     }
   }
 }
 
+function isActive(domain, connectionId) {
+  const set = MapPrototypeGet(active, domain);
+  return set !== undefined && SetPrototypeHas(set, connectionId);
+}
+
+// domain -> Map of connectionId -> number of enable and disable transitions.
+const transitions = new Map();
+
+function transitionOf(domain, connectionId) {
+  const counts = MapPrototypeGet(transitions, domain);
+  const count = counts === undefined ? undefined : MapPrototypeGet(counts, connectionId);
+  return count === undefined ? 0 : count;
+}
+
+function nextTransition(domain, connectionId) {
+  let counts = MapPrototypeGet(transitions, domain);
+  if (counts === undefined) {
+    counts = new Map();
+    MapPrototypeSet(transitions, domain, counts);
+  }
+  const count = transitionOf(domain, connectionId) + 1;
+  MapPrototypeSet(counts, connectionId, count);
+  return count;
+}
+
+// The client has the domain enabled now, if it is provided, the client
+// enabled it, and the listeners have not been told yet.
+function activate(domain, connectionId, params) {
+  const provider = MapPrototypeGet(providers, domain);
+  const session = sessionFor(connectionId);
+  if (provider === undefined || provider.alwaysEnabled || session.closed ||
+      !SetPrototypeHas(setFor(recorded, domain), connectionId) || isActive(domain, connectionId)) {
+    return;
+  }
+  SetPrototypeAdd(setFor(active, domain), connectionId);
+  const transition = nextTransition(domain, connectionId);
+  fire(MapPrototypeGet(enableListeners, domain),
+    () => transitionOf(domain, connectionId) === transition, session, params);
+}
+
+function deactivate(domain, connectionId) {
+  const set = MapPrototypeGet(active, domain);
+  if (set === undefined || !SetPrototypeDelete(set, connectionId)) {
+    return;
+  }
+  const transition = nextTransition(domain, connectionId);
+  const list = MapPrototypeGet(disableListeners, domain);
+  if (list === undefined || list.length === 0) {
+    return;
+  }
+  const session = sessionFor(connectionId);
+  // Once its close listeners ran, the client is gone for good.
+  fire(list, () => transitionOf(domain, connectionId) === transition &&
+    (!session.closed || MapPrototypeGet(sessions, connectionId) === session), session);
+}
+
+// --- Command chains -------------------------------------------------------
+
+// "Domain.command" -> [entry], sorted by bucket, then registration order.
+const handlers = new Map();
+
+// One command's run through its chain. `next` from the last handler passes
+// the command on to the runtime: to a __registerDomainDispatcher handler of
+// the domain, the runtime's own answer, or V8's "wasn't found".
+class Invocation {
+  constructor(session, id, method, message, chain) {
+    this.session = session;
+    this.id = id;
+    this.method = method;
+    this.message = message;
+    this.chain = chain;
+    this.inDispatch = true;
+    this.passed = false;
+    this.answered = false;
+  }
+
+  run(index, params) {
+    while (index < this.chain.length && !this.chain[index].active) {
+      index++;
+    }
+    if (index === this.chain.length) {
+      return this.passOn();
+    }
+    let called = false;
+    const next = (...args) => {
+      if (args.length !== 0) {
+        throw new TypeError("next takes no arguments");
+      }
+      if (called) {
+        throw new Error("next was already called");
+      }
+      called = true;
+      if (this.answered || this.passed) {
+        report(new Error(`${this.method} was already answered; a later next() runs nothing`));
+        return undefined;
+      }
+      return this.run(index + 1, params);
+    };
+    return FunctionPrototypeCall(this.chain[index].handler, undefined, params, this.session, next);
+  }
+
+  passOn() {
+    this.passed = true;
+    // The router has returned already; inside it, returning false passes it on.
+    if (!this.inDispatch && !this.session.closed) {
+      passOn(Session.connectionId(this.session), this.message);
+    }
+    return undefined;
+  }
+
+  settle(value) {
+    if (this.passed) {
+      if (value !== undefined) {
+        report(new Error(`${this.method} was passed on with next(); the value its handler returned is ignored`));
+      }
+      return;
+    }
+    this.answered = true;
+    reply(this.session, this.id, value);
+  }
+
+  fail(error) {
+    if (this.passed) {
+      report(error);
+      return;
+    }
+    this.answered = true;
+    replyError(this.session, this.id, error);
+  }
+}
+
+function dispatchCommand(connectionId, id, method, params, message) {
+  const list = MapPrototypeGet(handlers, method);
+  if (list === undefined || list.length === 0) {
+    return false;
+  }
+  const invocation = new Invocation(sessionFor(connectionId), id, method, message,
+    ArrayPrototypeSlice(list));
+  let result;
+  let threw = false;
+  try {
+    result = invocation.run(0, params === undefined ? {} : params);
+  } catch (error) {
+    threw = true;
+    result = error;
+  }
+  // Through whenSettled too: a `then` getter it reads may call next().
+  try {
+    if (threw) {
+      invocation.fail(result);
+    } else {
+      whenSettled(result, (value) => invocation.settle(value), (error) => invocation.fail(error));
+    }
+  } finally {
+    invocation.inDispatch = false;
+  }
+  return !invocation.passed;
+}
+
+function dispatchEnable(connectionId, id, domain, enable, params) {
+  if (enable) {
+    SetPrototypeAdd(setFor(recorded, domain), connectionId);
+  } else {
+    SetPrototypeDelete(setFor(recorded, domain), connectionId);
+  }
+  if (MapPrototypeGet(providers, domain) === undefined) {
+    return false;
+  }
+  if (enable) {
+    activate(domain, connectionId, params === undefined ? {} : params);
+  } else {
+    deactivate(domain, connectionId);
+  }
+  reply(sessionFor(connectionId), id);
+  return true;
+}
+
 const router = ObjectFreeze({
   __proto__: null,
-  dispatch(connectionId, id, domainName, command, params) {
-    const domain = MapPrototypeGet(domains, domainName);
-    if (domain === undefined) {
-      return false;
+  // A legacy enable succeeded, maybe one this module loaded during. Idempotent.
+  enabled(connectionId, domain) {
+    if (SetPrototypeHas(departed, connectionId)) {
+      return;
     }
-    const session = sessionFor(connectionId);
+    SetPrototypeAdd(setFor(recorded, domain), connectionId);
+    activate(domain, connectionId, undefined);
+  },
+  // Whether JS answers the command or takes it over; false passes it on.
+  dispatch(connectionId, id, domain, command, params, message) {
     try {
-      return Domain.dispatch(domain, session, id, command, params);
+      if (command === "enable" || command === "disable") {
+        return dispatchEnable(connectionId, id, domain, command === "enable", params);
+      }
+      return dispatchCommand(connectionId, id, `${domain}.${command}`, params, message);
     } catch (error) {
-      // The command was ours; it must not go unanswered.
-      replyError(session, id, error);
-      return true;
+      report(error);
+      return false;
     }
   },
   closed(connectionId) {
-    const session = MapPrototypeGet(sessions, connectionId);
+    SetPrototypeAdd(departed, connectionId);
+    const domains = ArrayPrototypeSlice(recordedDomains);
+    const wasActive = [];
+    for (let i = 0; i < domains.length; i++) {
+      SetPrototypeDelete(MapPrototypeGet(recorded, domains[i]), connectionId);
+      if (isActive(domains[i], connectionId)) {
+        ArrayPrototypePush(wasActive, domains[i]);
+      }
+    }
+    let session = MapPrototypeGet(sessions, connectionId);
+    if (session === undefined && wasActive.length !== 0) {
+      session = new Session(connectionId);
+      MapPrototypeSet(sessions, connectionId, session);
+    }
     if (session === undefined) {
       return;
     }
     Session.close(session);
+    for (let i = 0; i < wasActive.length; i++) {
+      deactivate(wasActive[i], connectionId);
+    }
     MapPrototypeDelete(sessions, connectionId);
-    // Copies: a hook may register or unregister domains.
-    const names = ArrayPrototypeSlice(domainNames);
-    for (let i = 0; i < names.length; i++) {
-      const domain = MapPrototypeGet(domains, names[i]);
-      if (domain !== undefined) {
-        Domain.close(domain, session);
-      }
-    }
-    const retiredNow = ArrayPrototypeSlice(retired);
-    for (let i = 0; i < retiredNow.length; i++) {
-      Domain.close(retiredNow[i], session);
-    }
-    for (let i = retired.length - 1; i >= 0; i--) {
-      if (Domain.isDone(retired[i])) {
-        ArrayPrototypeSplice(retired, i, 1);
+    fire(closeListeners, () => true, session);
+    for (let i = 0; i < domains.length; i++) {
+      const counts = MapPrototypeGet(transitions, domains[i]);
+      if (counts !== undefined) {
+        MapPrototypeDelete(counts, connectionId);
       }
     }
   },
 });
 
-// Registration order, for closing domains in a stable order.
-const domainNames = [];
-// Unregistered domains that some open session enabled or sent a command.
-const retired = [];
+// --- Public API -------------------------------------------------------------
 
-function validateOptions(options) {
-  if (options === undefined) {
-    return ObjectCreate(null);
+function provide(domain, options) {
+  checkDomainName(domain, "provide");
+  if (options !== undefined && (options === null || typeof options !== "object")) {
+    throw new TypeError("provide expects an options object");
   }
-  if (options === null || typeof options !== "object") {
-    throw new TypeError("registerDomain expects an options object");
-  }
-  for (let i = 0; i < kHooks.length; i++) {
-    const hook = kHooks[i];
-    const value = options[hook];
-    if (value !== undefined && typeof value !== "function") {
-      throw new TypeError(`'${hook}' must be a function`);
-    }
-  }
-  const commands = options.commands;
-  if (commands !== undefined && (commands === null || typeof commands !== "object")) {
-    throw new TypeError("'commands' must be an object");
-  }
-  if (options.alwaysEnabled !== undefined && typeof options.alwaysEnabled !== "boolean") {
+  const alwaysEnabled = options === undefined ? undefined : options.alwaysEnabled;
+  if (alwaysEnabled !== undefined && typeof alwaysEnabled !== "boolean") {
     throw new TypeError("'alwaysEnabled' must be a boolean");
   }
-  return options;
+  checkDomain(domain);
+  let provider = MapPrototypeGet(providers, domain);
+  if (provider !== undefined && provider.alwaysEnabled !== (alwaysEnabled === true)) {
+    throw new Error(provider.alwaysEnabled
+      ? `The ${domain} domain is already provided as always enabled`
+      : `The ${domain} domain is already provided with enable and disable`);
+  }
+  const first = provider === undefined;
+  if (first) {
+    provider = { count: 0, alwaysEnabled: alwaysEnabled === true };
+    MapPrototypeSet(providers, domain, provider);
+  }
+  provider.count++;
+  if (first && !provider.alwaysEnabled) {
+    // Clients that enabled it while nothing provided it.
+    const ids = setValues(setFor(recorded, domain));
+    for (let i = 0; i < ids.length && MapPrototypeGet(providers, domain) === provider; i++) {
+      activate(domain, ids[i], undefined);
+    }
+  }
+  return disposable(() => {
+    provider.count--;
+    if (provider.count !== 0 || MapPrototypeGet(providers, domain) !== provider) {
+      return;
+    }
+    MapPrototypeDelete(providers, domain);
+    const ids = setValues(setFor(active, domain));
+    // Stops if a listener provides the domain again.
+    for (let i = 0; i < ids.length && MapPrototypeGet(providers, domain) === undefined; i++) {
+      deactivate(domain, ids[i]);
+    }
+  });
 }
 
-// Release builds and workers: the same checks, and nothing to serve.
-const inertNames = new Set();
-
-class InertDomain {
-  #name;
-  #registered = true;
-
-  constructor(name) {
-    this.#name = name;
+function handle(method, handler, options) {
+  const parts = splitMethod(method, "handle");
+  const domain = parts[0];
+  const command = parts[1];
+  checkFunction(handler, "handle");
+  if (options !== undefined && (options === null || typeof options !== "object")) {
+    throw new TypeError("handle expects an options object");
   }
-
-  get name() {
-    return this.#name;
+  const order = options === undefined ? undefined : options.order;
+  if (order !== undefined && order !== "pre" && order !== "post") {
+    throw new TypeError("'order' must be 'pre' or 'post'");
   }
-
-  get enabled() {
-    return false;
+  checkDomain(domain);
+  if (command === "enable" || command === "disable") {
+    throw new Error(`${method} is answered by the runtime; use provide() and on('${command}')`);
   }
-
-  emit(event, params) {
-    if (typeof event !== "string") {
-      throw new TypeError("emit expects an event name");
+  if (ArrayPrototypeIndexOf(kNativeMethods, method) !== -1) {
+    throw new Error(`${method} is answered by the runtime`);
+  }
+  const bucket = order === undefined ? 1 : kBuckets[order];
+  const list = listFor(handlers, method);
+  const entry = { handler, bucket, active: true };
+  let index = list.length;
+  while (index > 0 && list[index - 1].bucket > bucket) {
+    index--;
+  }
+  ArrayPrototypeSplice(list, index, 0, entry);
+  return disposable(() => {
+    entry.active = false;
+    const at = ArrayPrototypeIndexOf(list, entry);
+    if (at !== -1) {
+      ArrayPrototypeSplice(list, at, 1);
     }
+  });
+}
+
+function on(event, domainOrListener, listener) {
+  if (event === "close") {
+    checkFunction(domainOrListener, "on('close')");
+    return addEntry(closeListeners, { listener: domainOrListener, active: true });
+  }
+  if (event !== "enable" && event !== "disable") {
+    throw new TypeError("on expects 'enable', 'disable' or 'close'");
+  }
+  checkDomainName(domainOrListener, `on('${event}')`);
+  checkFunction(listener, `on('${event}')`);
+  checkDomain(domainOrListener);
+  const domain = domainOrListener;
+  const entry = { listener, active: true };
+  const result = addEntry(listFor(event === "enable" ? enableListeners : disableListeners, domain), entry);
+  if (event === "enable") {
+    // Taken before the first call: a client whose transition moves on
+    // meanwhile was told by the activation that moved it.
+    const ids = setValues(setFor(active, domain));
+    const marks = [];
+    for (let i = 0; i < ids.length; i++) {
+      ArrayPrototypePush(marks, transitionOf(domain, ids[i]));
+    }
+    for (let i = 0; i < ids.length; i++) {
+      fire([entry], () => transitionOf(domain, ids[i]) === marks[i], sessionFor(ids[i]), undefined);
+    }
+  }
+  return result;
+}
+
+function emit(method, params) {
+  const domain = splitMethod(method, "emit")[0];
+  const build = typeof params === "function";
+  if (!build) {
     checkParams(params);
   }
-
-  unregister() {
-    if (this.#registered) {
-      this.#registered = false;
-      SetPrototypeDelete(inertNames, this.#name);
+  if (enabledIds(domain).length === 0) {
+    return;
+  }
+  const prefix = `{"method":${JSONStringify(method)},"params":`;
+  // User code (toJSON, the builder) may change who has the domain enabled,
+  // so targets are read after it runs.
+  if (!build) {
+    const message = prefix +
+      (params === undefined ? "{}" : serializeObject(params, "emit expects params to be an object")) + "}";
+    const ids = enabledIds(domain);
+    for (let i = 0; i < ids.length; i++) {
+      send(ids[i], message);
+    }
+    return;
+  }
+  const ids = enabledIds(domain);
+  for (let i = 0; i < ids.length; i++) {
+    if (!isEnabledFor(domain, ids[i])) {
+      continue;
+    }
+    const built = FunctionPrototypeCall(params, undefined, sessionFor(ids[i]));
+    if (built === undefined) {
+      continue;
+    }
+    const message = prefix +
+      serializeObject(built, "emit's params function must return an object or undefined") + "}";
+    if (isEnabledFor(domain, ids[i])) {
+      send(ids[i], message);
     }
   }
 }
 
-function registerDomain(name, options) {
-  if (typeof name !== "string" || !RegExpPrototypeTest(kDomainName, name)) {
-    throw new TypeError("registerDomain expects a domain name such as 'Network'");
+function isEnabled(domain, session) {
+  checkDomainName(domain, "isEnabled");
+  if (session !== undefined && !Session.isSession(session)) {
+    throw new TypeError("isEnabled expects a session from ns:inspector");
   }
-  options = validateOptions(options);
-  if (!available) {
-    checkDomain(name);
-    if (SetPrototypeHas(inertNames, name)) {
-      throw new Error(`The ${name} domain is already registered`);
-    }
-    SetPrototypeAdd(inertNames, name);
-    return new InertDomain(name);
+  const ids = enabledIds(domain);
+  if (session === undefined) {
+    return ids.length !== 0;
   }
+  return !session.closed && ArrayPrototypeIndexOf(ids, Session.connectionId(session)) !== -1;
+}
 
-  // Throws for a domain the runtime implements, or one already registered.
-  const enabledBefore = register(name);
-  const domain = new Domain(name, options, options.alwaysEnabled === true);
-  MapPrototypeSet(domains, name, domain);
-  for (let i = 0; i < domainNames.length; i++) {
-    if (domainNames[i] === name) {
-      ArrayPrototypeSplice(domainNames, i, 1);
-      break;
-    }
+function listSessions(domain) {
+  if (domain !== undefined) {
+    checkDomainName(domain, "sessions");
   }
-  ArrayPrototypePush(domainNames, name);
-  if (options.alwaysEnabled !== true && enabledBefore.length !== 0) {
-    const sessionsBefore = [];
-    for (let i = 0; i < enabledBefore.length; i++) {
-      ArrayPrototypePush(sessionsBefore, sessionFor(enabledBefore[i]));
-    }
-    Domain.replayEnables(domain, sessionsBefore);
+  const ids = domain === undefined ? connections() : enabledIds(domain);
+  const result = [];
+  for (let i = 0; i < ids.length; i++) {
+    ArrayPrototypePush(result, sessionFor(ids[i]));
   }
-  return domain;
+  return result;
 }
 
 if (available) {
-  attach(router);
+  // [domain, connectionId] pairs: frontends that enabled a domain before
+  // this module loaded.
+  const enabledBefore = attach(router);
+  for (let i = 0; i < enabledBefore.length; i++) {
+    SetPrototypeAdd(setFor(recorded, enabledBefore[i][0]), enabledBefore[i][1]);
+  }
 }
 
-exports.registerDomain = registerDomain;
+// Mirrors instances of `prototype` with a RemoteObject subtype. The runtime
+// matches them natively; only `describe` runs JS, for values already matched.
+function subtype(prototype, name, options) {
+  if (prototype === null || (typeof prototype !== "object" && typeof prototype !== "function")) {
+    throw new TypeError("subtype expects a prototype object");
+  }
+  if (ArrayPrototypeIndexOf(kSubtypes, name) === -1) {
+    throw new TypeError(`'${String(name)}' is not a supported subtype; expected "node"`);
+  }
+  if (options !== undefined && (options === null || typeof options !== "object")) {
+    throw new TypeError("subtype expects an options object");
+  }
+  const describe = options === undefined ? undefined : options.describe;
+  if (describe !== undefined && typeof describe !== "function") {
+    throw new TypeError("'describe' must be a function");
+  }
+  const id = available ? addSubtype(prototype, name, describe) : 0;
+  return disposable(() => {
+    if (id !== 0) {
+      removeSubtype(id);
+    }
+  });
+}
+
+exports.provide = provide;
+exports.handle = handle;
+exports.on = on;
+exports.emit = emit;
+exports.isEnabled = isEnabled;
+exports.sessions = listSessions;
+exports.subtype = subtype;
 exports.ProtocolError = ProtocolError;
 exports.monotonicTime = monotonicTime;
 exports.wallTime = wallTime;

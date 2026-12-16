@@ -1205,93 +1205,141 @@ rows below.
 
 ### `ns:inspector`
 
-Inspector protocol domains implemented in JavaScript, served to every
-connected client (DevTools windows, CDP scripts). **Experimental, iOS-only**
-until the Android runtime ships it.
+Inspector protocol domains served from JavaScript to every connected client
+(DevTools windows, CDP scripts), by any number of independent parties: the
+app, `@nativescript/core`, plugins. **Experimental, iOS-only** until the
+Android runtime ships it.
 
 | export | description |
 |---|---|
-| `registerDomain(name, options?)` | Handles every command `name.*` from every client and returns the domain. Throws a `TypeError` for a name that is not a capitalized identifier or for malformed options, and an `Error` for a domain the runtime implements (`Runtime`, `Debugger`, `Profiler`, `HeapProfiler`, `Console`, `Schema`, `Target`, `IO`, `Tracing`) or, for now, one already registered. |
-| `ProtocolError` | `new ProtocolError(code, message)`: thrown or rejected by a command to answer with that protocol error code. |
+| `provide(domain, options?)` | Serves `domain`: the runtime answers its `enable` and `disable`. Counted, not exclusive. `options.alwaysEnabled` is for domains with no `enable` command. |
+| `handle(method, handler, options?)` | Adds `handler(params, session, next)` to the chain of `method` (`"Network.getResponseBody"`). `options.order` is `"pre"` or `"post"`. |
+| `on(event, domain, listener)` | `"enable"`: `listener(session, params)` once a client has `domain` enabled. `"disable"`: `listener(session)` once it no longer has. |
+| `on("close", listener)` | `listener(session)` once a client this module handed out leaves. |
+| `emit(method, params?)` | Sends an event (`"Network.requestWillBeSent"`) to every client that has its domain enabled. `params` may be a function of the session. |
+| `isEnabled(domain, session?)` | Whether any client, or `session`, has `domain` enabled. |
+| `sessions(domain?)` | The connected clients, or those that have `domain` enabled. |
+| `subtype(prototype, "node", options?)` | Makes the frontend treat objects with `prototype` on their chain as DOM nodes. `options.describe(value)` gives their `name#id.class` label. |
+| `ProtocolError` | `new ProtocolError(code, message)`: thrown or rejected by a handler to answer with that protocol error code. |
 | `monotonicTime()` | Seconds on the monotonic clock trace events use, sub-millisecond (`Network.MonotonicTime`). |
 | `wallTime()` | Seconds since the epoch, fractional (`Network.TimeSinceEpoch`). |
 | `captureStackTrace()` | The caller's stack as a `Runtime.StackTrace` (`Network.Initiator.stack`). |
 
-`options`: the hooks `enabled()`, `disabled()`, `sessionEnabled(session,
-params)`, `sessionDisabled(session)`, `sessionClosed(session)`; `commands`,
-an object of command handlers `(params, session) => result`, called with the
-object as `this` (inherited methods count, so a class instance works, but
-not `Object.prototype`'s members or `constructor`); and
-`alwaysEnabled`, for domains with no `enable` command.
+`provide`, `handle`, `on` and `subtype` return a frozen `{ dispose() }` that is also
+`[Symbol.dispose]`, so `using` and `DisposableStack` group them. Disposing
+twice does nothing.
+
+They throw a `TypeError` for a malformed name, function or option, and an
+`Error` for a domain V8 or the runtime implements (`Runtime`, `Debugger`,
+`Profiler`, `HeapProfiler`, `Console`, `Schema`, `Target`, `IO`, `Tracing`).
+`handle` also throws an `Error` for `enable`, `disable` and
+`Network.loadNetworkResource`, which the runtime answers itself.
 
 ```js
-import { registerDomain } from "ns:inspector";
+import { emit, handle, on, provide } from "ns:inspector";
 
-const network = registerDomain("Network", {
-  sessionEnabled(session) {
-    // replay state to a client that enabled the domain
-  },
-  commands: {
-    async getResponseBody({ requestId }, session) {
-      return { body: await bodyOf(requestId), base64Encoded: false };
-    },
-  },
+provide("Network");
+on("enable", "Network", (session) => {
+  // replay state to a client that enabled the domain
 });
+handle("Network.getResponseBody", ({ requestId }, session, next) =>
+  bodies.has(requestId) ? { body: bodies.get(requestId), base64Encoded: false } : next());
+handle("Network.setCacheDisabled", ({ cacheDisabled }, session, next) => {
+  client.setCacheEnabled(!cacheDisabled);
+  return next();
+}, { order: "pre" });
 
-if (network.enabled) {
-  network.emit("requestWillBeSent", params);
-}
+emit("Network.requestWillBeSent", params);
 ```
 
 Rules:
 
-- **The runtime owns `enable` and `disable`.** It answers them, keeps which
-  clients enabled the domain, and runs the hooks; handlers never receive them.
-  `enabled` runs for the first client and `disabled` after the last.
-  `domain.emit` reaches the clients that enabled the domain, or every client
-  for an `alwaysEnabled` one.
-- **A client that enabled a domain before it was registered** (or while it
-  was unregistered) is enabled in a microtask once `registerDomain` has
-  returned, so the hooks can use the domain it returned: `enabled` and
-  `sessionEnabled` run then. Until then `domain.enabled` and `emit` do not
-  count that client. `params` may be `undefined` there instead of what the
-  client's `enable` carried.
-- **Commands may be async.** The returned value, or what a returned promise
-  resolves to, answers the command; `undefined` answers `{}`. A throw or
+- **The runtime keeps which client enabled which domain**, from the first
+  `enable` it sends, whether or not anything provides the domain yet.
+- **A provided domain's `enable` and `disable` are answered by the
+  runtime**, with `{}`; handlers never receive them. A client has the domain
+  enabled while it is provided and the client's last `enable` was not
+  followed by a `disable`. An unprovided domain's `enable` and `disable` go
+  on to a `__registerDomainDispatcher` handler of the domain, or to V8, which
+  answers that it does not know them.
+- **`on("enable")` runs when a client comes to have a domain enabled**: on
+  its `enable`, with that command's params; when the domain becomes
+  provided, and when the listener is added, with `undefined` params for each
+  client that already has it. A repeated `enable` runs nothing. Listeners
+  are synchronous: what they emit synchronously precedes the reply to
+  `enable`, and a promise they return is ignored.
+- **`on("disable")` runs when a client stops having it enabled**: on its
+  `disable`, when it leaves (with `session.closed` already true), and for
+  every enabled client when the last provider disposes.
+- **An `alwaysEnabled` domain** counts every connected client as enabled.
+  Its `enable` and `disable` are acknowledged with `{}` and run no listener.
+  The providers of a domain must agree on `alwaysEnabled`; `provide` throws
+  for one that does not.
+- **`emit` reaches only clients that have the domain enabled**, which none
+  has while nothing provides it. A function as `params` is called once per
+  client and its result sent to that client, or nothing if it returns
+  `undefined`; that is how events carry remote objects. Params must be an
+  object: anything else is a `TypeError`.
+- **A command runs through its chain**: the `pre` handlers, the others, then
+  the `post` handlers, each group in the order the handlers were added.
+  `next()` runs the rest of the chain and returns what it returned, as is
+  (a value, a promise, or `undefined`). It takes no arguments and may be
+  called once.
+- **What answers a command:** the value a handler returns, or what a
+  returned promise resolves to; `undefined` answers `{}`. A throw or
   rejection answers with an error whose code is the `ProtocolError`'s, or
   -32000. A reply never reaches another client, and one for a client that
-  left is dropped. A command the handlers do not define goes on to the
-  domain's `__registerDomainDispatcher` handler if there is one, and
-  otherwise to V8, which does not know it.
-- **Per client, messages go out in the order they are sent.** Events a
-  command emits precede its reply, and events `sessionEnabled` emits precede
-  the reply to `enable`, which waits for a promise `sessionEnabled` returns.
-- **Disabling is not leaving.** `sessionClosed` runs once a client leaves,
-  for every client that enabled the domain or sent it a command, after
-  `sessionDisabled` if it had the domain enabled. Cleanup that must happen
-  belongs there.
+  left is dropped.
+- **`next()` from the last handler passes the command on to the runtime**:
+  to the domain's `__registerDomainDispatcher` handler, the runtime's own
+  answer (as for `Network.setCacheDisabled`), or V8's "wasn't found".
+  Exactly one answer goes out: a handler that passed the command on and also
+  returns a value, or answers and then passes it on, has the extra one
+  logged and dropped. A method with no handler goes straight to the runtime.
 - **Commands run while the app is paused.** A command that must work at a
-  breakpoint answers synchronously: promise callbacks, the handler's own
-  included, run only after the resume.
+  breakpoint answers, or passes on, synchronously: promise callbacks, the
+  handler's own included, run only after the resume.
+- **Per client, messages go out in the order they are sent.** Events a
+  handler emits precede its reply.
 - **The `session` argument** stands for one client for as long as it is
-  connected: `closed`, `emit(method, params)`, and `wrapObject(value,
-  { objectGroup?, generatePreview? })`, `unwrapObject(objectId)`,
-  `releaseObjectGroup(objectGroup)` and `addInspectedObject(get)` for remote
-  objects. An object id belongs to the client it was made for, so wrapped
-  objects are never broadcast. `addInspectedObject` makes the getter's value
-  `$0` in that client's console. Once the client has left, `emit` does
-  nothing and the object methods throw.
-- **Event params are an object.** `emit` throws a `TypeError` for any other
-  `params` but `undefined`, which sends `{}`.
+  connected, and is the same object every time: `closed`, `emit(method,
+  params)`, and `wrapObject(value, { objectGroup?, generatePreview? })`,
+  `unwrapObject(objectId)`, `releaseObjectGroup(objectGroup)` and
+  `addInspectedObject(get)` for remote objects. An object id belongs to the
+  client it was made for. `addInspectedObject` makes the getter's value `$0`
+  in that client's console. Once the client has left, `emit` does nothing
+  and the object methods throw.
+- **`on("close")`** runs once for every client this module handed out, as a
+  listener or handler argument or from `sessions()`, when it leaves, after
+  its `on("disable")` listeners. Cleanup that must happen belongs there.
 - **The runtime sees some commands first.** It answers
   `Network.loadNetworkResource`, `IO.*`, `Tracing.*` and `Target.*` itself,
-  and they reach no domain. It may also act on other commands natively before
-  passing them on to the domain.
-- **A domain registered with `__registerDomainDispatcher` too** is handled
-  here; the dispatcher keeps the commands `commands` does not define, and
-  never receives `enable` or `disable`.
-- **In release builds and in workers** the module loads, `registerDomain`
-  returns an inert domain (`enabled` is false, `emit` does nothing), and
+  and they reach no handler. It applies `Network.setCacheDisabled` and
+  `Network.clearBrowserCache` before the chain runs.
+- **`subtype` sets `Runtime.RemoteObject.subtype`**, which V8 asks the
+  runtime for while it builds every remote object: console arguments,
+  evaluation results, preview properties, scope variables. An object has the
+  subtype when a registered prototype is on its prototype chain, or on its
+  target's for a Proxy. As in Chrome, a class's prototype is not a node: an
+  object that is its own `constructor`'s `prototype` never has the subtype.
+  The runtime matches natively, reading property descriptors only, so no
+  getter, JS function or Proxy trap runs. The registration nearest the
+  object on its chain wins, and the newest one on the same prototype.
+- **A node's description comes from `describe(value)`**, called with the
+  Proxy's target for a Proxy, inside a try/catch and without running
+  microtasks. As in Chrome, where labels are native, building a remote
+  object never pauses: breakpoints, `debugger` statements and exception
+  pauses are off while `describe` runs, and the pause-on-exceptions setting
+  is restored after it. A throw, a result that is not a non-empty string, and a value
+  described from inside `describe` (a `console.log` there) get the
+  constructor's name instead. Descriptions are cut at 1000 characters. The
+  frontend reads them as `name#id.class`.
+- **A `"node"` object makes the frontend send DOM commands for it**:
+  `DOM.requestNode`, `Overlay.highlightNode` and others, by object id. Only
+  register once something handles them.
+- **In release builds and in workers** no client ever connects: every call
+  validates its arguments as usual, `isEnabled` is false, `sessions()` is
+  empty, `emit` sends nothing, `subtype` registers nothing, and
   `captureStackTrace` returns `undefined`.
 
 ### `node:` compatibility shims

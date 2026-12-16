@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <tuple>
 
+#include "src/debug/debug-interface.h"
 #include "src/inspector/v8-console-message.h"
+#include "src/inspector/v8-debugger.h"
 #include "src/inspector/v8-inspector-impl.h"
 #include "src/inspector/v8-inspector-session-impl.h"
 #include "src/inspector/v8-runtime-agent-impl.h"
@@ -539,7 +541,7 @@ void JsV8InspectorClient::onFrontendMessageReceived(uint64_t connectionId,
   // The module HTTP cache is process-wide, so these take effect here, from
   // any session and while any isolate is paused. A main-session message then
   // goes on to the JS Network domain handler as usual, which answers it;
-  // DispatchFrontendMessage answers it when there is none. Worker sessions
+  // DispatchPastJsDomains answers it when there is none. Worker sessions
   // have no JS domain handlers, so they are answered here. A sessionId that
   // names no worker of this frontend changes nothing and is left to
   // RouteToWorker's "Session not found". A clear that failed is answered here
@@ -988,18 +990,63 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
     return;
   }
 
+  // ns:inspector sees every command V8 does not implement first, and answers
+  // or passes it on; __registerDomainDispatcher handlers come after it.
+  if (!this->jsDomainRouter_.IsEmpty() && arg->IsObject() &&
+      !V8InspectorSession::canDispatchMethod(Make8BitStringView(method))) {
+    size_t dot = method.find('.');
+    std::string domain = method.substr(0, dot);
+    std::string command = dot == std::string::npos ? std::string() : method.substr(dot + 1);
+    // The legacy dispatcher no longer hears from this frontend, whoever
+    // answers. Before the router runs: a listener may pause, and an enable
+    // the frontend sends meanwhile must stand.
+    if (command == "disable") {
+      this->jsDomainEnablers_[domain].erase(connectionId);
+    }
+    if (this->DispatchToJsDomain(connectionId, context, arg.As<Object>(), domain, command,
+                                 message)) {
+      return;
+    }
+    // A handler may have paused, and the frontend left meanwhile.
+    if (!sessions_->Has(connectionId)) {
+      return;
+    }
+  }
+
+  this->DispatchPastJsDomains(connectionId, message, json_message, arg, context, true);
+}
+
+void JsV8InspectorClient::PassOnFromJsDomain(uint64_t connectionId, const std::string& message) {
+  if (!sessions_->Has(connectionId)) {
+    return;
+  }
+  auto json_message = json::parse(message, nullptr, false);
+  if (json_message.is_discarded() || !json_message.is_object() ||
+      !json_message.contains("method") || !json_message["method"].is_string()) {
+    return;
+  }
+  Isolate* isolate = isolate_;
+  HandleScope handle_scope(isolate);
+  Local<Context> context = tns::Caches::Get(isolate)->GetContext();
+  Context::Scope context_scope(context);
+  Local<Value> arg;
+  if (!v8::JSON::Parse(context, tns::ToV8String(isolate, message)).ToLocal(&arg)) {
+    return;
+  }
+  // Called from JS: running microtasks here would run them in the middle of
+  // its caller.
+  this->DispatchPastJsDomains(connectionId, message, json_message, arg, context, false);
+}
+
+void JsV8InspectorClient::DispatchPastJsDomains(uint64_t connectionId, const std::string& message,
+                                                json json_message, Local<Value> arg,
+                                                Local<Context> context, bool checkpoint) {
+  Isolate* isolate = isolate_;
+  std::string method = json_message["method"];
   size_t dot = method.find('.');
   std::string domain = method.substr(0, dot);
   std::string command = dot == std::string::npos ? std::string() : method.substr(dot + 1);
-
-  // Domains registered through ns:inspector win over __registerDomainDispatcher,
-  // which still gets the commands their handlers do not define. The router
-  // answers enable and disable itself, so those never reach it.
-  bool jsDomain = this->jsDomains_.count(domain) != 0 && arg->IsObject();
-  if (jsDomain && this->DispatchToJsDomain(connectionId, context, arg.As<Object>(), domain,
-                                           command)) {
-    return;
-  }
+  bool success;
 
   // Pass incoming message to a registerd domain handler if any
   if (!arg.IsEmpty() && arg->IsObject()) {
@@ -1014,7 +1061,7 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
       auto& enablers = this->jsDomainEnablers_[domain];
       enablers.erase(connectionId);
       if (!enablers.empty()) {
-        // Neither may a later registerDomain of the name find it enabled.
+        // Neither may ns:inspector, once loaded, find it enabled.
         this->rememberedEnables_[domain].erase(connectionId);
         json response = {{"id", json_message["id"]}, {"result", json::object()}};
         this->SendRawToConnection(connectionId, response.dump());
@@ -1059,6 +1106,17 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
         it->second = true;
       }
     }
+    // Looking the handler up (a getter) or running it, or a nested enable
+    // during a pause in it, may have loaded ns:inspector, whose router then
+    // missed this enable. Telling it again is harmless.
+    if (success && hasHandler && command == "enable" && !this->jsDomainRouter_.IsEmpty() &&
+        sessions_->Has(connectionId)) {
+      auto& enablers = this->jsDomainEnablers_[domain];
+      auto it = enablers.find(connectionId);
+      if (it != enablers.end() && it->second) {
+        this->NotifyJsDomainEnabled(context, connectionId, domain);
+      }
+    }
 
     if (success) {
       if (hasHandler && command == "disable") {
@@ -1085,8 +1143,8 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
     }
   }
 
-  // A domain JS registers later is told about this frontend then.
-  if (!jsDomain && (command == "enable" || command == "disable") &&
+  // Kept for ns:inspector until it loads; from then the router keeps them.
+  if (this->jsDomainRouter_.IsEmpty() && (command == "enable" || command == "disable") &&
       !V8InspectorSession::canDispatchMethod(Make8BitStringView(method))) {
     if (command == "enable") {
       this->rememberedEnables_[domain].insert(connectionId);
@@ -1120,7 +1178,7 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId,
 
   // Runs what the command queued. Not while paused, as in Chrome: it would
   // also run the app's own promise callbacks in the middle of paused JS.
-  if (!runningPauseLoop_) {
+  if (checkpoint && !runningPauseLoop_) {
     isolate->PerformMicrotaskCheckpoint();
   }
 }
@@ -1130,8 +1188,31 @@ JsV8InspectorClient* JsV8InspectorClient::ForIsolate(Isolate* isolate) {
   return client != nullptr && client->isolateWrapper_.BelongsTo(isolate) ? client : nullptr;
 }
 
-void JsV8InspectorClient::SetJsDomainRouter(Local<Object> router) {
+std::vector<std::pair<std::string, uint64_t>> JsV8InspectorClient::SetJsDomainRouter(
+    Local<Object> router) {
   this->jsDomainRouter_.Reset(isolate_, router);
+  std::set<std::pair<std::string, uint64_t>> enabled;
+  for (const auto& entry : this->rememberedEnables_) {
+    for (uint64_t connectionId : entry.second) {
+      enabled.emplace(entry.first, connectionId);
+    }
+  }
+  this->rememberedEnables_.clear();
+  // A successful legacy enable returns before it is remembered.
+  for (const auto& entry : this->jsDomainEnablers_) {
+    for (const auto& enabler : entry.second) {
+      if (enabler.second) {
+        enabled.emplace(entry.first, enabler.first);
+      }
+    }
+  }
+  std::vector<std::pair<std::string, uint64_t>> result;
+  for (const auto& entry : enabled) {
+    if (sessions_->Has(entry.second)) {
+      result.push_back(entry);
+    }
+  }
+  return result;
 }
 
 bool JsV8InspectorClient::IsRuntimeDomain(const std::string& name) {
@@ -1140,55 +1221,6 @@ bool JsV8InspectorClient::IsRuntimeDomain(const std::string& name) {
   bool native = std::any_of(std::begin(kNativeDomains), std::end(kNativeDomains),
                             [&](const char* domain) { return name == domain; });
   return native || V8InspectorSession::canDispatchMethod(Make8BitStringView(name + ".enable"));
-}
-
-bool JsV8InspectorClient::RegisterJsDomain(const std::string& name,
-                                           std::vector<uint64_t>& enabledBefore,
-                                           std::string& error) {
-  if (IsRuntimeDomain(name)) {
-    error = "The " + name + " domain is implemented by the runtime";
-    return false;
-  }
-  if (!this->jsDomains_.insert(name).second) {
-    error = "The " + name + " domain is already registered";
-    return false;
-  }
-
-  std::set<uint64_t> enabled;
-  auto remembered = this->rememberedEnables_.find(name);
-  if (remembered != this->rememberedEnables_.end()) {
-    enabled = std::move(remembered->second);
-    this->rememberedEnables_.erase(remembered);
-  }
-  // From here the JS domain keeps them; a later registration of the name
-  // gets them from UnregisterJsDomain.
-  auto legacy = this->jsDomainEnablers_.find(name);
-  if (legacy != this->jsDomainEnablers_.end()) {
-    for (const auto& entry : legacy->second) {
-      if (entry.second) {
-        enabled.insert(entry.first);
-      }
-    }
-    this->jsDomainEnablers_.erase(legacy);
-  }
-  for (uint64_t connectionId : enabled) {
-    if (sessions_->Has(connectionId)) {
-      enabledBefore.push_back(connectionId);
-    }
-  }
-  return true;
-}
-
-void JsV8InspectorClient::UnregisterJsDomain(const std::string& name,
-                                             const std::vector<uint64_t>& enabled) {
-  if (this->jsDomains_.erase(name) == 0) {
-    return;
-  }
-  for (uint64_t connectionId : enabled) {
-    if (sessions_->Has(connectionId)) {
-      this->rememberedEnables_[name].insert(connectionId);
-    }
-  }
 }
 
 std::vector<uint64_t> JsV8InspectorClient::Connections() {
@@ -1206,9 +1238,172 @@ V8InspectorSession* JsV8InspectorClient::SessionFor(uint64_t connectionId) {
   return sessions_->Find(connectionId);
 }
 
+uint64_t JsV8InspectorClient::AddSubtype(Local<Object> prototype, const std::string& subtype,
+                                         Local<Value> describe) {
+  Subtype entry;
+  entry.id = ++this->lastSubtypeId_;
+  entry.prototype.Reset(isolate_, prototype);
+  entry.name = subtype;
+  if (describe->IsFunction()) {
+    entry.describe.Reset(isolate_, describe.As<Function>());
+  }
+  this->subtypes_.push_back(std::move(entry));
+  return this->lastSubtypeId_;
+}
+
+void JsV8InspectorClient::RemoveSubtype(uint64_t id) {
+  auto it = std::find_if(this->subtypes_.begin(), this->subtypes_.end(),
+                         [id](const Subtype& entry) { return entry.id == id; });
+  if (it != this->subtypes_.end()) {
+    this->subtypes_.erase(it);
+  }
+}
+
+namespace {
+
+// The own data property `name` of `object`, read without running JS: no
+// Proxy trap and no getter (a native accessor such as a function's
+// `prototype` reads as data).
+bool OwnDataProperty(Local<Context> context, Local<Object> object, Local<String> name,
+                     Local<Value>* value) {
+  if (object->IsProxy() || !object->HasRealNamedProperty(context, name).FromMaybe(false)) {
+    return false;
+  }
+  Local<Value> descriptor;
+  Local<Value> result;
+  Local<String> valueKey = tns::ToV8String(Isolate::GetCurrent(), "value");
+  // The descriptor V8 builds holds `value` as an own data property exactly
+  // when the property is a data property.
+  if (!object->GetOwnPropertyDescriptor(context, name).ToLocal(&descriptor) ||
+      !descriptor->IsObject() ||
+      !descriptor.As<Object>()->HasRealNamedProperty(context, valueKey).FromMaybe(false) ||
+      !descriptor.As<Object>()->Get(context, valueKey).ToLocal(&result)) {
+    return false;
+  }
+  *value = result;
+  return true;
+}
+
+// Whether `object` is the `prototype` of its own `constructor`. Runs no JS.
+bool IsConstructorPrototype(Isolate* isolate, Local<Context> context, Local<Object> object) {
+  TryCatch tc(isolate);
+  Local<Value> constructor;
+  Local<Value> prototype;
+  return OwnDataProperty(context, object, tns::ToV8String(isolate, "constructor"), &constructor) &&
+         constructor->IsFunction() &&
+         OwnDataProperty(context, constructor.As<Object>(), tns::ToV8String(isolate, "prototype"),
+                         &prototype) &&
+         prototype == object;
+}
+
+}  // namespace
+
+const JsV8InspectorClient::Subtype* JsV8InspectorClient::MatchSubtype(Local<Value> value,
+                                                                      Local<Object>* instance) {
+  if (this->subtypes_.empty() || !value->IsObject()) {
+    return nullptr;
+  }
+  // GetTarget and GetPrototype read the objects' internal slots, so no trap
+  // runs; GetPrototype of a Proxy in the chain is null.
+  Local<Value> current = value;
+  while (current->IsProxy()) {
+    current = current.As<Proxy>()->GetTarget();
+    if (!current->IsObject()) {
+      return nullptr;
+    }
+  }
+  Local<Object> object = current.As<Object>();
+  const Subtype* match = nullptr;
+  for (Local<Value> level = object->GetPrototype(); match == nullptr && level->IsObject();
+       level = level.As<Object>()->GetPrototype()) {
+    for (auto it = this->subtypes_.rbegin(); it != this->subtypes_.rend(); ++it) {
+      if (it->prototype == level) {
+        match = &*it;
+        break;
+      }
+    }
+  }
+  // As in Chrome, a class's prototype is not one of its instances, though a
+  // registered prototype is on its chain.
+  Local<Context> context = isolate_->GetCurrentContext();
+  if (match == nullptr || context.IsEmpty() || IsConstructorPrototype(isolate_, context, object)) {
+    return nullptr;
+  }
+  *instance = object;
+  return match;
+}
+
+std::unique_ptr<StringBuffer> JsV8InspectorClient::valueSubtype(Local<Value> value) {
+  HandleScope scope(isolate_);
+  Local<Object> instance;
+  const Subtype* subtype = MatchSubtype(value, &instance);
+  if (subtype == nullptr) {
+    return nullptr;
+  }
+  return StringBuffer::create(Make8BitStringView(subtype->name));
+}
+
+std::unique_ptr<StringBuffer> JsV8InspectorClient::descriptionForValueSubtype(
+    Local<Context> context, Local<Value> value) {
+  HandleScope scope(isolate_);
+  Local<Object> instance;
+  const Subtype* subtype = MatchSubtype(value, &instance);
+  if (subtype == nullptr) {
+    return nullptr;
+  }
+  Isolate* isolate = isolate_;
+  Local<Value> description;
+  if (!subtype->describe.IsEmpty() && !this->describing_ && !isolate->IsExecutionTerminating()) {
+    Local<Function> describe = subtype->describe.Get(isolate);
+    // As in Chrome, where labels are native, building a remote object never
+    // pauses: no breakpoint, `debugger` statement or exception pause inside
+    // describe. Exception pauses are switched off the way V8's own silent
+    // evaluation does it; DisableBreakScope does not cover them.
+    V8Debugger* debugger = reinterpret_cast<V8InspectorImpl*>(inspector_.get())->debugger();
+    std::optional<v8::debug::ExceptionBreakState> pauseOnExceptions;
+    if (debugger->enabled() &&
+        debugger->getPauseOnExceptionsState() != v8::debug::NoBreakOnException) {
+      pauseOnExceptions = debugger->getPauseOnExceptionsState();
+      debugger->setPauseOnExceptionsState(v8::debug::NoBreakOnException);
+    }
+    this->describing_ = true;
+    {
+      v8::debug::DisableBreakScope noBreaks(isolate);
+      TryCatch tc(isolate);
+      MicrotasksScope microtasks(context, MicrotasksScope::kDoNotRunMicrotasks);
+      Local<Value> args[] = {instance};
+      if (!describe->Call(context, Undefined(isolate), 1, args).ToLocal(&description)) {
+        description = Local<Value>();
+      }
+    }
+    this->describing_ = false;
+    // setPauseOnExceptionsState requires an enabled debugger.
+    if (pauseOnExceptions.has_value() && debugger->enabled()) {
+      debugger->setPauseOnExceptionsState(*pauseOnExceptions);
+    }
+  }
+  // The frontend reads a node's description as `name#id.class` and shows
+  // only the start of a long one.
+  constexpr int kMaxDescription = 1000;
+  Local<String> text;
+  if (!description.IsEmpty() && description->IsString() &&
+      description.As<String>()->Length() > 0) {
+    text = description.As<String>();
+  } else {
+    text = instance->GetConstructorName();
+  }
+  int length = std::min(text->Length(), kMaxDescription);
+  std::vector<uint16_t> buffer(static_cast<size_t>(length));
+  text->WriteV2(isolate, 0, length, buffer.data());
+  if (length < text->Length() && length > 0 && buffer.back() >= 0xD800 && buffer.back() <= 0xDBFF) {
+    buffer.pop_back();
+  }
+  return StringBuffer::create(StringView(buffer.data(), buffer.size()));
+}
+
 bool JsV8InspectorClient::DispatchToJsDomain(uint64_t connectionId, Local<Context> context,
                                              Local<Object> message, const std::string& domain,
-                                             const std::string& command) {
+                                             const std::string& command, const std::string& raw) {
   if (this->jsDomainRouter_.IsEmpty()) {
     return false;
   }
@@ -1226,19 +1421,39 @@ bool JsV8InspectorClient::DispatchToJsDomain(uint64_t connectionId, Local<Contex
 
   Local<Value> args[] = {Number::New(isolate, static_cast<double>(connectionId)), id,
                          tns::ToV8String(isolate, domain), tns::ToV8String(isolate, command),
-                         params};
+                         params, tns::ToV8String(isolate, raw)};
   TryCatch tc(isolate);
   Local<Value> handled;
-  bool called = dispatch.As<v8::Function>()->Call(context, router, 5, args).ToLocal(&handled);
+  bool called = dispatch.As<v8::Function>()->Call(context, router, 6, args).ToLocal(&handled);
   if (tc.HasCaught() && !tc.HasTerminated()) {
     tns::LogError(isolate, tc);
   }
+  bool answered = !called || handled->BooleanValue(isolate);
   // An async handler answers from a microtask. Not while paused: that would
-  // also run the app's own promise callbacks in the middle of paused JS.
-  if (!runningPauseLoop_) {
+  // also run the app's own promise callbacks in the middle of paused JS. A
+  // command passed on gets its checkpoint after the rest of the dispatch.
+  if (answered && !runningPauseLoop_) {
     isolate->PerformMicrotaskCheckpoint();
   }
-  return !called || handled->BooleanValue(isolate);
+  return answered;
+}
+
+void JsV8InspectorClient::NotifyJsDomainEnabled(Local<Context> context, uint64_t connectionId,
+                                                const std::string& domain) {
+  Isolate* isolate = isolate_;
+  Local<Object> router = this->jsDomainRouter_.Get(isolate);
+  Local<Value> enabled;
+  if (!router->Get(context, tns::ToV8String(isolate, "enabled")).ToLocal(&enabled) ||
+      !enabled->IsFunction()) {
+    return;
+  }
+  Local<Value> args[] = {Number::New(isolate, static_cast<double>(connectionId)),
+                         tns::ToV8String(isolate, domain)};
+  TryCatch tc(isolate);
+  std::ignore = enabled.As<v8::Function>()->Call(context, router, 2, args);
+  if (tc.HasCaught() && !tc.HasTerminated()) {
+    tns::LogError(isolate, tc);
+  }
 }
 
 void JsV8InspectorClient::NotifyJsDomainsClosed(uint64_t connectionId) {

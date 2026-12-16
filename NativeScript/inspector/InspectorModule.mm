@@ -85,6 +85,8 @@ class FunctionInspectable final : public V8InspectorSession::Inspectable {
   Global<Function> getter_;
 };
 
+// Returns [domain, connectionId] pairs: the frontends that enabled a domain
+// before the router was attached.
 void AttachCallback(const FunctionCallbackInfo<Value>& info) {
   Isolate* isolate = info.GetIsolate();
   JsV8InspectorClient* client = ClientOrThrow(isolate);
@@ -95,31 +97,18 @@ void AttachCallback(const FunctionCallbackInfo<Value>& info) {
     ThrowError(isolate, "attach expects a router");
     return;
   }
-  client->SetJsDomainRouter(info[0].As<Object>());
-}
-
-void RegisterCallback(const FunctionCallbackInfo<Value>& info) {
-  Isolate* isolate = info.GetIsolate();
-  JsV8InspectorClient* client = ClientOrThrow(isolate);
-  if (client == nullptr) {
-    return;
+  std::vector<std::pair<std::string, uint64_t>> enabled =
+      client->SetJsDomainRouter(info[0].As<Object>());
+  // Array::New with elements defines them, so no inherited indexed setter
+  // runs.
+  std::vector<Local<Value>> pairs;
+  pairs.reserve(enabled.size());
+  for (const auto& entry : enabled) {
+    Local<Value> pair[] = {tns::ToV8String(isolate, entry.first),
+                           Number::New(isolate, static_cast<double>(entry.second))};
+    pairs.push_back(Array::New(isolate, pair, 2));
   }
-  std::string name = tns::ToString(isolate, info[0]);
-  std::vector<uint64_t> enabledBefore;
-  std::string error;
-  if (!client->RegisterJsDomain(name, enabledBefore, error)) {
-    ThrowError(isolate, error);
-    return;
-  }
-  Local<Context> context = isolate->GetCurrentContext();
-  Local<Array> result = Array::New(isolate, static_cast<int>(enabledBefore.size()));
-  for (size_t i = 0; i < enabledBefore.size(); i++) {
-    result
-        ->Set(context, static_cast<uint32_t>(i),
-              Number::New(isolate, static_cast<double>(enabledBefore[i])))
-        .Check();
-  }
-  info.GetReturnValue().Set(result);
+  info.GetReturnValue().Set(Array::New(isolate, pairs.data(), pairs.size()));
 }
 
 // Throws for a domain the runtime implements, with or without a client.
@@ -131,24 +120,38 @@ void CheckDomainCallback(const FunctionCallbackInfo<Value>& info) {
   }
 }
 
-void UnregisterCallback(const FunctionCallbackInfo<Value>& info) {
+// passOn(connectionId, message): continues a command past ns:inspector.
+void PassOnCallback(const FunctionCallbackInfo<Value>& info) {
   Isolate* isolate = info.GetIsolate();
   JsV8InspectorClient* client = JsV8InspectorClient::ForIsolate(isolate);
-  if (client == nullptr) {
+  if (client == nullptr || info.Length() < 2 || !info[0]->IsNumber() || !info[1]->IsString()) {
     return;
   }
-  std::vector<uint64_t> enabled;
-  if (info.Length() > 1 && info[1]->IsArray()) {
-    Local<Context> context = isolate->GetCurrentContext();
-    Local<Array> ids = info[1].As<Array>();
-    for (uint32_t i = 0; i < ids->Length(); i++) {
-      Local<Value> id;
-      if (ids->Get(context, i).ToLocal(&id) && id->IsNumber()) {
-        enabled.push_back(static_cast<uint64_t>(id.As<Number>()->Value()));
-      }
-    }
+  auto connectionId = static_cast<uint64_t>(info[0].As<Number>()->Value());
+  client->PassOnFromJsDomain(connectionId, tns::ToString(isolate, info[1]));
+}
+
+// addSubtype(prototype, subtype, describe | undefined) -> id; 0 without a
+// client. ns:inspector has validated the arguments.
+void AddSubtypeCallback(const FunctionCallbackInfo<Value>& info) {
+  Isolate* isolate = info.GetIsolate();
+  JsV8InspectorClient* client = JsV8InspectorClient::ForIsolate(isolate);
+  if (client == nullptr || info.Length() < 3 || !info[0]->IsObject() || !info[1]->IsString()) {
+    info.GetReturnValue().Set(0);
+    return;
   }
-  client->UnregisterJsDomain(tns::ToString(isolate, info[0]), enabled);
+  uint64_t id =
+      client->AddSubtype(info[0].As<Object>(), tns::ToString(isolate, info[1]), info[2]);
+  info.GetReturnValue().Set(Number::New(isolate, static_cast<double>(id)));
+}
+
+void RemoveSubtypeCallback(const FunctionCallbackInfo<Value>& info) {
+  Isolate* isolate = info.GetIsolate();
+  JsV8InspectorClient* client = JsV8InspectorClient::ForIsolate(isolate);
+  if (client == nullptr || info.Length() < 1 || !info[0]->IsNumber()) {
+    return;
+  }
+  client->RemoveSubtype(static_cast<uint64_t>(info[0].As<Number>()->Value()));
 }
 
 void ConnectionsCallback(const FunctionCallbackInfo<Value>& info) {
@@ -321,8 +324,9 @@ MaybeLocal<Object> NsInspectorBinding(Local<Context> context) {
   const std::pair<const char*, FunctionCallback> natives[] = {
       {"attach", AttachCallback},
       {"checkDomain", CheckDomainCallback},
-      {"register", RegisterCallback},
-      {"unregister", UnregisterCallback},
+      {"passOn", PassOnCallback},
+      {"addSubtype", AddSubtypeCallback},
+      {"removeSubtype", RemoveSubtypeCallback},
       {"connections", ConnectionsCallback},
       {"send", SendCallback},
       {"wrapObject", WrapObjectCallback},

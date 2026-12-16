@@ -41,6 +41,7 @@ const intrinsics = {
   WeakMap,
   WeakRef,
   WeakSet,
+  SymbolDispose: Symbol.dispose,
   SymbolFor: Symbol.for,
   SymbolHasInstance: Symbol.hasInstance,
   SymbolIterator: Symbol.iterator,
