@@ -1073,6 +1073,8 @@ void JsV8InspectorClient::DispatchPastJsDomains(uint64_t connectionId, const std
     // another frontend may disable the domain, or this one leave.
     bool enabling = hasHandler && command == "enable" &&
                     this->jsDomainEnablers_[domain].emplace(connectionId, false).second;
+    // The handler may load ns:inspector, whose router then missed this enable.
+    bool routerAttached = !this->jsDomainRouter_.IsEmpty();
 
     int64_t handlerId = 0;
     if (hasHandler) {
@@ -1095,6 +1097,10 @@ void JsV8InspectorClient::DispatchPastJsDomains(uint64_t connectionId, const std
       if (it != enablers.end() && !it->second) {
         if (success) {
           it->second = true;
+          if (!routerAttached && !this->jsDomainRouter_.IsEmpty() &&
+              sessions_->Has(connectionId)) {
+            this->NotifyJsDomainEnabled(context, connectionId, domain);
+          }
         } else {
           enablers.erase(it);
         }
@@ -1425,6 +1431,24 @@ bool JsV8InspectorClient::DispatchToJsDomain(uint64_t connectionId, Local<Contex
     isolate->PerformMicrotaskCheckpoint();
   }
   return answered;
+}
+
+void JsV8InspectorClient::NotifyJsDomainEnabled(Local<Context> context, uint64_t connectionId,
+                                                const std::string& domain) {
+  Isolate* isolate = isolate_;
+  Local<Object> router = this->jsDomainRouter_.Get(isolate);
+  Local<Value> enabled;
+  if (!router->Get(context, tns::ToV8String(isolate, "enabled")).ToLocal(&enabled) ||
+      !enabled->IsFunction()) {
+    return;
+  }
+  Local<Value> args[] = {Number::New(isolate, static_cast<double>(connectionId)),
+                         tns::ToV8String(isolate, domain)};
+  TryCatch tc(isolate);
+  std::ignore = enabled.As<v8::Function>()->Call(context, router, 2, args);
+  if (tc.HasCaught() && !tc.HasTerminated()) {
+    tns::LogError(isolate, tc);
+  }
 }
 
 void JsV8InspectorClient::NotifyJsDomainsClosed(uint64_t connectionId) {
