@@ -621,7 +621,7 @@ function dispatchEnable(connectionId, id, domain, enable, params) {
 
 const router = ObjectFreeze({
   __proto__: null,
-  // A legacy enable that was running when this module loaded succeeded.
+  // A legacy enable succeeded, maybe one this module loaded during. Idempotent.
   enabled(connectionId, domain) {
     if (SetPrototypeHas(departed, connectionId)) {
       return;

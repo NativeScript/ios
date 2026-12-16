@@ -175,7 +175,7 @@ class JsV8InspectorClient : V8InspectorClient {
   void DispatchPastJsDomains(uint64_t connectionId, const std::string& message,
                              nlohmann::json json_message, v8::Local<v8::Value> arg,
                              v8::Local<v8::Context> context, bool checkpoint);
-  // A legacy enable that was running when the router attached succeeded.
+  // A legacy enable succeeded; the router may have attached while it ran.
   void NotifyJsDomainEnabled(v8::Local<v8::Context> context, uint64_t connectionId,
                              const std::string& domain);
   void NotifyJsDomainsClosed(uint64_t connectionId);

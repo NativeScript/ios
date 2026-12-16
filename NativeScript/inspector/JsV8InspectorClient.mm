@@ -1050,9 +1050,6 @@ void JsV8InspectorClient::DispatchPastJsDomains(uint64_t connectionId, const std
 
   // Pass incoming message to a registerd domain handler if any
   if (!arg.IsEmpty() && arg->IsObject()) {
-    // Looking the handler up (a getter) or running it may load ns:inspector,
-    // whose router then missed this enable.
-    bool routerAttached = !this->jsDomainRouter_.IsEmpty();
     Local<Object> domainDebugger;
     Local<Object> argObject = arg.As<Object>();
     Local<v8::Function> domainMethodFunc =
@@ -1098,10 +1095,6 @@ void JsV8InspectorClient::DispatchPastJsDomains(uint64_t connectionId, const std
       if (it != enablers.end() && !it->second) {
         if (success) {
           it->second = true;
-          if (!routerAttached && !this->jsDomainRouter_.IsEmpty() &&
-              sessions_->Has(connectionId)) {
-            this->NotifyJsDomainEnabled(context, connectionId, domain);
-          }
         } else {
           enablers.erase(it);
         }
@@ -1111,6 +1104,17 @@ void JsV8InspectorClient::DispatchPastJsDomains(uint64_t connectionId, const std
       auto it = enablers.find(connectionId);
       if (it != enablers.end()) {
         it->second = true;
+      }
+    }
+    // Looking the handler up (a getter) or running it, or a nested enable
+    // during a pause in it, may have loaded ns:inspector, whose router then
+    // missed this enable. Telling it again is harmless.
+    if (success && hasHandler && command == "enable" && !this->jsDomainRouter_.IsEmpty() &&
+        sessions_->Has(connectionId)) {
+      auto& enablers = this->jsDomainEnablers_[domain];
+      auto it = enablers.find(connectionId);
+      if (it != enablers.end() && it->second) {
+        this->NotifyJsDomainEnabled(context, connectionId, domain);
       }
     }
 
