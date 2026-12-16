@@ -1050,6 +1050,9 @@ void JsV8InspectorClient::DispatchPastJsDomains(uint64_t connectionId, const std
 
   // Pass incoming message to a registerd domain handler if any
   if (!arg.IsEmpty() && arg->IsObject()) {
+    // Looking the handler up (a getter) or running it may load ns:inspector,
+    // whose router then missed this enable.
+    bool routerAttached = !this->jsDomainRouter_.IsEmpty();
     Local<Object> domainDebugger;
     Local<Object> argObject = arg.As<Object>();
     Local<v8::Function> domainMethodFunc =
@@ -1073,8 +1076,6 @@ void JsV8InspectorClient::DispatchPastJsDomains(uint64_t connectionId, const std
     // another frontend may disable the domain, or this one leave.
     bool enabling = hasHandler && command == "enable" &&
                     this->jsDomainEnablers_[domain].emplace(connectionId, false).second;
-    // The handler may load ns:inspector, whose router then missed this enable.
-    bool routerAttached = !this->jsDomainRouter_.IsEmpty();
 
     int64_t handlerId = 0;
     if (hasHandler) {
