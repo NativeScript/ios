@@ -1248,25 +1248,38 @@ void JsV8InspectorClient::RemoveSubtype(uint64_t id) {
 
 namespace {
 
-// Whether `object` is the `prototype` of its own `constructor`, read from
-// property descriptors so that no getter runs.
-bool IsConstructorPrototype(Isolate* isolate, Local<Context> context, Local<Object> object) {
-  TryCatch tc(isolate);
-  Local<Value> descriptor;
-  Local<Value> constructor;
-  if (!object->GetOwnPropertyDescriptor(context, tns::ToV8String(isolate, "constructor"))
-           .ToLocal(&descriptor) ||
-      !descriptor->IsObject() ||
-      !descriptor.As<Object>()->Get(context, tns::ToV8String(isolate, "value")).ToLocal(&constructor) ||
-      !constructor->IsFunction()) {
+// The own data property `name` of `object`, read without running JS: no
+// Proxy trap and no getter (a native accessor such as a function's
+// `prototype` reads as data).
+bool OwnDataProperty(Local<Context> context, Local<Object> object, Local<String> name,
+                     Local<Value>* value) {
+  if (object->IsProxy() || !object->HasRealNamedProperty(context, name).FromMaybe(false)) {
     return false;
   }
+  Local<Value> descriptor;
+  Local<Value> result;
+  Local<String> valueKey = tns::ToV8String(Isolate::GetCurrent(), "value");
+  // The descriptor V8 builds holds `value` as an own data property exactly
+  // when the property is a data property.
+  if (!object->GetOwnPropertyDescriptor(context, name).ToLocal(&descriptor) ||
+      !descriptor->IsObject() ||
+      !descriptor.As<Object>()->HasRealNamedProperty(context, valueKey).FromMaybe(false) ||
+      !descriptor.As<Object>()->Get(context, valueKey).ToLocal(&result)) {
+    return false;
+  }
+  *value = result;
+  return true;
+}
+
+// Whether `object` is the `prototype` of its own `constructor`. Runs no JS.
+bool IsConstructorPrototype(Isolate* isolate, Local<Context> context, Local<Object> object) {
+  TryCatch tc(isolate);
+  Local<Value> constructor;
   Local<Value> prototype;
-  return constructor.As<Object>()
-             ->GetOwnPropertyDescriptor(context, tns::ToV8String(isolate, "prototype"))
-             .ToLocal(&descriptor) &&
-         descriptor->IsObject() &&
-         descriptor.As<Object>()->Get(context, tns::ToV8String(isolate, "value")).ToLocal(&prototype) &&
+  return OwnDataProperty(context, object, tns::ToV8String(isolate, "constructor"), &constructor) &&
+         constructor->IsFunction() &&
+         OwnDataProperty(context, constructor.As<Object>(), tns::ToV8String(isolate, "prototype"),
+                         &prototype) &&
          prototype == object;
 }
 

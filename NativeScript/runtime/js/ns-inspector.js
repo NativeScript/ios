@@ -105,6 +105,19 @@ function isParams(params) {
   return params !== null && typeof params === "object" && !ArrayIsArray(params);
 }
 
+// `value` as JSON, which must be an object: `toJSON` may turn it into
+// anything, or into nothing.
+function serializeObject(value, message) {
+  if (!isParams(value)) {
+    throw new TypeError(message);
+  }
+  const json = JSONStringify(value);
+  if (typeof json !== "string" || json[0] !== "{") {
+    throw new TypeError(message);
+  }
+  return json;
+}
+
 // Refused rather than coerced, so that other forms stay free to mean something.
 function checkParams(params) {
   if (params !== undefined && !isParams(params)) {
@@ -195,7 +208,8 @@ class Session {
     if (this.#closed) {
       return;
     }
-    send(this.#connectionId, JSONStringify({ method, params: params === undefined ? {} : params }));
+    const json = params === undefined ? "{}" : serializeObject(params, "emit expects params to be an object");
+    send(this.#connectionId, `{"method":${JSONStringify(method)},"params":${json}}`);
   }
 
   wrapObject(value, options) {
@@ -268,18 +282,16 @@ function reply(session, id, result) {
   if (session.closed) {
     return;
   }
-  if (result !== undefined && result !== null && !isParams(result)) {
-    replyError(session, id, new TypeError("A command must answer with an object"));
-    return;
-  }
-  let message;
+  let json;
   try {
-    message = JSONStringify({ id, result: result === undefined || result === null ? {} : result });
+    json = result === undefined || result === null
+      ? "{}"
+      : serializeObject(result, "A command must answer with an object");
   } catch (error) {
     replyError(session, id, error);
     return;
   }
-  send(Session.connectionId(session), message);
+  send(Session.connectionId(session), `{"id":${JSONStringify(id)},"result":${json}}`);
 }
 
 function replyError(session, id, error) {
@@ -368,11 +380,18 @@ function enabledIds(domain) {
   if (provider === undefined) {
     return [];
   }
-  if (provider.alwaysEnabled) {
-    return connections();
+  const ids = provider.alwaysEnabled ? connections() : setValues(setFor(active, domain));
+  const result = [];
+  for (let i = 0; i < ids.length; i++) {
+    if (!SetPrototypeHas(departed, ids[i])) {
+      ArrayPrototypePush(result, ids[i]);
+    }
   }
-  const set = MapPrototypeGet(active, domain);
-  return set === undefined ? [] : setValues(set);
+  return result;
+}
+
+function isEnabledFor(domain, connectionId) {
+  return ArrayPrototypeIndexOf(enabledIds(domain), connectionId) !== -1;
 }
 
 // --- Listeners --------------------------------------------------------------
@@ -428,6 +447,26 @@ function isActive(domain, connectionId) {
   return set !== undefined && SetPrototypeHas(set, connectionId);
 }
 
+// domain -> Map of connectionId -> number of enable and disable transitions.
+const transitions = new Map();
+
+function transitionOf(domain, connectionId) {
+  const counts = MapPrototypeGet(transitions, domain);
+  const count = counts === undefined ? undefined : MapPrototypeGet(counts, connectionId);
+  return count === undefined ? 0 : count;
+}
+
+function nextTransition(domain, connectionId) {
+  let counts = MapPrototypeGet(transitions, domain);
+  if (counts === undefined) {
+    counts = new Map();
+    MapPrototypeSet(transitions, domain, counts);
+  }
+  const count = transitionOf(domain, connectionId) + 1;
+  MapPrototypeSet(counts, connectionId, count);
+  return count;
+}
+
 // The client has the domain enabled now, if it is provided, the client
 // enabled it, and the listeners have not been told yet.
 function activate(domain, connectionId, params) {
@@ -438,8 +477,9 @@ function activate(domain, connectionId, params) {
     return;
   }
   SetPrototypeAdd(setFor(active, domain), connectionId);
-  fire(MapPrototypeGet(enableListeners, domain), () => isActive(domain, connectionId),
-    session, params);
+  const transition = nextTransition(domain, connectionId);
+  fire(MapPrototypeGet(enableListeners, domain),
+    () => transitionOf(domain, connectionId) === transition, session, params);
 }
 
 function deactivate(domain, connectionId) {
@@ -447,13 +487,14 @@ function deactivate(domain, connectionId) {
   if (set === undefined || !SetPrototypeDelete(set, connectionId)) {
     return;
   }
+  const transition = nextTransition(domain, connectionId);
   const list = MapPrototypeGet(disableListeners, domain);
   if (list === undefined || list.length === 0) {
     return;
   }
   const session = sessionFor(connectionId);
   // Once its close listeners ran, the client is gone for good.
-  fire(list, () => !isActive(domain, connectionId) &&
+  fire(list, () => transitionOf(domain, connectionId) === transition &&
     (!session.closed || MapPrototypeGet(sessions, connectionId) === session), session);
 }
 
@@ -547,11 +588,15 @@ function dispatchCommand(connectionId, id, method, params, message) {
     threw = true;
     result = error;
   }
-  invocation.inDispatch = false;
-  if (threw) {
-    invocation.fail(result);
-  } else {
-    whenSettled(result, (value) => invocation.settle(value), (error) => invocation.fail(error));
+  // Through whenSettled too: a `then` getter it reads may call next().
+  try {
+    if (threw) {
+      invocation.fail(result);
+    } else {
+      whenSettled(result, (value) => invocation.settle(value), (error) => invocation.fail(error));
+    }
+  } finally {
+    invocation.inDispatch = false;
   }
   return !invocation.passed;
 }
@@ -612,6 +657,12 @@ const router = ObjectFreeze({
     }
     MapPrototypeDelete(sessions, connectionId);
     fire(closeListeners, () => true, session);
+    for (let i = 0; i < domains.length; i++) {
+      const counts = MapPrototypeGet(transitions, domains[i]);
+      if (counts !== undefined) {
+        MapPrototypeDelete(counts, connectionId);
+      }
+    }
   },
 });
 
@@ -725,30 +776,35 @@ function emit(method, params) {
   if (!build) {
     checkParams(params);
   }
-  const ids = enabledIds(domain);
-  if (ids.length === 0) {
+  if (enabledIds(domain).length === 0) {
     return;
   }
+  const prefix = `{"method":${JSONStringify(method)},"params":`;
+  // User code (toJSON, the builder) may change who has the domain enabled,
+  // so targets are read after it runs.
   if (!build) {
-    const message = JSONStringify({ method, params: params === undefined ? {} : params });
+    const message = prefix +
+      (params === undefined ? "{}" : serializeObject(params, "emit expects params to be an object")) + "}";
+    const ids = enabledIds(domain);
     for (let i = 0; i < ids.length; i++) {
       send(ids[i], message);
     }
     return;
   }
+  const ids = enabledIds(domain);
   for (let i = 0; i < ids.length; i++) {
-    const session = sessionFor(ids[i]);
-    if (session.closed) {
+    if (!isEnabledFor(domain, ids[i])) {
       continue;
     }
-    const built = FunctionPrototypeCall(params, undefined, session);
+    const built = FunctionPrototypeCall(params, undefined, sessionFor(ids[i]));
     if (built === undefined) {
       continue;
     }
-    if (!isParams(built)) {
-      throw new TypeError("emit's params function must return an object or undefined");
+    const message = prefix +
+      serializeObject(built, "emit's params function must return an object or undefined") + "}";
+    if (isEnabledFor(domain, ids[i])) {
+      send(ids[i], message);
     }
-    send(ids[i], JSONStringify({ method, params: built }));
   }
 }
 

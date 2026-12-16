@@ -99,14 +99,16 @@ void AttachCallback(const FunctionCallbackInfo<Value>& info) {
   }
   std::vector<std::pair<std::string, uint64_t>> enabled =
       client->SetJsDomainRouter(info[0].As<Object>());
-  Local<Context> context = isolate->GetCurrentContext();
-  Local<Array> result = Array::New(isolate, static_cast<int>(enabled.size()));
-  for (size_t i = 0; i < enabled.size(); i++) {
-    Local<Value> pair[] = {tns::ToV8String(isolate, enabled[i].first),
-                           Number::New(isolate, static_cast<double>(enabled[i].second))};
-    result->Set(context, static_cast<uint32_t>(i), Array::New(isolate, pair, 2)).Check();
+  // Array::New with elements defines them, so no inherited indexed setter
+  // runs.
+  std::vector<Local<Value>> pairs;
+  pairs.reserve(enabled.size());
+  for (const auto& entry : enabled) {
+    Local<Value> pair[] = {tns::ToV8String(isolate, entry.first),
+                           Number::New(isolate, static_cast<double>(entry.second))};
+    pairs.push_back(Array::New(isolate, pair, 2));
   }
-  info.GetReturnValue().Set(result);
+  info.GetReturnValue().Set(Array::New(isolate, pairs.data(), pairs.size()));
 }
 
 // Throws for a domain the runtime implements, with or without a client.

@@ -1,3 +1,9 @@
+// Symbol.dispose for consumers whose `lib` predates esnext.disposable; the
+// runtime's V8 has it.
+interface SymbolConstructor {
+  readonly dispose: unique symbol;
+}
+
 declare module "ns:inspector" {
   /**
    * One connected inspector client (a DevTools window, a CDP script). The
