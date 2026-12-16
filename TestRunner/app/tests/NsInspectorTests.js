@@ -23,7 +23,7 @@ describe("ns:inspector", function () {
     it("exposes exactly the declared surface", function () {
         expect(Object.keys(nsInspector).sort()).toEqual([
             "ProtocolError", "captureStackTrace", "emit", "handle", "isEnabled",
-            "monotonicTime", "on", "provide", "sessions", "wallTime",
+            "monotonicTime", "on", "provide", "sessions", "subtype", "wallTime",
         ]);
     });
 
@@ -45,6 +45,22 @@ describe("ns:inspector", function () {
         expect(function () { nsInspector.on("close"); }).toThrowError(TypeError);
         expect(function () { nsInspector.isEnabled("Valid", {}); }).toThrowError(TypeError);
         expect(function () { nsInspector.sessions("lowercase"); }).toThrowError(TypeError);
+    });
+
+    it("validates subtype registrations", function () {
+        [undefined, null, 1, "proto"].forEach(function (prototype) {
+            expect(function () { nsInspector.subtype(prototype, "node"); }).toThrowError(TypeError);
+        });
+        ["array", "Node", undefined].forEach(function (name) {
+            expect(function () { nsInspector.subtype({}, name); }).toThrowError(TypeError);
+        });
+        expect(function () { nsInspector.subtype({}, "node", 5); }).toThrowError(TypeError);
+        expect(function () { nsInspector.subtype({}, "node", { describe: "Label" }); }).toThrowError(TypeError);
+        var marked = nsInspector.subtype(function View() {}.prototype, "node", { describe: function () { return "View"; } });
+        expect(Object.isFrozen(marked)).toBe(true);
+        marked.dispose();
+        marked.dispose();
+        keep(nsInspector.subtype(function () {}, "node"));
     });
 
     it("refuses the domains the runtime implements", function () {

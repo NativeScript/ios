@@ -1223,6 +1223,140 @@ V8InspectorSession* JsV8InspectorClient::SessionFor(uint64_t connectionId) {
   return sessions_->Find(connectionId);
 }
 
+uint64_t JsV8InspectorClient::AddSubtype(Local<Object> prototype, const std::string& subtype,
+                                         Local<Value> describe) {
+  Subtype entry;
+  entry.id = ++this->lastSubtypeId_;
+  entry.prototype.Reset(isolate_, prototype);
+  entry.name = subtype;
+  if (describe->IsFunction()) {
+    entry.describe.Reset(isolate_, describe.As<Function>());
+  }
+  this->subtypes_.push_back(std::move(entry));
+  return this->lastSubtypeId_;
+}
+
+void JsV8InspectorClient::RemoveSubtype(uint64_t id) {
+  auto it = std::find_if(this->subtypes_.begin(), this->subtypes_.end(),
+                         [id](const Subtype& entry) { return entry.id == id; });
+  if (it != this->subtypes_.end()) {
+    this->subtypes_.erase(it);
+  }
+}
+
+namespace {
+
+// Whether `object` is the `prototype` of its own `constructor`, read from
+// property descriptors so that no getter runs.
+bool IsConstructorPrototype(Isolate* isolate, Local<Context> context, Local<Object> object) {
+  TryCatch tc(isolate);
+  Local<Value> descriptor;
+  Local<Value> constructor;
+  if (!object->GetOwnPropertyDescriptor(context, tns::ToV8String(isolate, "constructor"))
+           .ToLocal(&descriptor) ||
+      !descriptor->IsObject() ||
+      !descriptor.As<Object>()->Get(context, tns::ToV8String(isolate, "value")).ToLocal(&constructor) ||
+      !constructor->IsFunction()) {
+    return false;
+  }
+  Local<Value> prototype;
+  return constructor.As<Object>()
+             ->GetOwnPropertyDescriptor(context, tns::ToV8String(isolate, "prototype"))
+             .ToLocal(&descriptor) &&
+         descriptor->IsObject() &&
+         descriptor.As<Object>()->Get(context, tns::ToV8String(isolate, "value")).ToLocal(&prototype) &&
+         prototype == object;
+}
+
+}  // namespace
+
+const JsV8InspectorClient::Subtype* JsV8InspectorClient::MatchSubtype(Local<Value> value,
+                                                                      Local<Object>* instance) {
+  if (this->subtypes_.empty() || !value->IsObject()) {
+    return nullptr;
+  }
+  // GetTarget and GetPrototype read the objects' internal slots, so no trap
+  // runs; GetPrototype of a Proxy in the chain is null.
+  Local<Value> current = value;
+  while (current->IsProxy()) {
+    current = current.As<Proxy>()->GetTarget();
+    if (!current->IsObject()) {
+      return nullptr;
+    }
+  }
+  Local<Object> object = current.As<Object>();
+  const Subtype* match = nullptr;
+  for (Local<Value> level = object->GetPrototype(); match == nullptr && level->IsObject();
+       level = level.As<Object>()->GetPrototype()) {
+    for (auto it = this->subtypes_.rbegin(); it != this->subtypes_.rend(); ++it) {
+      if (it->prototype == level) {
+        match = &*it;
+        break;
+      }
+    }
+  }
+  // As in Chrome, a class's prototype is not one of its instances, though a
+  // registered prototype is on its chain.
+  Local<Context> context = isolate_->GetCurrentContext();
+  if (match == nullptr || context.IsEmpty() || IsConstructorPrototype(isolate_, context, object)) {
+    return nullptr;
+  }
+  *instance = object;
+  return match;
+}
+
+std::unique_ptr<StringBuffer> JsV8InspectorClient::valueSubtype(Local<Value> value) {
+  HandleScope scope(isolate_);
+  Local<Object> instance;
+  const Subtype* subtype = MatchSubtype(value, &instance);
+  if (subtype == nullptr) {
+    return nullptr;
+  }
+  return StringBuffer::create(Make8BitStringView(subtype->name));
+}
+
+std::unique_ptr<StringBuffer> JsV8InspectorClient::descriptionForValueSubtype(
+    Local<Context> context, Local<Value> value) {
+  HandleScope scope(isolate_);
+  Local<Object> instance;
+  const Subtype* subtype = MatchSubtype(value, &instance);
+  if (subtype == nullptr) {
+    return nullptr;
+  }
+  Isolate* isolate = isolate_;
+  Local<Value> description;
+  if (!subtype->describe.IsEmpty() && !this->describing_ && !isolate->IsExecutionTerminating()) {
+    Local<Function> describe = subtype->describe.Get(isolate);
+    this->describing_ = true;
+    {
+      TryCatch tc(isolate);
+      MicrotasksScope microtasks(context, MicrotasksScope::kDoNotRunMicrotasks);
+      Local<Value> args[] = {instance};
+      if (!describe->Call(context, Undefined(isolate), 1, args).ToLocal(&description)) {
+        description = Local<Value>();
+      }
+    }
+    this->describing_ = false;
+  }
+  // The frontend reads a node's description as `name#id.class` and shows
+  // only the start of a long one.
+  constexpr int kMaxDescription = 1000;
+  Local<String> text;
+  if (!description.IsEmpty() && description->IsString() &&
+      description.As<String>()->Length() > 0) {
+    text = description.As<String>();
+  } else {
+    text = instance->GetConstructorName();
+  }
+  int length = std::min(text->Length(), kMaxDescription);
+  std::vector<uint16_t> buffer(static_cast<size_t>(length));
+  text->WriteV2(isolate, 0, length, buffer.data());
+  if (length < text->Length() && length > 0 && buffer.back() >= 0xD800 && buffer.back() <= 0xDBFF) {
+    buffer.pop_back();
+  }
+  return StringBuffer::create(StringView(buffer.data(), buffer.size()));
+}
+
 bool JsV8InspectorClient::DispatchToJsDomain(uint64_t connectionId, Local<Context> context,
                                              Local<Object> message, const std::string& domain,
                                              const std::string& command, const std::string& raw) {

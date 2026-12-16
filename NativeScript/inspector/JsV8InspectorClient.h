@@ -84,6 +84,12 @@ class JsV8InspectorClient : V8InspectorClient {
   // Null once the frontend is gone or leaving.
   V8InspectorSession* SessionFor(uint64_t connectionId);
   V8Inspector* Inspector() { return inspector_.get(); }
+  // Instances of `prototype` (it on their prototype chain, or on their
+  // target's for a Proxy) are mirrored with `subtype`, described by
+  // `describe(instance)` when it returns a string.
+  uint64_t AddSubtype(v8::Local<v8::Object> prototype, const std::string& subtype,
+                      v8::Local<v8::Value> describe);
+  void RemoveSubtype(uint64_t id);
 
   void consoleLog(v8::Isolate* isolate, ConsoleAPIType method,
                   const std::vector<v8::Local<v8::Value>>& args);
@@ -171,6 +177,29 @@ class JsV8InspectorClient : V8InspectorClient {
                              v8::Local<v8::Context> context, bool checkpoint);
   void NotifyJsDomainsClosed(uint64_t connectionId);
   int64_t lastJsRequestId_ = 0;
+
+  struct Subtype {
+    uint64_t id;
+    v8::Global<v8::Object> prototype;
+    std::string name;
+    v8::Global<v8::Function> describe;
+  };
+  // Newest last; the newest registration wins among those on the same
+  // prototype. Needs the isolate's Locker.
+  std::vector<Subtype> subtypes_;
+  uint64_t lastSubtypeId_ = 0;
+  // Set while a describe function runs: a value it logs is described by its
+  // constructor's name instead of calling describe again.
+  bool describing_ = false;
+  // The registration `value` belongs to, or null. `instance` receives the
+  // object it was matched on: the target of a Proxy. Runs no JS.
+  const Subtype* MatchSubtype(v8::Local<v8::Value> value, v8::Local<v8::Object>* instance);
+  // V8 calls valueSubtype for every object it mirrors, preview properties
+  // included, so it runs no JS; only the description calls `describe`. V8
+  // drops a subtype that has no description.
+  std::unique_ptr<StringBuffer> valueSubtype(v8::Local<v8::Value> value) override;
+  std::unique_ptr<StringBuffer> descriptionForValueSubtype(v8::Local<v8::Context> context,
+                                                           v8::Local<v8::Value> value) override;
 
   // The process-global trace controller serves one frontend at a time.
   std::unique_ptr<tns::inspector::TracingAgentImpl> tracing_agent_;

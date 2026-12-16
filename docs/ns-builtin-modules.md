@@ -1219,12 +1219,13 @@ Android runtime ships it.
 | `emit(method, params?)` | Sends an event (`"Network.requestWillBeSent"`) to every client that has its domain enabled. `params` may be a function of the session. |
 | `isEnabled(domain, session?)` | Whether any client, or `session`, has `domain` enabled. |
 | `sessions(domain?)` | The connected clients, or those that have `domain` enabled. |
+| `subtype(prototype, "node", options?)` | Makes the frontend treat objects with `prototype` on their chain as DOM nodes. `options.describe(value)` gives their `name#id.class` label. |
 | `ProtocolError` | `new ProtocolError(code, message)`: thrown or rejected by a handler to answer with that protocol error code. |
 | `monotonicTime()` | Seconds on the monotonic clock trace events use, sub-millisecond (`Network.MonotonicTime`). |
 | `wallTime()` | Seconds since the epoch, fractional (`Network.TimeSinceEpoch`). |
 | `captureStackTrace()` | The caller's stack as a `Runtime.StackTrace` (`Network.Initiator.stack`). |
 
-`provide`, `handle` and `on` return a frozen `{ dispose() }` that is also
+`provide`, `handle`, `on` and `subtype` return a frozen `{ dispose() }` that is also
 `[Symbol.dispose]`, so `using` and `DisposableStack` group them. Disposing
 twice does nothing.
 
@@ -1315,9 +1316,28 @@ Rules:
   `Network.loadNetworkResource`, `IO.*`, `Tracing.*` and `Target.*` itself,
   and they reach no handler. It applies `Network.setCacheDisabled` and
   `Network.clearBrowserCache` before the chain runs.
+- **`subtype` sets `Runtime.RemoteObject.subtype`**, which V8 asks the
+  runtime for while it builds every remote object: console arguments,
+  evaluation results, preview properties, scope variables. An object has the
+  subtype when a registered prototype is on its prototype chain, or on its
+  target's for a Proxy. As in Chrome, a class's prototype is not a node: an
+  object that is its own `constructor`'s `prototype` never has the subtype.
+  The runtime matches natively, reading property descriptors only, so no
+  getter, JS function or Proxy trap runs. The registration nearest the
+  object on its chain wins, and the newest one on the same prototype.
+- **A node's description comes from `describe(value)`**, called with the
+  Proxy's target for a Proxy, inside a try/catch and without running
+  microtasks. A throw, a result that is not a non-empty string, and a value
+  described from inside `describe` (a `console.log` there) get the
+  constructor's name instead. Descriptions are cut at 1000 characters. The
+  frontend reads them as `name#id.class`.
+- **A `"node"` object makes the frontend send DOM commands for it**:
+  `DOM.requestNode`, `Overlay.highlightNode` and others, by object id. Only
+  register once something handles them.
 - **In release builds and in workers** no client ever connects: every call
   validates its arguments as usual, `isEnabled` is false, `sessions()` is
-  empty, `emit` sends nothing, and `captureStackTrace` returns `undefined`.
+  empty, `emit` sends nothing, `subtype` registers nothing, and
+  `captureStackTrace` returns `undefined`.
 
 ### `node:` compatibility shims
 

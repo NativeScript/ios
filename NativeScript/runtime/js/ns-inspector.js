@@ -5,8 +5,8 @@
 // frontend enabled which domain; `provide` makes a domain answer `enable` and
 // `disable`, `handle` adds a command handler to a per-method chain, `on`
 // observes enables, disables and departures, and `emit` sends events to the
-// frontends that enabled a domain. See docs/ns-builtin-modules.md for the
-// contract.
+// frontends that enabled a domain. `subtype` makes the frontend treat objects
+// as DOM nodes. See docs/ns-builtin-modules.md for the contract.
 //
 // The native side (inspector/InspectorModule.mm) routes every command V8 does
 // not implement through the router passed to `attach`, and is the only way
@@ -19,6 +19,8 @@ const {
   attach,
   checkDomain,
   passOn,
+  addSubtype,
+  removeSubtype,
   connections,
   send,
   wrapObject,
@@ -69,6 +71,8 @@ const kServerError = -32000;
 // Answered on the socket thread before any domain is asked.
 const kNativeMethods = ["Network.loadNetworkResource"];
 const kBuckets = { __proto__: null, pre: 0, post: 2 };
+// Embedder subtypes the frontend gives behavior to.
+const kSubtypes = ["node"];
 
 class ProtocolError extends Error {
   constructor(code, message) {
@@ -781,12 +785,37 @@ if (available) {
   }
 }
 
+// Mirrors instances of `prototype` with a RemoteObject subtype. The runtime
+// matches them natively; only `describe` runs JS, for values already matched.
+function subtype(prototype, name, options) {
+  if (prototype === null || (typeof prototype !== "object" && typeof prototype !== "function")) {
+    throw new TypeError("subtype expects a prototype object");
+  }
+  if (ArrayPrototypeIndexOf(kSubtypes, name) === -1) {
+    throw new TypeError(`'${String(name)}' is not a supported subtype; expected "node"`);
+  }
+  if (options !== undefined && (options === null || typeof options !== "object")) {
+    throw new TypeError("subtype expects an options object");
+  }
+  const describe = options === undefined ? undefined : options.describe;
+  if (describe !== undefined && typeof describe !== "function") {
+    throw new TypeError("'describe' must be a function");
+  }
+  const id = available ? addSubtype(prototype, name, describe) : 0;
+  return disposable(() => {
+    if (id !== 0) {
+      removeSubtype(id);
+    }
+  });
+}
+
 exports.provide = provide;
 exports.handle = handle;
 exports.on = on;
 exports.emit = emit;
 exports.isEnabled = isEnabled;
 exports.sessions = listSessions;
+exports.subtype = subtype;
 exports.ProtocolError = ProtocolError;
 exports.monotonicTime = monotonicTime;
 exports.wallTime = wallTime;

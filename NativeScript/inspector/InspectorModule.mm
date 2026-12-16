@@ -129,6 +129,29 @@ void PassOnCallback(const FunctionCallbackInfo<Value>& info) {
   client->PassOnFromJsDomain(connectionId, tns::ToString(isolate, info[1]));
 }
 
+// addSubtype(prototype, subtype, describe | undefined) -> id; 0 without a
+// client. ns:inspector has validated the arguments.
+void AddSubtypeCallback(const FunctionCallbackInfo<Value>& info) {
+  Isolate* isolate = info.GetIsolate();
+  JsV8InspectorClient* client = JsV8InspectorClient::ForIsolate(isolate);
+  if (client == nullptr || info.Length() < 3 || !info[0]->IsObject() || !info[1]->IsString()) {
+    info.GetReturnValue().Set(0);
+    return;
+  }
+  uint64_t id =
+      client->AddSubtype(info[0].As<Object>(), tns::ToString(isolate, info[1]), info[2]);
+  info.GetReturnValue().Set(Number::New(isolate, static_cast<double>(id)));
+}
+
+void RemoveSubtypeCallback(const FunctionCallbackInfo<Value>& info) {
+  Isolate* isolate = info.GetIsolate();
+  JsV8InspectorClient* client = JsV8InspectorClient::ForIsolate(isolate);
+  if (client == nullptr || info.Length() < 1 || !info[0]->IsNumber()) {
+    return;
+  }
+  client->RemoveSubtype(static_cast<uint64_t>(info[0].As<Number>()->Value()));
+}
+
 void ConnectionsCallback(const FunctionCallbackInfo<Value>& info) {
   Isolate* isolate = info.GetIsolate();
   Local<Context> context = isolate->GetCurrentContext();
@@ -300,6 +323,8 @@ MaybeLocal<Object> NsInspectorBinding(Local<Context> context) {
       {"attach", AttachCallback},
       {"checkDomain", CheckDomainCallback},
       {"passOn", PassOnCallback},
+      {"addSubtype", AddSubtypeCallback},
+      {"removeSubtype", RemoveSubtypeCallback},
       {"connections", ConnectionsCallback},
       {"send", SendCallback},
       {"wrapObject", WrapObjectCallback},

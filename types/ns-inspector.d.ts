@@ -27,7 +27,7 @@ declare module "ns:inspector" {
     addInspectedObject(get: () => unknown): void;
   }
 
-  /** Returned by `provide`, `handle` and `on`: undoes the call. Idempotent. */
+  /** Returned by `provide`, `handle`, `on` and `subtype`: undoes the call. Idempotent. */
   export interface InspectorDisposable {
     dispose(): void;
     [Symbol.dispose](): void;
@@ -108,6 +108,29 @@ declare module "ns:inspector" {
 
   /** The connected clients, or those that have `domain` enabled. */
   export function sessions(domain?: string): InspectorSession[];
+
+  export interface SubtypeOptions {
+    /**
+     * The object's description, read by the frontend as `name#id.class`
+     * (`"Label#title.big"`). Called only for objects that already have the
+     * subtype, under a try/catch and without running microtasks; a throw, a
+     * non-string or an empty string falls back to the constructor's name, as
+     * does a value logged from inside `describe`.
+     */
+    describe?: (value: object) => string | undefined;
+  }
+
+  /**
+   * Makes the frontend treat objects that have `prototype` on their prototype
+   * chain (for a Proxy, its target's) as DOM nodes: `subtype: "node"` in
+   * their `Runtime.RemoteObject`. The frontend then renders them as elements
+   * and asks `DOM.requestNode` / `Overlay.highlightNode` for them by object
+   * id, so register only once those are handled. A class's prototype
+   * (an object that is its own `constructor`'s `prototype`) is never a node. The newest registration wins on the same prototype, and the one
+   * nearest an object on its chain wins otherwise. Does nothing in release
+   * builds and workers.
+   */
+  export function subtype(prototype: object, subtype: "node", options?: SubtypeOptions): InspectorDisposable;
 
   /** An error a command can throw to answer with a chosen protocol error code. */
   export class ProtocolError extends Error {
