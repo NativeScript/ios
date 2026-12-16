@@ -85,6 +85,8 @@ class FunctionInspectable final : public V8InspectorSession::Inspectable {
   Global<Function> getter_;
 };
 
+// Returns [domain, connectionId] pairs: the frontends that enabled a domain
+// before the router was attached.
 void AttachCallback(const FunctionCallbackInfo<Value>& info) {
   Isolate* isolate = info.GetIsolate();
   JsV8InspectorClient* client = ClientOrThrow(isolate);
@@ -95,29 +97,14 @@ void AttachCallback(const FunctionCallbackInfo<Value>& info) {
     ThrowError(isolate, "attach expects a router");
     return;
   }
-  client->SetJsDomainRouter(info[0].As<Object>());
-}
-
-void RegisterCallback(const FunctionCallbackInfo<Value>& info) {
-  Isolate* isolate = info.GetIsolate();
-  JsV8InspectorClient* client = ClientOrThrow(isolate);
-  if (client == nullptr) {
-    return;
-  }
-  std::string name = tns::ToString(isolate, info[0]);
-  std::vector<uint64_t> enabledBefore;
-  std::string error;
-  if (!client->RegisterJsDomain(name, enabledBefore, error)) {
-    ThrowError(isolate, error);
-    return;
-  }
+  std::vector<std::pair<std::string, uint64_t>> enabled =
+      client->SetJsDomainRouter(info[0].As<Object>());
   Local<Context> context = isolate->GetCurrentContext();
-  Local<Array> result = Array::New(isolate, static_cast<int>(enabledBefore.size()));
-  for (size_t i = 0; i < enabledBefore.size(); i++) {
-    result
-        ->Set(context, static_cast<uint32_t>(i),
-              Number::New(isolate, static_cast<double>(enabledBefore[i])))
-        .Check();
+  Local<Array> result = Array::New(isolate, static_cast<int>(enabled.size()));
+  for (size_t i = 0; i < enabled.size(); i++) {
+    Local<Value> pair[] = {tns::ToV8String(isolate, enabled[i].first),
+                           Number::New(isolate, static_cast<double>(enabled[i].second))};
+    result->Set(context, static_cast<uint32_t>(i), Array::New(isolate, pair, 2)).Check();
   }
   info.GetReturnValue().Set(result);
 }
@@ -131,24 +118,15 @@ void CheckDomainCallback(const FunctionCallbackInfo<Value>& info) {
   }
 }
 
-void UnregisterCallback(const FunctionCallbackInfo<Value>& info) {
+// passOn(connectionId, message): continues a command past ns:inspector.
+void PassOnCallback(const FunctionCallbackInfo<Value>& info) {
   Isolate* isolate = info.GetIsolate();
   JsV8InspectorClient* client = JsV8InspectorClient::ForIsolate(isolate);
-  if (client == nullptr) {
+  if (client == nullptr || info.Length() < 2 || !info[0]->IsNumber() || !info[1]->IsString()) {
     return;
   }
-  std::vector<uint64_t> enabled;
-  if (info.Length() > 1 && info[1]->IsArray()) {
-    Local<Context> context = isolate->GetCurrentContext();
-    Local<Array> ids = info[1].As<Array>();
-    for (uint32_t i = 0; i < ids->Length(); i++) {
-      Local<Value> id;
-      if (ids->Get(context, i).ToLocal(&id) && id->IsNumber()) {
-        enabled.push_back(static_cast<uint64_t>(id.As<Number>()->Value()));
-      }
-    }
-  }
-  client->UnregisterJsDomain(tns::ToString(isolate, info[0]), enabled);
+  auto connectionId = static_cast<uint64_t>(info[0].As<Number>()->Value());
+  client->PassOnFromJsDomain(connectionId, tns::ToString(isolate, info[1]));
 }
 
 void ConnectionsCallback(const FunctionCallbackInfo<Value>& info) {
@@ -321,8 +299,7 @@ MaybeLocal<Object> NsInspectorBinding(Local<Context> context) {
   const std::pair<const char*, FunctionCallback> natives[] = {
       {"attach", AttachCallback},
       {"checkDomain", CheckDomainCallback},
-      {"register", RegisterCallback},
-      {"unregister", UnregisterCallback},
+      {"passOn", PassOnCallback},
       {"connections", ConnectionsCallback},
       {"send", SendCallback},
       {"wrapObject", WrapObjectCallback},

@@ -1,18 +1,17 @@
 describe("ns:inspector", function () {
     var nsInspector = require("ns:inspector");
-    var registered = [];
+    var disposables = [];
 
-    function register(name, options) {
-        var domain = nsInspector.registerDomain(name, options);
-        registered.push(domain);
-        return domain;
+    function keep(disposable) {
+        disposables.push(disposable);
+        return disposable;
     }
 
     afterEach(function () {
-        registered.forEach(function (domain) {
-            domain.unregister();
+        disposables.forEach(function (disposable) {
+            disposable.dispose();
         });
-        registered = [];
+        disposables = [];
     });
 
     it("exposes frozen exports", function () {
@@ -22,44 +21,78 @@ describe("ns:inspector", function () {
     // The export set is public API, declared in types/ns-inspector.d.ts and
     // docs/ns-builtin-modules.md; all three must change together.
     it("exposes exactly the declared surface", function () {
-        expect(Object.keys(nsInspector).sort()).toEqual(
-            ["ProtocolError", "captureStackTrace", "monotonicTime", "registerDomain", "wallTime"]);
+        expect(Object.keys(nsInspector).sort()).toEqual([
+            "ProtocolError", "captureStackTrace", "emit", "handle", "isEnabled",
+            "monotonicTime", "on", "provide", "sessions", "wallTime",
+        ]);
     });
 
     it("is a singleton per realm", function () {
         expect(require("ns:inspector")).toBe(nsInspector);
     });
 
-    it("validates the domain name and options", function () {
-        expect(function () { nsInspector.registerDomain("lowercase"); }).toThrowError(TypeError);
-        expect(function () { nsInspector.registerDomain("Two words"); }).toThrowError(TypeError);
-        expect(function () { nsInspector.registerDomain("Valid", 5); }).toThrowError(TypeError);
-        expect(function () { nsInspector.registerDomain("Valid", { enabled: true }); }).toThrowError(TypeError);
-        expect(function () { nsInspector.registerDomain("Valid", { commands: 1 }); }).toThrowError(TypeError);
-        expect(function () { nsInspector.registerDomain("Valid", { alwaysEnabled: "yes" }); }).toThrowError(TypeError);
+    it("validates names, functions and options", function () {
+        expect(function () { nsInspector.provide("lowercase"); }).toThrowError(TypeError);
+        expect(function () { nsInspector.provide("Two words"); }).toThrowError(TypeError);
+        expect(function () { nsInspector.provide("Valid", 5); }).toThrowError(TypeError);
+        expect(function () { nsInspector.provide("Valid", { alwaysEnabled: "yes" }); }).toThrowError(TypeError);
+        expect(function () { nsInspector.handle("Valid", function () {}); }).toThrowError(TypeError);
+        expect(function () { nsInspector.handle("valid.command", function () {}); }).toThrowError(TypeError);
+        expect(function () { nsInspector.handle("Valid.command"); }).toThrowError(TypeError);
+        expect(function () { nsInspector.handle("Valid.command", function () {}, { order: "first" }); }).toThrowError(TypeError);
+        expect(function () { nsInspector.on("open", function () {}); }).toThrowError(TypeError);
+        expect(function () { nsInspector.on("enable", function () {}); }).toThrowError(TypeError);
+        expect(function () { nsInspector.on("close"); }).toThrowError(TypeError);
+        expect(function () { nsInspector.isEnabled("Valid", {}); }).toThrowError(TypeError);
+        expect(function () { nsInspector.sessions("lowercase"); }).toThrowError(TypeError);
     });
 
     it("refuses the domains the runtime implements", function () {
-        ["Runtime", "Debugger", "Profiler", "HeapProfiler", "Target", "IO", "Tracing"].forEach(function (name) {
-            expect(function () { nsInspector.registerDomain(name); }).toThrowError(/implemented by the runtime/);
+        ["Runtime", "Debugger", "Profiler", "HeapProfiler", "Console", "Schema", "Target", "IO", "Tracing"].forEach(function (name) {
+            expect(function () { nsInspector.provide(name); }).toThrowError(/implemented by the runtime/);
+            expect(function () { nsInspector.handle(name + ".anything", function () {}); }).toThrowError(/implemented by the runtime/);
+            expect(function () { nsInspector.on("enable", name, function () {}); }).toThrowError(/implemented by the runtime/);
         });
     });
 
-    it("registers a domain again after it unregisters", function () {
-        var domain = register("NsInspectorTestsOwner");
-        expect(domain.name).toBe("NsInspectorTestsOwner");
-        domain.unregister();
-        expect(register("NsInspectorTestsOwner").name).toBe("NsInspectorTestsOwner");
+    it("refuses handlers for the commands the runtime answers", function () {
+        expect(function () { nsInspector.handle("NsInspectorTests.enable", function () {}); }).toThrowError(/answered by the runtime/);
+        expect(function () { nsInspector.handle("NsInspectorTests.disable", function () {}); }).toThrowError(/answered by the runtime/);
+        expect(function () { nsInspector.handle("Network.loadNetworkResource", function () {}); }).toThrowError(/answered by the runtime/);
+    });
+
+    it("counts providers, and refuses a conflicting alwaysEnabled", function () {
+        var first = keep(nsInspector.provide("NsInspectorTestsShared"));
+        var second = keep(nsInspector.provide("NsInspectorTestsShared"));
+        expect(function () { nsInspector.provide("NsInspectorTestsShared", { alwaysEnabled: true }); }).toThrowError(/already provided/);
+        first.dispose();
+        expect(function () { nsInspector.provide("NsInspectorTestsShared", { alwaysEnabled: true }); }).toThrowError(/already provided/);
+        second.dispose();
+        keep(nsInspector.provide("NsInspectorTestsShared", { alwaysEnabled: true }));
+    });
+
+    it("returns idempotent disposables", function () {
+        var handled = nsInspector.handle("NsInspectorTests.command", function () {});
+        expect(Object.isFrozen(handled)).toBe(true);
+        expect(typeof handled.dispose).toBe("function");
+        if (typeof Symbol.dispose === "symbol") {
+            expect(handled[Symbol.dispose]).toBe(handled.dispose);
+        }
+        handled.dispose();
+        handled.dispose();
     });
 
     it("is not enabled without a client, and emits nowhere", function () {
-        var domain = register("NsInspectorTestsQuiet", { commands: {} });
-        expect(domain.enabled).toBe(false);
-        domain.emit("event", { a: 1 });
-        domain.emit("event");
-        expect(function () { domain.emit(5); }).toThrowError(TypeError);
-        [null, 1, "x", [], function () {}].forEach(function (params) {
-            expect(function () { domain.emit("event", params); }).toThrowError(TypeError);
+        keep(nsInspector.provide("NsInspectorTestsQuiet"));
+        expect(nsInspector.isEnabled("NsInspectorTestsQuiet")).toBe(false);
+        expect(nsInspector.sessions("NsInspectorTestsQuiet")).toEqual([]);
+        nsInspector.emit("NsInspectorTestsQuiet.event", { a: 1 });
+        nsInspector.emit("NsInspectorTestsQuiet.event");
+        nsInspector.emit("NsInspectorTestsQuiet.event", function () { throw new Error("never called"); });
+        expect(function () { nsInspector.emit(5); }).toThrowError(TypeError);
+        expect(function () { nsInspector.emit("event", {}); }).toThrowError(TypeError);
+        [null, 1, "x", []].forEach(function (params) {
+            expect(function () { nsInspector.emit("NsInspectorTestsQuiet.event", params); }).toThrowError(TypeError);
         });
     });
 
@@ -91,7 +124,7 @@ describe("ns:inspector", function () {
     it("is inert in a worker", function (done) {
         var worker = new Worker("./nsInspectorWorker.js");
         worker.onmessage = function (event) {
-            expect(event.data).toEqual({ enabled: false, stack: "undefined", clock: "number" });
+            expect(event.data).toEqual({ enabled: false, sessions: 0, stack: "undefined", clock: "number" });
             worker.terminate();
             done();
         };
