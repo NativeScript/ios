@@ -392,16 +392,58 @@
   });
 }
 
-+ (void)keepBlock:(void (^)(void))block forMilliseconds:(int)ms {
-  __block void (^kept)(void) = block;
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * NSEC_PER_MSEC),
-                 dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                   kept = nil;
-                 });
+static NSMutableArray* keptBlocks;
+
+static NSArray* TakeKeptBlocks(void) {
+  @synchronized([TNSTestNativeCallbacks class]) {
+    NSArray* blocks = keptBlocks;
+    keptBlocks = nil;
+    return blocks;
+  }
 }
 
-+ (void)sleepMilliseconds:(int)ms {
-  usleep((useconds_t)ms * 1000);
++ (void)keepBlockUntilReleased:(void (^)(void))block {
+  @synchronized([TNSTestNativeCallbacks class]) {
+    if (keptBlocks == nil) {
+      keptBlocks = [NSMutableArray array];
+    }
+    [keptBlocks addObject:[block copy]];
+  }
+}
+
++ (int)releaseKeptBlocks {
+  // The pool keeps autoreleased temporaries from outliving the release.
+  @autoreleasepool {
+    return (int)TakeKeptBlocks().count;
+  }
+}
+
++ (BOOL)releaseKeptBlocksAwaitingDispose:(int)ms {
+  // A weak reference reads nil from the start of the block's last release, and
+  // never touches the block's memory after it.
+  NSPointerArray* weakBlocks = [NSPointerArray weakObjectsPointerArray];
+  @autoreleasepool {
+    __block NSArray* blocks = TakeKeptBlocks();
+    for (id block in blocks) {
+      [weakBlocks addPointer:(__bridge void*)block];
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+      blocks = nil;
+    });
+  }
+  if (weakBlocks.count == 0) {
+    return NO;
+  }
+  CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + ms / 1000.0;
+  while (CFAbsoluteTimeGetCurrent() < deadline) {
+    @autoreleasepool {
+      if (weakBlocks.allObjects.count == 0) {
+        return YES;
+      }
+    }
+    usleep(100);
+  }
+  return NO;
 }
 
 + (void)repeat:(int)count pausingAfter:(void (^)(int))step {

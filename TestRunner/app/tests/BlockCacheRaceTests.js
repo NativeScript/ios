@@ -1,7 +1,7 @@
 // A JS function marshalled as a block caches that block on itself. These tests
 // keep re-marshalling one function while native code drops the cached block's
-// last reference on another thread, so the block's dispose helper (which waits
-// for the isolate's Locker) overlaps cache hits made by the Locker's holder.
+// last reference on another thread, so the block's dispose helper overlaps
+// cache hits made by the holder of the isolate's Locker.
 describe("JS block cache under cross-thread release", function () {
     var ITERATIONS = 600;
     var RELEASE_MODES = [
@@ -68,21 +68,22 @@ describe("JS block cache under cross-thread release", function () {
     });
 });
 
-describe("JS block whose dispose is waiting for the isolate", function () {
+describe("JS block disposed while its isolate is busy", function () {
     // Drops the last native reference to fn's cached block on a background
-    // queue while this thread keeps the isolate locked, so the block's dispose
-    // stays parked on the Locker for the rest of the turn.
+    // queue. That thread may not wait for the isolate, so fn keeps the dead
+    // block's wrapper for the rest of the turn.
     function strandDispose(fn) {
         TNSTestNativeCallbacks.repeatPausingAfter(1, function () {
-            TNSTestNativeCallbacks.keepBlockForMilliseconds(fn, 1);
+            TNSTestNativeCallbacks.keepBlockUntilReleased(fn);
         });
-        TNSTestNativeCallbacks.sleepMilliseconds(30);
+        expect(TNSTestNativeCallbacks.releaseKeptBlocksAwaitingDispose(5000)).toBe(true);
     }
 
     it("is reported by interop.handleof while native code holds it", function () {
         var fn = function () {};
-        TNSTestNativeCallbacks.keepBlockForMilliseconds(fn, 1000);
+        TNSTestNativeCallbacks.keepBlockUntilReleased(fn);
         expect(interop.handleof(fn) instanceof interop.Pointer).toBe(true);
+        expect(TNSTestNativeCallbacks.releaseKeptBlocks()).toBe(1);
     });
 
     it("is not handed out by interop.handleof", function () {
@@ -129,10 +130,13 @@ describe("JS block outliving its worker", function () {
     // gone.
     it("is released after a teardown that disposed its function", function (done) {
         var worker = new Worker("./blockFunctionReferenceWorker.js");
+        worker.addEventListener("nsworkerended", function () {
+            expect(TNSTestNativeCallbacks.releaseKeptBlocks()).toBe(1);
+            done();
+        });
         worker.onmessage = function (msg) {
             expect(msg.data).toBe("kept");
             worker.terminate();
-            setTimeout(done, 600);
         };
         worker.onerror = function (e) {
             expect(String(e && e.message ? e.message : e)).toBe("<no worker error>");
