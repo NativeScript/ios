@@ -528,6 +528,50 @@ static void QueryFromThreads(id collection, int threads, int ms, void (^read)(id
   });
 }
 
++ (int)weakReferencesLeftAfterEmptying:(NSMutableArray*)holder {
+  NSHashTable* weak = [NSHashTable weakObjectsHashTable];
+  __weak id first;
+  @autoreleasepool {
+    first = holder.firstObject;
+    for (id object in holder) {
+      [weak addObject:object];
+    }
+    [holder removeAllObjects];
+  }
+  return (int)weak.allObjects.count + (first != nil ? 1 : 0);
+}
+
+static dispatch_group_t usersOfObject;
+static atomic_bool stopUsers;
+static atomic_int failedWeakLoads;
+
++ (void)use:(id)object onThreads:(int)threads {
+  usersOfObject = dispatch_group_create();
+  atomic_store(&stopUsers, false);
+  atomic_store(&failedWeakLoads, 0);
+  for (int i = 0; i < threads; i++) {
+    dispatch_group_async(usersOfObject, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      __weak id weak = object;
+      while (!atomic_load(&stopUsers)) {
+        @autoreleasepool {
+          NSArray* copies = @[ object, object ];
+          id loaded = weak;
+          if (loaded != copies.firstObject) {
+            atomic_fetch_add(&failedWeakLoads, 1);
+          }
+        }
+      }
+    });
+  }
+}
+
++ (int)stopUsing {
+  atomic_store(&stopUsers, true);
+  dispatch_group_wait(usersOfObject, DISPATCH_TIME_FOREVER);
+  usersOfObject = nil;
+  return atomic_load(&failedWeakLoads);
+}
+
 + (NSArray*)keysOf:(NSDictionary*)dictionary step:(void (^)(NSString*))step {
   NSMutableArray* keys = [NSMutableArray array];
   NSEnumerator* enumerator = [dictionary keyEnumerator];

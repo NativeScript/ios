@@ -9,6 +9,7 @@
 #include <optional>
 #include <thread>
 
+#include "AdapterRetainCount.h"
 #include "Common.h"
 #include "ConcurrentQueue.h"
 #include "ExternalMemory.h"
@@ -18,7 +19,7 @@
 
 // Part of the ARC runtime ABI (clang's AutomaticReferenceCounting
 // specification), which no SDK header declares.
-extern "C" id objc_loadWeakRetained(id* location);
+extern "C" id objc_autorelease(id object);
 
 namespace v8_inspector {
 class WorkerInspectorClient;
@@ -413,22 +414,19 @@ class ObjCDataWrapper : public BaseDataWrapper {
 
   const WrapperType Type() { return WrapperType::ObjCObject; }
 
-  // A claim borrows its adapter. Weak loading atomically retains a live
-  // adapter until the autorelease pool drains, or returns nil once its last
-  // release has started, including while -dealloc waits for another isolate.
-  id Data() { return adapterClaim_ ? objc_loadWeak(&data_) : data_; }
+  // A claim borrows its adapter: a live one is retained until the autorelease
+  // pool drains, and nil is returned once its last release has started,
+  // including while -dealloc waits for another isolate.
+  id Data() {
+    return IsAdapterClaim() ? objc_autorelease(RetainClaimed()) : data_;
+  }
   // A claim's adapter with a reference the caller owns, or nil like Data().
-  id RetainClaimed() { return objc_loadWeakRetained(&data_); }
+  id RetainClaimed() { return claimedCount_->TryRetain() ? data_ : nil; }
 
   // The adapter owns its claim, including after isolate teardown. Retirement
   // of the JS object must neither release the adapter nor free the claim.
-  bool IsAdapterClaim() { return adapterClaim_; }
-  void MarkAdapterClaim() {
-    id adapter = data_;
-    data_ = nil;
-    objc_storeWeak(&data_, adapter);
-    adapterClaim_ = true;
-  }
+  bool IsAdapterClaim() { return claimedCount_ != nullptr; }
+  void MarkAdapterClaim(AdapterRetainCount* count) { claimedCount_ = count; }
 
   // Whether the object first reached JS on its runtime's thread, the stand-in
   // for "belongs to that thread": its native release must happen there too.
@@ -462,7 +460,8 @@ class ObjCDataWrapper : public BaseDataWrapper {
   void MarkBorrowed() { this->borrowed_ = true; }
 
  private:
-  bool adapterClaim_ = false;
+  // The retain count inside the adapter, for a claim; null otherwise.
+  AdapterRetainCount* claimedCount_ = nullptr;
   bool borrowed_ = false;
   bool bornOnRuntimeThread_;
   ObjectWeakCallbackState* ownershipState_ = nullptr;

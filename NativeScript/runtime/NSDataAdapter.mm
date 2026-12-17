@@ -1,4 +1,5 @@
 #include "NSDataAdapter.h"
+#include "AdapterRetainCount.h"
 #include "Caches.h"
 #include "Helpers.h"
 #include "IsolateWrapper.h"
@@ -7,6 +8,7 @@ using namespace tns;
 using namespace v8;
 
 @implementation NSDataAdapter {
+  AdapterRetainCount retainCount_;
   IsolateWrapper* wrapper_;
   // The wrapper this adapter attached to the JS object, or nullptr when the
   // field was already taken. The adapter owns the claim exclusively --
@@ -32,6 +34,8 @@ using namespace v8;
   // threads that cannot touch V8. Owned here, freed in dealloc.
   void* heapCopy_;
 }
+
+TNS_IMPLEMENT_RETAIN_COUNT(retainCount_)
 
 - (instancetype)initWithJSObject:(Local<Object>)jsObject isolate:(Isolate*)isolate {
   if (self) {
@@ -71,7 +75,7 @@ using namespace v8;
     // and never writes or clears it; it still reads the object through object_.
     if (tns::GetValue(isolate, jsObject) == nullptr) {
       self->dataWrapper_ = new ObjCDataWrapper(self);
-      self->dataWrapper_->MarkAdapterClaim();
+      self->dataWrapper_->MarkAdapterClaim(&self->retainCount_);
       tns::SetValue(isolate, jsObject, self->dataWrapper_);
     }
   }

@@ -1,4 +1,5 @@
 #include "ArrayAdapter.h"
+#include "AdapterRetainCount.h"
 #include "ArgConverter.h"
 #include "DataWrapper.h"
 #include "Helpers.h"
@@ -10,6 +11,7 @@ using namespace tns;
 using namespace v8;
 
 @implementation ArrayAdapter {
+  AdapterRetainCount retainCount_;
   IsolateWrapper* wrapper_;
   std::shared_ptr<Persistent<Value>> object_;
   // The wrapper this adapter attached to the JS object, or nullptr when the
@@ -19,6 +21,8 @@ using namespace v8;
   // path against a slot someone else overwrote.
   ObjCDataWrapper* dataWrapper_;
 }
+
+TNS_IMPLEMENT_RETAIN_COUNT(retainCount_)
 
 - (instancetype)initWithJSObject:(Local<Object>)jsObject isolate:(Isolate*)isolate {
   if (self) {
@@ -30,7 +34,7 @@ using namespace v8;
     // and never writes or clears it; it still reads the object through object_.
     if (tns::GetValue(isolate, jsObject) == nullptr) {
       self->dataWrapper_ = new ObjCDataWrapper(self);
-      self->dataWrapper_->MarkAdapterClaim();
+      self->dataWrapper_->MarkAdapterClaim(&self->retainCount_);
       tns::SetValue(isolate, jsObject, self->dataWrapper_);
     }
   }

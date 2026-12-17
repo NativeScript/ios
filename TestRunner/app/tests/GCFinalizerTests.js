@@ -777,6 +777,41 @@ describe("GC finalizer callbacks", function () {
             });
         });
 
+        it("can be referenced weakly by native code", function (done) {
+            var holder = NSMutableArray.alloc().init();
+            var values = [{ a: 1 }, [1, 2], new ArrayBuffer(8)];
+            values.forEach(function (value) { holder.addObject(value); });
+            setTimeout(function () {
+                expect(TNSTestNativeCallbacks.weakReferencesLeftAfterEmptying(holder)).toBe(0);
+                // The values are unharmed and get new adapters.
+                values.forEach(function (value) {
+                    holder.addObject(value);
+                    expect(holder.lastObject).toBe(value);
+                });
+                done();
+            });
+        });
+
+        it("is released once by threads that retain it while it is passed", function (done) {
+            var value = { index: 7 };
+            var holder = NSMutableArray.alloc().init();
+            holder.addObject(value);
+            setTimeout(function () {
+                TNSTestNativeCallbacks.useOnThreads(value, 3);
+                for (var i = 0; i < 20000; i++) {
+                    if (TNSTestNativeCallbacks.dictionaryValueForKeyKey(value, "index") !== 7) {
+                        fail("read another value in pass " + i);
+                        break;
+                    }
+                }
+                expect(TNSTestNativeCallbacks.stopUsing()).toBe(0);
+                setTimeout(function () {
+                    expect(TNSTestNativeCallbacks.weakReferencesLeftAfterEmptying(holder)).toBe(0);
+                    done();
+                });
+            });
+        });
+
         it("survives a race with its last release on another thread", function (done) {
             var held = hold(500);
             setTimeout(function () {

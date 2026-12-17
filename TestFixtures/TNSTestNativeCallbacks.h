@@ -124,6 +124,13 @@
 // caller's, then reads `object` and returns it.
 + (id)emptyHolder:(NSMutableArray*)holder thenReturn:(__unsafe_unretained NSDictionary*)object;
 + (void)emptyHolderInBackground:(NSMutableArray*)holder;
+// Moves the contents of `holder` to weak references and empties it; then
+// returns how many of them still load.
++ (int)weakReferencesLeftAfterEmptying:(NSMutableArray*)holder;
+// Retains, releases and weakly loads `object` on `threads` threads until
+// -stopUsing, which waits for them and returns how many weak loads failed.
++ (void)use:(id)object onThreads:(int)threads;
++ (int)stopUsing;
 // Every key `dictionary`'s key enumerator returns, calling `step` with each one
 // before asking for the next.
 + (NSArray*)keysOf:(NSDictionary*)dictionary step:(void (^)(NSString*))step;
