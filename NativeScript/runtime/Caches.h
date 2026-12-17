@@ -1,7 +1,6 @@
 #ifndef Caches_h
 #define Caches_h
 
-#include <atomic>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -145,12 +144,8 @@ class Caches {
   // dispatch events). Per-isolate state stays reachable meanwhile, so work
   // already under way can finish. The stand-in Get() returns reads as tearing
   // down. Read from any thread.
-  inline void BeginTeardown() {
-    tearingDown_.store(true, std::memory_order_release);
-  }
-  inline bool IsTearingDown() const {
-    return tearingDown_.load(std::memory_order_acquire);
-  }
+  inline void BeginTeardown() { gate_->BeginTeardown(); }
+  inline bool IsTearingDown() const { return gate_->IsTearingDown(); }
   // Also true once the isolate's Caches is gone.
   static bool IsTearingDown(v8::Isolate* isolate) {
     auto raw = isolate->GetData(0);
@@ -352,7 +347,6 @@ class Caches {
   std::vector<StateSlot> stateSlots_;
   v8::Isolate* isolate_;
   std::shared_ptr<v8::Persistent<v8::Context>> context_;
-  std::atomic<bool> tearingDown_;
   IsolateGate* const gate_;
 };
 
