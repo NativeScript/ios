@@ -1,6 +1,7 @@
 const { raisesGlobalErrors } = require("../Infrastructure/Jasmine/globalErrorSpy");
 
-// Native code walking the NSDictionary that stands in for a JS collection.
+// Native code walking the NSArray or NSDictionary that stands in for a JS
+// collection.
 describe("Native walks of a collection adapter", function () {
     function keysOf(value, step) {
         return Array.from(TNSTestNativeCallbacks.keysOfStep(value, step || function () { }));
@@ -107,6 +108,67 @@ describe("Native walks of a collection adapter", function () {
             }).toThrowError(/adapter-walk-escape/);
             expect(read).toEqual([1]);
             expect(objectsOf([7, 8], 0, 2)).toEqual([7, 8]);
+        });
+    });
+
+    describe("over a dictionary's entries", function () {
+        function entriesOf(value, count) {
+            return nilAsNull(TNSTestNativeCallbacks.entriesOfCount(value, count));
+        }
+
+        it("read every entry of a dictionary larger than one Locker section", function () {
+            var object = {};
+            range(1300).forEach(function (i) { object["key" + i] = i; });
+            var expected = Object.entries(object).flat();
+            expect(entriesOf(object, 1300)).toEqual(expected);
+            expect(entriesOf(new Map(Object.entries(object)), 1300)).toEqual(expected);
+            expect(NSDictionary.dictionaryWithDictionary(object).count).toBe(1300);
+        });
+
+        it("read integer keys of an object", function () {
+            expect(entriesOf({ 7: "seven", a: 1 }, 2)).toEqual(["7", "seven", "a", 1]);
+        });
+
+        it("read entries past the last key as nil", function () {
+            expect(entriesOf({ a: 1 }, 3)).toEqual(["a", 1, null, null, null, null]);
+            expect(entriesOf(new Map(), 1)).toEqual([null, null]);
+        });
+
+        it("read only as many entries as asked for", function () {
+            expect(entriesOf({ a: 1, b: 2, c: 3 }, 2)).toEqual(["a", 1, "b", 2]);
+        });
+
+        it("read a key a getter deletes as nil", function () {
+            var object = { a: 1, get b() { delete object.c; return 2; }, c: 3 };
+            expect(entriesOf(object, 3)).toEqual(["a", 1, "b", 2, "c", null]);
+        });
+
+        it("report a throwing getter and read on", raisesGlobalErrors(function (done) {
+            var object = { a: 1, get b() { throw new Error("adapter-walk-value"); }, c: 3 };
+            reportsOf("adapter-walk-value", function () {
+                expect(entriesOf(object, 3)).toEqual(["a", 1, "b", null, "c", 3]);
+            }, function (reports) {
+                expect(reports).toBe(1);
+                done();
+            });
+        }));
+
+        it("stop at a getter that escapes its exception", function () {
+            var read = [];
+            function escaping(name) {
+                return {
+                    enumerable: true,
+                    get: function () {
+                        read.push(name);
+                        throw interop.escapeException(new Error("adapter-walk-escape"));
+                    }
+                };
+            }
+            var object = Object.defineProperties({}, { a: escaping("a"), b: escaping("b") });
+            expect(function () {
+                entriesOf(object, 2);
+            }).toThrowError(/adapter-walk-escape/);
+            expect(read).toEqual(["a"]);
         });
     });
 

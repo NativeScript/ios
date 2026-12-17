@@ -166,19 +166,28 @@ static NSArray* ReadKeys(Isolate* isolate, Local<Context> context, Local<Object>
   return result;
 }
 
-- (id)objectForKey:(id)aKey {
+// How many values one Locker section reads. A thread waiting for the Locker
+// during a long walk gets it between two sections (LetWaitersLock).
+static constexpr NSUInteger kMaxReadsPerLock = 512;
+
+// Reads the values of `count` keys in one Locker section; a key the object
+// lacks reads as nil. The values carry the references Interop::ToObject gives
+// them, like any -objectForKey: result. False when the isolate is gone, with
+// nothing written.
+- (bool)readObjects:(id __unsafe_unretained[])objects
+            forKeys:(const id __unsafe_unretained[])keys
+              count:(NSUInteger)count {
   Isolate* isolate = wrapper_->Isolate();
-  id result = nil;
   NSException* __strong pendingThrow = nil;
   {
     IsolatePin pin = wrapper_->Pin();
     if (!pin || (!pin.Entered() && !wrapper_->IsAlive())) {
-      return nil;
+      return false;
     }
     v8::Locker locker(isolate);
     Caches* cache = wrapper_->LockedCache();
     if (cache == nullptr) {
-      return nil;
+      return false;
     }
     Isolate::Scope isolate_scope(isolate);
     HandleScope handle_scope(isolate);
@@ -187,48 +196,47 @@ static NSArray* ReadKeys(Isolate* isolate, Local<Context> context, Local<Object>
     Context::Scope context_scope(context);
     Local<Object> obj = self->object_->Get(isolate).As<Object>();
 
-    Local<Value> value;
-    bool got = false;
-    TryCatch tc(isolate);
-    if ([aKey isKindOfClass:[NSNumber class]]) {
-      unsigned int key = [aKey unsignedIntValue];
-      got = obj->Get(context, key).ToLocal(&value);
-    } else if ([aKey isKindOfClass:[NSString class]]) {
-      NSString* key = (NSString*)aKey;
-      Local<v8::String> keyV8Str = tns::ToV8String(isolate, key);
-
-      if (obj->IsMap()) {
-        Local<Map> map = obj.As<Map>();
-        got = map->Get(context, keyV8Str).ToLocal(&value);
-      } else {
-        got = obj->Get(context, keyV8Str).ToLocal(&value);
+    for (NSUInteger i = 0; i < count && pendingThrow == nil; i++) {
+      HandleScope value_scope(isolate);
+      objects[i] = nil;
+      Local<Value> value;
+      bool got = false;
+      TryCatch tc(isolate);
+      if ([keys[i] isKindOfClass:[NSNumber class]]) {
+        got = obj->Get(context, [keys[i] unsignedIntValue]).ToLocal(&value);
+      } else if ([keys[i] isKindOfClass:[NSString class]]) {
+        Local<v8::String> key = tns::ToV8String(isolate, (NSString*)keys[i]);
+        got = obj->IsMap() ? obj.As<Map>()->Get(context, key).ToLocal(&value)
+                           : obj->Get(context, key).ToLocal(&value);
       }
-    } else {
-      // Unsupported key type: return the adapter default rather than aborting.
-      got = false;
-    }
+      // Any other key type reads as nil rather than aborting.
 
-    if (got) {
-      try {
-        result = Interop::ToObject(context, value);
-      } catch (NativeScriptException& ex) {
-        ex.ReThrowToV8(isolate);
+      if (got) {
+        try {
+          objects[i] = Interop::ToObject(context, value);
+        } catch (NativeScriptException& ex) {
+          ex.ReThrowToV8(isolate);
+        }
       }
-    }
-    if (tc.HasCaught()) {
-      NSException* ex = ArgConverter::HandleBoundaryException(context, tc);
-      if (ex != nil) {
-        pendingThrow = ex;
+      if (tc.HasCaught()) {
+        pendingThrow = ArgConverter::HandleBoundaryException(context, tc);
       }
     }
   }
   if (pendingThrow != nil) {
     @throw pendingThrow;
   }
+  return true;
+}
+
+- (id)objectForKey:(id)aKey {
+  id __unsafe_unretained result = nil;
+  [self readObjects:&result forKeys:&aKey count:1];
   return result;
 }
 
-- (NSEnumerator*)keyEnumerator {
+// The keys as strings, or nil when the isolate is gone.
+- (NSArray*)readKeys {
   Isolate* isolate = wrapper_->Isolate();
   IsolatePin pin = wrapper_->Pin();
   if (!pin || (!pin.Entered() && !wrapper_->IsAlive())) {
@@ -243,8 +251,49 @@ static NSArray* ReadKeys(Isolate* isolate, Local<Context> context, Local<Object>
   HandleScope handle_scope(isolate);
   Local<Context> context = cache->GetContext();
   Context::Scope context_scope(context);
-  NSArray* keys = ReadKeys(isolate, context, self->object_->Get(isolate).As<Object>());
-  return [[[DictionaryAdapterKeyEnumerator alloc] initWithKeys:keys isolate:isolate] autorelease];
+  return ReadKeys(isolate, context, self->object_->Get(isolate).As<Object>());
+}
+
+- (NSEnumerator*)keyEnumerator {
+  NSArray* keys = [self readKeys];
+  if (keys == nil) {
+    return nil;
+  }
+  return [[[DictionaryAdapterKeyEnumerator alloc] initWithKeys:keys
+                                                       isolate:wrapper_->Isolate()] autorelease];
+}
+
+// Foundation copies and enumerates a dictionary through this method, with a
+// -count it read earlier. NSDictionary's implementation leaves the entries past
+// the last key unwritten, and Foundation then reads whatever was in memory:
+// JS may delete keys, or the isolate may be torn down, in between. Those
+// entries read as nil instead.
+- (void)getObjects:(id __unsafe_unretained[])objects
+           andKeys:(id __unsafe_unretained[])keys
+             count:(NSUInteger)count {
+  if (objects != nullptr) {
+    memset(static_cast<void*>(objects), 0, count * sizeof(id));
+  }
+  if (keys != nullptr) {
+    memset(static_cast<void*>(keys), 0, count * sizeof(id));
+  }
+  NSArray* allKeys = [self readKeys];
+  count = MIN(count, [allKeys count]);
+  if (keys != nullptr) {
+    [allKeys getObjects:keys range:NSMakeRange(0, count)];
+  }
+  if (objects == nullptr) {
+    return;
+  }
+  id __unsafe_unretained batch[kMaxReadsPerLock];
+  for (NSUInteger read = 0; read < count;) {
+    NSUInteger size = MIN(count - read, kMaxReadsPerLock);
+    [allKeys getObjects:batch range:NSMakeRange(read, size)];
+    if (![self readObjects:objects + read forKeys:batch count:size]) {
+      return;
+    }
+    read += size;
+  }
 }
 
 - (void)dealloc {

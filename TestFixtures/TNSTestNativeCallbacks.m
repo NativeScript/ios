@@ -461,6 +461,18 @@ static void QueryFromThreads(id collection, int threads, int ms, void (^read)(id
   });
 }
 
++ (void)copyEntries:(id)collection fromThreads:(int)threads forMilliseconds:(int)ms {
+  QueryFromThreads(collection, threads, ms, ^(id queried) {
+    NSUInteger count = [queried count];
+    NSArray* entries = [queried isKindOfClass:[NSArray class]]
+                           ? [self objectsOf:queried from:0 count:(int)count]
+                           : [self entriesOf:queried count:(int)count];
+    for (id entry in entries) {
+      UNUSED([entry hash]);
+    }
+  });
+}
+
 + (int)queriesInFlight {
   return atomic_load(&queriesInFlight);
 }
@@ -480,6 +492,26 @@ static void QueryFromThreads(id collection, int threads, int ms, void (^read)(id
     }
   } @finally {
     free((void*)objects);
+  }
+  return result;
+}
+
++ (NSArray*)entriesOf:(NSDictionary*)dictionary count:(int)count {
+  size_t size = MAX(count, 1) * sizeof(id);
+  id __unsafe_unretained* objects = (id __unsafe_unretained*)malloc(size);
+  id __unsafe_unretained* keys = (id __unsafe_unretained*)malloc(size);
+  memset((void*)objects, 0xAA, size);
+  memset((void*)keys, 0xAA, size);
+  NSMutableArray* result = [NSMutableArray array];
+  @try {
+    [dictionary getObjects:objects andKeys:keys count:count];
+    for (int i = 0; i < count; i++) {
+      [result addObject:keys[i] ?: [NSNull null]];
+      [result addObject:objects[i] ?: [NSNull null]];
+    }
+  } @finally {
+    free((void*)objects);
+    free((void*)keys);
   }
   return result;
 }
