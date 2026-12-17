@@ -10,6 +10,11 @@
 			"github": "LorenzGit",
 			"signedAt": "2026-12-11",
 			"cla": "individual"
+		},
+		{
+			"github": "adrian-niculescu",
+			"signedAt": "2026-11-23",
+			"cla": "individual"
 		}
 	]
 }
