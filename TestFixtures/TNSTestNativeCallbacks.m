@@ -1,5 +1,6 @@
 #import "TNSTestNativeCallbacks.h"
 #import <objc/message.h>
+#import <stdatomic.h>
 
 #if !defined(UNUSED)
 #define UNUSED(variable) (void)variable
@@ -412,19 +413,25 @@
   }
 }
 
+static atomic_int queriesInFlight;
+
 + (void)query:(id)collection fromThreads:(int)threads forMilliseconds:(int)ms {
   uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)ms * NSEC_PER_MSEC;
+  __block id held = collection;
+  dispatch_group_t group = dispatch_group_create();
+  atomic_fetch_add(&queriesInFlight, 1);
   for (int i = 0; i < threads; i++) {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+    dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+      id queried = held;
       while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline) {
         @autoreleasepool {
-          if ([collection isKindOfClass:[NSArray class]]) {
-            NSArray* array = collection;
+          if ([queried isKindOfClass:[NSArray class]]) {
+            NSArray* array = queried;
             if (array.count > 0) {
               UNUSED([array objectAtIndex:0]);
             }
-          } else if ([collection isKindOfClass:[NSDictionary class]]) {
-            NSDictionary* dictionary = collection;
+          } else if ([queried isKindOfClass:[NSDictionary class]]) {
+            NSDictionary* dictionary = queried;
             UNUSED(dictionary.count);
             for (id key in dictionary) {
               UNUSED([dictionary objectForKey:key]);
@@ -434,6 +441,14 @@
       }
     });
   }
+  dispatch_group_notify(group, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+    held = nil;
+    atomic_fetch_sub(&queriesInFlight, 1);
+  });
+}
+
++ (int)queriesInFlight {
+  return atomic_load(&queriesInFlight);
 }
 
 + (void)runOnBackgroundQueue:(void (^)(void))work completion:(void (^)(void))completion {

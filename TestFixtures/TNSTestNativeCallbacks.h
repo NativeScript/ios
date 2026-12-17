@@ -100,8 +100,12 @@
 
 // Reads `collection` (an NSArray or NSDictionary) in a tight loop from
 // `threads` global-queue threads until `ms` have passed. Those loops hold the
-// last references to it, so its final release lands on one of them.
+// last references to it, so its final release lands on a background thread
+// once they end.
 + (void)query:(id)collection fromThreads:(int)threads forMilliseconds:(int)ms;
+// How many collections passed to query:fromThreads:forMilliseconds: are still
+// held.
++ (int)queriesInFlight;
 
 - (void (^)())getBlock;
 - (void (^)())getBlockFromNative;

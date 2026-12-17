@@ -790,9 +790,8 @@ describe("GC finalizer callbacks", function () {
                     keys[0].nextObject();
                     keys[1].allObjects;
                 });
-                var attempts = 100;
                 (function poll() {
-                    if (values[0].count !== 0 && --attempts > 0) {
+                    if (values[0].count !== 0) {
                         timer = setTimeout(poll, 10);
                         return;
                     }

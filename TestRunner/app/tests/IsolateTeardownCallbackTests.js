@@ -23,14 +23,18 @@ describe("Collection adapters read from native threads", function () {
             expect(msg.data).toBe("querying");
             setTimeout(function () {
                 worker.terminate();
-                // Past the native loops' deadline, so each round's last
-                // release has happened before the next one starts.
-                setTimeout(function () {
+                // Each round's last release happens before the next one starts.
+                (function poll() {
+                    if (TNSTestNativeCallbacks.queriesInFlight() > 0) {
+                        setTimeout(poll, 10);
+                        return;
+                    }
                     terminateWhileQueried(kind, round + 1, done);
-                }, 600);
+                })();
             }, 20);
         };
         worker.onerror = function (e) {
+            worker.terminate();
             expect(String(e && e.message ? e.message : e)).toBe("<no worker error>");
             done();
         };
