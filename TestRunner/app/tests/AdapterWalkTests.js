@@ -7,15 +7,14 @@ describe("Native walks of a collection adapter", function () {
         return Array.from(TNSTestNativeCallbacks.keysOfStep(value, step || function () { }));
     }
 
-    // The fixtures put NSNull where native code read nil.
-    function nilAsNull(objects) {
+    function nsNullAsNull(objects) {
         return Array.from(objects, function (object) {
             return object instanceof NSNull ? null : object;
         });
     }
 
     function objectsOf(value, start, count) {
-        return nilAsNull(TNSTestNativeCallbacks.objectsOfFromCount(value, start, count));
+        return nsNullAsNull(TNSTestNativeCallbacks.objectsOfFromCount(value, start, count));
     }
 
     function range(count) {
@@ -47,11 +46,22 @@ describe("Native walks of a collection adapter", function () {
             expect(Array.from(NSArray.arrayWithArray(values))).toEqual(values);
         });
 
-        it("read indexes past the end, holes and null as nil", function () {
+        it("read indexes past the end, holes and null as NSNull", function () {
             expect(objectsOf([1, , null, undefined, 2], 0, 8))
                 .toEqual([1, null, null, null, 2, null, null, null]);
             expect(objectsOf([1], 5, 2)).toEqual([null, null]);
             expect(objectsOf([1], 0, 0)).toEqual([]);
+            [0, 1, 2, 7].forEach(function (index) {
+                expect(TNSTestNativeCallbacks.arrayHasNSNullAt([null, undefined, , 1], index)).toBe(true);
+            });
+            expect(TNSTestNativeCallbacks.arrayHasNSNullAt([null, undefined, , 1], 3)).toBe(false);
+        });
+
+        it("copy and join an array with missing elements", function () {
+            var joined = "1,<null>,<null>,<null>,2";
+            expect(Array.from(TNSTestNativeCallbacks.joinsOf([1, , null, undefined, 2])))
+                .toEqual([joined, joined]);
+            expect(NSArray.arrayWithArray([null, 1]).count).toBe(2);
         });
 
         it("see an element's getter change the array", function () {
@@ -113,7 +123,7 @@ describe("Native walks of a collection adapter", function () {
 
     describe("over a dictionary's entries", function () {
         function entriesOf(value, count) {
-            return nilAsNull(TNSTestNativeCallbacks.entriesOfCount(value, count));
+            return nsNullAsNull(TNSTestNativeCallbacks.entriesOfCount(value, count));
         }
 
         it("read every entry of a dictionary larger than one Locker section", function () {
@@ -129,7 +139,7 @@ describe("Native walks of a collection adapter", function () {
             expect(entriesOf({ 7: "seven", a: 1 }, 2)).toEqual(["7", "seven", "a", 1]);
         });
 
-        it("read entries past the last key as nil", function () {
+        it("read entries past the last key as NSNull", function () {
             expect(entriesOf({ a: 1 }, 3)).toEqual(["a", 1, null, null, null, null]);
             expect(entriesOf(new Map(), 1)).toEqual([null, null]);
         });
@@ -138,7 +148,26 @@ describe("Native walks of a collection adapter", function () {
             expect(entriesOf({ a: 1, b: 2, c: 3 }, 2)).toEqual(["a", 1, "b", 2]);
         });
 
-        it("read a key a getter deletes as nil", function () {
+        it("copy a dictionary with null and undefined values", function () {
+            [{ a: null, b: undefined, c: 1 }, new Map([["a", null], ["b", undefined], ["c", 1]])]
+                .forEach(function (value) {
+                    var copy = NSDictionary.dictionaryWithDictionary(value);
+                    expect(copy.count).toBe(3);
+                    expect(TNSTestNativeCallbacks.dictionaryHasNilFor(copy, "a")).toBe(false);
+                    expect(TNSTestNativeCallbacks.dictionaryHasNilFor(copy, "b")).toBe(false);
+                    expect(copy.objectForKey("c")).toBe(1);
+                });
+        });
+
+        it("still look up a null or absent value as nil", function () {
+            var value = { a: null, b: undefined, c: 1 };
+            ["a", "b", "missing"].forEach(function (key) {
+                expect(TNSTestNativeCallbacks.dictionaryHasNilFor(value, key)).toBe(true);
+            });
+            expect(TNSTestNativeCallbacks.dictionaryHasNilFor(value, "c")).toBe(false);
+        });
+
+        it("read a key a getter deletes as NSNull", function () {
             var object = { a: 1, get b() { delete object.c; return 2; }, c: 3 };
             expect(entriesOf(object, 3)).toEqual(["a", 1, "b", 2, "c", null]);
         });

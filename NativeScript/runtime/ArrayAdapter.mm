@@ -99,10 +99,15 @@ static bool ReadCount(Isolate* isolate, Local<Context> context, Local<Object> ob
 // it back every time and keep the others waiting until it ends.
 static constexpr NSUInteger kMaxReadsPerLock = 512;
 
-// Reads `count` elements from `start` in one Locker section; indexes past the
-// array's current length read as nil. The elements carry the references
-// Interop::ToObject gives them, like any -objectAtIndex: result. False when the
-// isolate is gone, with nothing written.
+// An NSArray never holds nil: Foundation raises or crashes on a nil element in
+// -copy, +arrayWithArray: or -componentsJoinedByString:. Whatever has no
+// Objective-C value (null, undefined, a hole, a failed read, an index past the
+// end, or any index once the isolate is gone) reads as this instead.
+static id MissingElement() { return (__bridge id)kCFNull; }
+
+// Reads `count` elements from `start` in one Locker section. The elements carry
+// the references Interop::ToObject gives them, like any -objectAtIndex: result.
+// False when the isolate is gone, with nothing written.
 - (bool)readObjects:(id __unsafe_unretained[])objects
                from:(NSUInteger)start
               count:(NSUInteger)count {
@@ -126,7 +131,7 @@ static constexpr NSUInteger kMaxReadsPerLock = 512;
     Local<Object> object = self->object_->Get(isolate).As<Object>();
     for (NSUInteger i = 0; i < count && pendingThrow == nil; i++) {
       HandleScope element_scope(isolate);
-      objects[i] = nil;
+      objects[i] = MissingElement();
       // Read per element: an element's getter may shrink the array.
       NSUInteger length = 0;
       if (!ReadCount(isolate, context, object, &length, &pendingThrow) || start + i >= length) {
@@ -138,7 +143,9 @@ static constexpr NSUInteger kMaxReadsPerLock = 512;
         pendingThrow = ArgConverter::HandleBoundaryException(context, tc);
       } else if (!item->IsNullOrUndefined()) {
         try {
-          objects[i] = Interop::ToObject(context, item);
+          if (id element = Interop::ToObject(context, item)) {
+            objects[i] = element;
+          }
         } catch (NativeScriptException& ex) {
           ex.ReThrowToV8(isolate);
         }
@@ -155,8 +162,7 @@ static constexpr NSUInteger kMaxReadsPerLock = 512;
 }
 
 - (id)objectAtIndex:(NSUInteger)index {
-  id __unsafe_unretained result = nil;
-  // Out of bounds: return the adapter default rather than aborting.
+  id __unsafe_unretained result = MissingElement();
   [self readObjects:&result from:index count:1];
   return result;
 }
@@ -164,13 +170,12 @@ static constexpr NSUInteger kMaxReadsPerLock = 512;
 // NSArray's implementation raises once -count reads less than the range it
 // was handed, which native walks such as -description and fast enumeration
 // compute from an earlier -count: JS may shrink the array, or the isolate may
-// be torn down, in between. Indexes past the end read as nil instead, as
-// -objectAtIndex: reads them.
+// be torn down, in between. Those indexes read as -objectAtIndex: reads them.
 - (void)getObjects:(id __unsafe_unretained[])objects range:(NSRange)range {
   for (NSUInteger read = 0; read < range.length;) {
     NSUInteger count = MIN(range.length - read, kMaxReadsPerLock);
     if (![self readObjects:objects + read from:range.location + read count:count]) {
-      memset(static_cast<void*>(objects + read), 0, (range.length - read) * sizeof(id));
+      std::fill(objects + read, objects + range.length, MissingElement());
       return;
     }
     read += count;

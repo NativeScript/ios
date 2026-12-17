@@ -261,23 +261,24 @@ static constexpr NSUInteger kMaxReadsPerLock = 512;
   if (keys == nil) {
     return nil;
   }
-  return [[[DictionaryAdapterKeyEnumerator alloc] initWithKeys:keys
-                                                       wrapper:*wrapper_] autorelease];
+  return [[[DictionaryAdapterKeyEnumerator alloc] initWithKeys:keys wrapper:*wrapper_] autorelease];
 }
 
 // Foundation copies and enumerates a dictionary through this method, with a
 // -count it read earlier. NSDictionary's implementation leaves the entries past
 // the last key unwritten, and Foundation then reads whatever was in memory:
-// JS may delete keys, or the isolate may be torn down, in between. Those
-// entries read as nil instead.
+// JS may delete keys, or the isolate may be torn down, in between. Foundation
+// also raises on a nil key or value, so here both those entries and the values
+// -objectForKey: reads as nil are NSNull.
 - (void)getObjects:(id __unsafe_unretained[])objects
            andKeys:(id __unsafe_unretained[])keys
              count:(NSUInteger)count {
+  id null = (__bridge id)kCFNull;
   if (objects != nullptr) {
-    memset(static_cast<void*>(objects), 0, count * sizeof(id));
+    std::fill(objects, objects + count, null);
   }
   if (keys != nullptr) {
-    memset(static_cast<void*>(keys), 0, count * sizeof(id));
+    std::fill(keys, keys + count, null);
   }
   NSArray* allKeys = [self readKeys];
   count = MIN(count, [allKeys count]);
@@ -294,6 +295,7 @@ static constexpr NSUInteger kMaxReadsPerLock = 512;
     if (![self readObjects:objects + read forKeys:batch count:size]) {
       return;
     }
+    std::replace(objects + read, objects + read + size, static_cast<id>(nil), null);
     read += size;
   }
 }

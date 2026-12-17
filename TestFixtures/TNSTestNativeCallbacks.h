@@ -114,11 +114,14 @@
 // The first object `dictionary`'s key enumerator returns, without asking its
 // count first as fast enumeration does.
 + (id)firstKeyOf:(NSDictionary*)dictionary;
-// What -getObjects:range: writes for `count` elements from `start`, with NSNull
-// for nil.
++ (BOOL)array:(NSArray*)array hasNSNullAt:(int)index;
++ (BOOL)dictionary:(NSDictionary*)dictionary hasNilFor:(NSString*)key;
+// -componentsJoinedByString: on a copy of `array`, then on `array` itself.
++ (NSArray<NSString*>*)joinsOf:(NSArray*)array;
+// What -getObjects:range: writes for `count` elements from `start`.
 + (NSArray*)objectsOf:(NSArray*)array from:(int)start count:(int)count;
 // What -getObjects:andKeys:count: writes for `count` entries: each key followed
-// by its object, with NSNull for nil.
+// by its object.
 + (NSArray*)entriesOf:(NSDictionary*)dictionary count:(int)count;
 // Every key `dictionary`'s key enumerator returns, calling `step` with each one
 // before asking for the next.

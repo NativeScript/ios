@@ -481,6 +481,19 @@ static void QueryFromThreads(id collection, int threads, int ms, void (^read)(id
   return [[dictionary keyEnumerator] nextObject];
 }
 
++ (BOOL)array:(NSArray*)array hasNSNullAt:(int)index {
+  return [array objectAtIndex:index] == [NSNull null];
+}
+
++ (BOOL)dictionary:(NSDictionary*)dictionary hasNilFor:(NSString*)key {
+  return [dictionary objectForKey:key] == nil;
+}
+
++ (NSArray<NSString*>*)joinsOf:(NSArray*)array {
+  NSArray* copy = [array copy];
+  return @[ [copy componentsJoinedByString:@","], [array componentsJoinedByString:@","] ];
+}
+
 + (NSArray*)objectsOf:(NSArray*)array from:(int)start count:(int)count {
   id __unsafe_unretained* objects = (id __unsafe_unretained*)malloc(MAX(count, 1) * sizeof(id));
   memset((void*)objects, 0xAA, MAX(count, 1) * sizeof(id));
@@ -488,7 +501,7 @@ static void QueryFromThreads(id collection, int threads, int ms, void (^read)(id
   @try {
     [array getObjects:objects range:NSMakeRange(start, count)];
     for (int i = 0; i < count; i++) {
-      [result addObject:objects[i] ?: [NSNull null]];
+      [result addObject:objects[i]];
     }
   } @finally {
     free((void*)objects);
@@ -506,8 +519,8 @@ static void QueryFromThreads(id collection, int threads, int ms, void (^read)(id
   @try {
     [dictionary getObjects:objects andKeys:keys count:count];
     for (int i = 0; i < count; i++) {
-      [result addObject:keys[i] ?: [NSNull null]];
-      [result addObject:objects[i] ?: [NSNull null]];
+      [result addObject:keys[i]];
+      [result addObject:objects[i]];
     }
   } @finally {
     free((void*)objects);
