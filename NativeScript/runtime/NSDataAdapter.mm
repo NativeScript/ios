@@ -102,36 +102,8 @@ using namespace v8;
 }
 
 - (void)dealloc {
-  // Reached from a thread that may not wait for this adapter's isolate, the
-  // teardown below runs on that isolate's thread instead; the object stays
-  // allocated until then.
-  if (wrapper_->HandOffTeardown([self]() { [self dealloc]; })) {
+  if (!tns::TearDownAdapter(self, wrapper_, dataWrapper_, object_.get(), {object_.get()})) {
     return;
-  }
-  {
-    IsolatePin pin = wrapper_->Pin();
-    if (pin) {
-      auto isolate = wrapper_->Isolate();
-      v8::Locker locker(isolate);
-      // Validity is not the test: until the teardown closes the gate it can
-      // still reach the claim through the JS object, so it is detached under
-      // the Locker even once the isolate is invalidated.
-      if (!wrapper_->IsTornDown()) {
-        Isolate::Scope isolate_scope(isolate);
-        HandleScope handle_scope(isolate);
-        wrapper_->GetCache()->Instances.erase(self);
-        // Detach only a claim that is still the one we attached: marshalling
-        // the object once this adapter's last release has started detaches
-        // it, and whatever else sits in the field belongs to another owner.
-        if (dataWrapper_ != nullptr) {
-          Local<Value> value = self->object_->Get(isolate);
-          if (tns::GetValue(isolate, value) == dataWrapper_) {
-            tns::DeleteValue(isolate, value);
-          }
-        }
-        self->object_->Reset();
-      }
-    }
   }
   // No other path frees an adapter claim, attached or not.
   delete dataWrapper_;

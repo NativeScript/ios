@@ -395,43 +395,13 @@ using namespace tns;
 }
 
 - (void)dealloc {
-  // Reached from a thread that may not wait for this adapter's isolate, the
-  // teardown below runs on that isolate's thread instead; the object stays
-  // allocated until then.
-  if (wrapper_->HandOffTeardown([self]() { [self dealloc]; })) {
+  // Persistent<Value> does not reset in its destructor; the enumerators vended
+  // by -keyEnumerator hold this adapter alive, so nothing can be reading the
+  // handle by the time this runs.
+  if (!tns::TearDownAdapter(self, wrapper_, dataWrapper_,
+                            claimTarget_ != nullptr ? claimTarget_ : object_.get(),
+                            {object_.get(), claimTarget_})) {
     return;
-  }
-  {
-    IsolatePin pin = wrapper_->Pin();
-    if (pin) {
-      Isolate* isolate = wrapper_->Isolate();
-      v8::Locker locker(isolate);
-      // Validity is not the test: until the teardown closes the gate it can
-      // still reach the claim through the JS object, so it is detached under
-      // the Locker even once the isolate is invalidated.
-      if (!wrapper_->IsTornDown()) {
-        Isolate::Scope isolate_scope(isolate);
-        HandleScope handle_scope(isolate);
-        wrapper_->GetCache()->Instances.erase(self);
-        // Detach only a claim that is still the one we attached: marshalling
-        // the object once this adapter's last release has started detaches
-        // it, and whatever else sits in the field belongs to another owner.
-        if (dataWrapper_ != nullptr) {
-          Local<Value> value =
-              claimTarget_ != nullptr ? claimTarget_->Get(isolate) : self->object_->Get(isolate);
-          if (tns::GetValue(isolate, value) == dataWrapper_) {
-            tns::DeleteValue(isolate, value);
-          }
-        }
-        // Persistent<Value> does not reset in its destructor; the enumerators
-        // vended by -keyEnumerator hold this adapter alive, so nothing can be
-        // reading the handle by the time this runs.
-        self->object_->Reset();
-        if (claimTarget_ != nullptr) {
-          claimTarget_->Reset();
-        }
-      }
-    }
   }
   // No other path frees an adapter claim, attached or not.
   delete dataWrapper_;

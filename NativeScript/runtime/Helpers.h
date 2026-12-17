@@ -317,6 +317,17 @@ BaseDataWrapper* GetValue(v8::Isolate* isolate, const v8::Local<v8::Value>& val)
 BaseDataWrapper* GetValueForMarshalling(v8::Isolate* isolate, const v8::Local<v8::Value>& val,
                                         id* data = nullptr);
 
+class IsolateWrapper;
+// The isolate side of a collection adapter's -dealloc. False when the teardown
+// was handed off to the adapter's isolate: -dealloc must return at once, and
+// runs again from there. Otherwise, unless the isolate is torn down, the
+// adapter leaves Instances, `claim` is detached from `claimHolder` if it is
+// still attached there, and `handles` (nulls skipped) are reset; -dealloc
+// then frees its own state, `claim` included, attached or not.
+bool TearDownAdapter(id adapter, IsolateWrapper* wrapper, ObjCDataWrapper* claim,
+                     v8::Persistent<v8::Value>* claimHolder,
+                     std::initializer_list<v8::Persistent<v8::Value>*> handles);
+
 // A tagged pointer carries its value in the pointer itself: it is never
 // retained, released or deallocated, and its retain count means nothing. Only
 // x86_64 macOS and Mac Catalyst tag the low bit; every iOS target, the x86_64
