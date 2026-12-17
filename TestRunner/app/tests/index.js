@@ -148,6 +148,7 @@ require("./WrapperLifetimeLeaksTests");
 require("./NativeMemberGuardTests");
 require("./BlockCacheRaceTests");
 require("./IsolateTeardownCallbackTests");
+require("./AdapterWalkTests");
 require("./WorkerConcurrentStartupTests");
 require("./WorkerOptionsTests");
 require("./WorkerResourceLimitsTests");

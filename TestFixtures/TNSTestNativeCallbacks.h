@@ -112,6 +112,9 @@
 // The first object `dictionary`'s key enumerator returns, without asking its
 // count first as fast enumeration does.
 + (id)firstKeyOf:(NSDictionary*)dictionary;
+// Every key `dictionary`'s key enumerator returns, calling `step` with each one
+// before asking for the next.
++ (NSArray*)keysOf:(NSDictionary*)dictionary step:(void (^)(NSString*))step;
 
 - (void (^)())getBlock;
 - (void (^)())getBlockFromNative;
