@@ -23,7 +23,7 @@
 namespace tns {
 namespace leakprobe {
 
-constexpr uint32_t kVersion = 4;
+constexpr uint32_t kVersion = 5;
 
 constexpr const char* kConnectSymbol = "NativeScriptLeakProbeConnect";
 
@@ -89,13 +89,15 @@ struct Host {
   void (*forEachCanaryStateHandle)(v8::Isolate* isolate, void* context,
                                    void (*visit)(void* context,
                                                  v8::Local<v8::Object> state));
-  // Whether the runtime made `block` (alive) for JS.
-  bool (*isJSBlock)(const void* block);
-  // The JS function a JS block made for this isolate calls; empty for other
-  // blocks and once the block is disposing. The caller holds the Locker and
-  // keeps `block` allocated: the Locker alone does not.
-  v8::Local<v8::Value> (*jsBlockCallback)(v8::Isolate* isolate,
-                                          const void* block);
+  // What the descriptor field of every block the runtime made for JS points
+  // to, whichever isolate it made the block for.
+  const void* jsBlockDescriptor;
+  // Every block made for this isolate's JS functions whose disposal has not
+  // started, with the function it calls. `block` is an address to compare, not
+  // to read.
+  void (*forEachJSBlock)(v8::Isolate* isolate, void* context,
+                         void (*visit)(void* context, const void* block,
+                                       v8::Local<v8::Value> callback));
   // The closest class of `cls` that JS did not create.
   Class (*nativeClass)(Class cls);
 

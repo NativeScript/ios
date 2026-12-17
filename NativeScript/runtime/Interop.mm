@@ -34,7 +34,44 @@ static constexpr int64_t kMaxSafeInteger = -kMinSafeInteger;  // 900719925474099
 
 namespace {
 
-void DisposeJSBlockWrapper(MethodCallbackWrapper* wrapper, BlockWrapper* blockWrapper) {
+// Circular, so a link leaves the list without knowing its head.
+struct JSBlockLink {
+  JSBlockLink* prev = this;
+  JSBlockLink* next = this;
+
+  JSBlockLink() = default;
+  JSBlockLink(const JSBlockLink&) = delete;
+  JSBlockLink& operator=(const JSBlockLink&) = delete;
+
+  void InsertAfter(JSBlockLink* head) {
+    prev = head;
+    next = head->next;
+    head->next->prev = this;
+    head->next = this;
+  }
+  void Unlink() {
+    prev->next = next;
+    next->prev = prev;
+    prev = next = this;
+  }
+};
+
+// Per isolate (Caches::StateFor), used under its Locker.
+struct JSBlockList {
+  JSBlockLink head;
+};
+
+// A JS block's userData. MethodCallback reads it as its first base.
+struct JSBlockCallbackWrapper : MethodCallbackWrapper, JSBlockLink {
+  using MethodCallbackWrapper::MethodCallbackWrapper;
+  BlockWrapper* blockWrapper = nullptr;
+};
+
+JSBlockCallbackWrapper* CallbackWrapperOf(void* userData) {
+  return static_cast<JSBlockCallbackWrapper*>(static_cast<MethodCallbackWrapper*>(userData));
+}
+
+void DisposeJSBlockWrapper(JSBlockCallbackWrapper* wrapper, BlockWrapper* blockWrapper) {
   if (wrapper->isolateWrapper_.HandOffTeardown(
           [wrapper, blockWrapper]() { DisposeJSBlockWrapper(wrapper, blockWrapper); })) {
     return;
@@ -44,6 +81,7 @@ void DisposeJSBlockWrapper(MethodCallbackWrapper* wrapper, BlockWrapper* blockWr
     if (pin) {
       Isolate* isolate = wrapper->isolateWrapper_.Isolate();
       v8::Locker locker(isolate);
+      wrapper->Unlink();
       if (!wrapper->isolateWrapper_.IsTornDown()) {
         Isolate::Scope isolate_scope(isolate);
         HandleScope handle_scope(isolate);
@@ -69,7 +107,7 @@ Interop::JSBlock::JSBlockDescriptor Interop::JSBlock::kJSBlockDescriptor = {
     .dispose =
         [](JSBlock* block) {
           if (block->descriptor == &JSBlock::kJSBlockDescriptor) {
-            MethodCallbackWrapper* wrapper = static_cast<MethodCallbackWrapper*>(block->userData);
+            JSBlockCallbackWrapper* wrapper = CallbackWrapperOf(block->userData);
             BlockWrapper* blockWrapper = block->blockWrapper;
             // libclosure frees the block as soon as this helper returns.
             // Invalidate its cached address before deferring any V8 cleanup.
@@ -86,26 +124,33 @@ Interop::JSBlock::JSBlockDescriptor Interop::JSBlock::kJSBlockDescriptor = {
 static constexpr int32_t kBlockDeallocating = 0x0001;
 static constexpr int32_t kBlockRefcountMask = 0xfffe;
 
-bool Interop::IsJSBlock(const void* block) {
-  return static_cast<const JSBlock*>(block)->descriptor == &JSBlock::kJSBlockDescriptor;
+const void* Interop::JSBlockDescriptorAddress() { return &JSBlock::kJSBlockDescriptor; }
+
+void Interop::ForEachJSBlock(Isolate* isolate, void* context,
+                             void (*visit)(void* context, const void* block,
+                                           Local<Value> callback)) {
+  JSBlockList* list = Caches::ExistingStateFor<JSBlockList>(isolate);
+  if (list == nullptr) {
+    return;
+  }
+  for (JSBlockLink* link = list->head.next; link != &list->head; link = link->next) {
+    JSBlockCallbackWrapper* wrapper = static_cast<JSBlockCallbackWrapper*>(link);
+    if (const void* block = wrapper->blockWrapper->LiveBlock()) {
+      visit(context, block, wrapper->callback_->Get(isolate));
+    }
+  }
 }
 
-Local<Value> Interop::JSBlockCallback(Isolate* isolate, const void* block) {
-  const JSBlock* jsBlock = static_cast<const JSBlock*>(block);
-  // The caller's Locker keeps the callback wrapper, which a dispose frees only
-  // once it has held that Locker, but not the block: a dispose on a thread
-  // that may not wait for the Locker returns at once, and libclosure then
-  // frees the block. A block already disposing is not read.
-  if (!IsJSBlock(block) ||
-      (__atomic_load_n(&jsBlock->flags, __ATOMIC_ACQUIRE) & kBlockDeallocating) != 0) {
-    return Local<Value>();
+void Interop::ForgetJSBlocks(Isolate* isolate) {
+  if (JSBlockList* list = Caches::ExistingStateFor<JSBlockList>(isolate)) {
+    while (list->head.next != &list->head) {
+      list->head.next->Unlink();
+    }
   }
-  MethodCallbackWrapper* wrapper = static_cast<MethodCallbackWrapper*>(jsBlock->userData);
-  if (wrapper == nullptr || wrapper->isolateWrapper_.Isolate() != isolate ||
-      wrapper->callback_ == nullptr || wrapper->callback_->IsEmpty()) {
-    return Local<Value>();
-  }
-  return wrapper->callback_->Get(isolate);
+}
+
+bool Interop::IsLiveJSBlock(const JSBlock* block) {
+  return (__atomic_load_n(&block->flags, __ATOMIC_ACQUIRE) & kBlockDeallocating) == 0;
 }
 
 // libclosure's increment ignores the deallocating bit. The wrapper's mutex
@@ -126,6 +171,16 @@ bool Interop::TryRetainJSBlock(JSBlock* block) {
       return true;
     }
   }
+}
+
+const void* BlockWrapper::LiveBlock() {
+  // Its dispose helper clears block_ under the mutex before libclosure frees
+  // the block.
+  std::lock_guard<UnfairMutex> lock(blockMutex_);
+  if (block_ == nullptr || !Interop::IsLiveJSBlock(static_cast<Interop::JSBlock*>(block_))) {
+    return nullptr;
+  }
+  return block_;
 }
 
 void* BlockWrapper::RetainBlock() {
@@ -745,13 +800,17 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
     if (blockPtr == nullptr) {
       std::shared_ptr<Persistent<Value>> poCallback =
           std::make_shared<Persistent<Value>>(isolate, arg);
-      MethodCallbackWrapper* userData =
-          new MethodCallbackWrapper(isolate, poCallback, 1, argsCount, blockTypeEncoding);
+      JSBlockCallbackWrapper* userData =
+          new JSBlockCallbackWrapper(isolate, poCallback, 1, argsCount, blockTypeEncoding);
       blockPtr = Interop::CreateBlock(1, argsCount, blockTypeEncoding, ArgConverter::MethodCallback,
-                                      userData);
+                                      static_cast<MethodCallbackWrapper*>(userData));
 
       BlockWrapper* wrapper = new BlockWrapper((void*)blockPtr, blockTypeEncoding, false);
       reinterpret_cast<JSBlock*>((void*)blockPtr)->blockWrapper = wrapper;
+      userData->blockWrapper = wrapper;
+      if (JSBlockList* list = Caches::StateFor<JSBlockList>(isolate)) {
+        userData->InsertAfter(&list->head);
+      }
       tns::SetValue(isolate, arg.As<v8::Function>(), wrapper);
     }
 

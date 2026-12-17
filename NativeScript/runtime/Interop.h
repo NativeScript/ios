@@ -181,14 +181,17 @@ class Interop {
                          const TypeEncoding* typeEncoding, void* dest,
                          v8::Local<v8::Value> arg);
   static id ToObject(v8::Local<v8::Context> context, v8::Local<v8::Value> arg);
-  // The JS function `block` calls when CreateBlock built it for this isolate,
-  // held strongly until the block is disposed; empty for any other block and
-  // once disposal has started. `block` must be alive, and the caller must
-  // hold the isolate's Locker.
-  static v8::Local<v8::Value> JSBlockCallback(v8::Isolate* isolate,
-                                              const void* block);
-  // Whether CreateBlock built `block` (for any isolate). `block` must be alive.
-  static bool IsJSBlock(const void* block);
+  // Visits every block made for this isolate's JS functions whose disposal has
+  // not started, with the function it calls and holds strongly. The caller
+  // holds the isolate's Locker.
+  static void ForEachJSBlock(v8::Isolate* isolate, void* context,
+                             void (*visit)(void* context, const void* block,
+                                           v8::Local<v8::Value> callback));
+  // Empties the list ForEachJSBlock walks. Under the Locker, when no JS runs
+  // in the isolate any more and before its Caches goes away.
+  static void ForgetJSBlocks(v8::Isolate* isolate);
+  // What the `descriptor` field of every JS block, of any isolate, points to.
+  static const void* JSBlockDescriptorAddress();
   static v8::Local<v8::Value> GetPrimitiveReturnType(
       v8::Local<v8::Context> context, BinaryTypeEncodingType type,
       BaseCall* call);
@@ -305,6 +308,7 @@ class Interop {
   // Called with the wrapper's mutex held, before its dispose can clear and
   // free the cached block. Block_copy cannot reject a deallocating block.
   static bool TryRetainJSBlock(JSBlock* block);
+  static bool IsLiveJSBlock(const JSBlock* block);
 };
 
 }  // namespace tns

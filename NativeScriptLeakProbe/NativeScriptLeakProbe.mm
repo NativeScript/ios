@@ -8,8 +8,8 @@
 // code owns the object and that keeps the wrapper strong or resurrects it,
 // canary object -> state, adapter -> JS object). Any snapshot gets these,
 // DevTools' included. JS block -> callback edges come only with the native
-// walk below: the runtime keeps no list of its JS blocks, and never wraps one
-// made for the same isolate.
+// walk below: the runtime never wraps a block it made for the same isolate, so
+// only the walk shows what retains one.
 //
 // findLeakCycles() walks native memory for its own snapshot: it adds the
 // native objects reachable from those through owning references (strong
@@ -110,6 +110,14 @@ void ForEachStateHandle(Isolate* isolate, Visit&& visit) {
   });
 }
 
+template <typename Visit>
+void ForEachJSBlock(Isolate* isolate, Visit&& visit) {
+  host_->forEachJSBlock(isolate, &visit,
+                        [](void* context, const void* block, Local<Value> callback) {
+                          (*static_cast<std::remove_reference_t<Visit>*>(context))(block, callback);
+                        });
+}
+
 constexpr const char* kCountsNotification = "org.nativescript.wrapperLifetime.counts";
 constexpr const char* kCyclesNotification = "org.nativescript.wrapperLifetime.findLeakCycles";
 constexpr const char* kStrictCyclesNotification =
@@ -160,6 +168,8 @@ struct NativeEntry {
   Class cls = nil;
   size_t size = 0;
   bool block = false;
+  // Made for one of this isolate's JS functions.
+  bool jsBlock = false;
   // Wrapped by this isolate or holding JS state in it.
   bool seed = false;
   // Retained for this isolate's wrapper. That retain is released only under
@@ -507,6 +517,14 @@ uint32_t BlockFlags(uintptr_t block, size_t size) {
   uintptr_t word = 0;
   ReadWord(block + offsetof(BlockHeader, flags), size, &word);
   return static_cast<uint32_t>(word);
+}
+
+// Whether the runtime made the block for JS, in any isolate.
+bool IsJSBlock(uintptr_t block, size_t size) {
+  uintptr_t descriptor = 0;
+  return size >= sizeof(BlockHeader) &&
+         ReadWord(block + offsetof(BlockHeader, descriptor), size, &descriptor) &&
+         descriptor == reinterpret_cast<uintptr_t>(host_->jsBlockDescriptor);
 }
 
 // Copies memory that is not a heap block the probe sized, failing instead of
@@ -1012,7 +1030,7 @@ void Expand(ProbeRun* run, void* object, NativeEntry* entry) {
   if (entry->block) {
     // A JS block's fields past the header are runtime bookkeeping that points
     // back at the block; its one reference is the callback (a graph edge).
-    if (size <= sizeof(BlockHeader) || host_->isJSBlock(object)) {
+    if (size <= sizeof(BlockHeader) || IsJSBlock(p, size)) {
       return;
     }
     std::vector<Capture> captures;
@@ -1369,18 +1387,21 @@ void AddToGraph(Isolate* isolate, EmbedderGraph* graph, ProbeRun* run) {
   // States of objects being or already deallocated have no ns:state edge, but
   // their handles are the runtime's, not roots.
   ForEachStateHandle(isolate, [&](Local<Object> state) { modeled(state); });
+  std::unordered_map<const void*, Local<Value>> callbacks;
+  ForEachJSBlock(isolate, [&](const void* block, Local<Value> callback) {
+    callbacks.emplace(block, callback);
+  });
   for (auto& native : run->natives) {
     EmbedderGraph::Node* from = nodeFor(native.first, native.second.cls);
     for (const auto& edge : native.second.out) {
       graph->AddEdge(from, nodeFor(edge.to, edge.cls), edge.label.c_str());
     }
-    // A JS block's disposal takes the isolate's Locker, which the snapshot
-    // holds, so a block found alive stays readable until the snapshot ends.
     if (native.second.block && !native.second.changed) {
-      Local<Value> callback = host_->jsBlockCallback(isolate, native.first);
-      if (!callback.IsEmpty()) {
-        graph->AddEdge(from, graph->V8Node(callback), "ns:block-callback");
-        modeled(callback);
+      auto found = callbacks.find(native.first);
+      if (found != callbacks.end()) {
+        native.second.jsBlock = true;
+        graph->AddEdge(from, graph->V8Node(found->second), "ns:block-callback");
+        modeled(found->second);
       }
     }
   }
@@ -2015,8 +2036,7 @@ MaybeLocal<Object> FindLeakCycles(Isolate* isolate, Local<Context> context, bool
       set(entry, "out", string(out));
       set(entry, "root", v8::Boolean::New(isolate, run.Root(native.second)));
       set(entry, "jsBlock",
-          v8::Boolean::New(isolate, native.second.block && !native.second.changed &&
-                                        !host_->jsBlockCallback(isolate, native.first).IsEmpty()));
+          v8::Boolean::New(isolate, native.second.jsBlock && !native.second.changed));
       set(entry, "reached", v8::Boolean::New(isolate, node != nullptr && marked.count(node) > 0));
       std::string reachedFrom;
       for (const HeapGraphNode* at = node;
