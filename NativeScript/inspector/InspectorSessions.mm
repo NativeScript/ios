@@ -1,7 +1,15 @@
 #include "InspectorSessions.h"
 
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <set>
+#include <string>
+
 #include "Caches.h"
+#include "runtime/Runtime.h"
 #include "src/debug/debug-interface.h"
+#include "third_party/json.hpp"
 #include "utils.h"
 
 using namespace v8;
@@ -19,6 +27,61 @@ struct SessionsSlot {
 };
 
 constexpr const char* kDisableDebugger = "{\"id\":0,\"method\":\"Debugger.disable\"}";
+
+// Of the commands tracked here, those js_protocol.pdl gives no parameters. V8
+// never reads their params, so it runs them even with array params.
+bool TakesNoParams(const nlohmann::json& method) {
+  return method == "Runtime.enable" || method == "Runtime.disable" ||
+         method == "Debugger.disable" || method == "Debugger.pause" || method == "Debugger.stepOut";
+}
+
+// The envelope crdtp's Dispatchable accepts. An id is any number with an
+// int32 value, so 5.0 counts.
+bool IsDispatchedEnvelope(const nlohmann::json& m) {
+  if (!m.is_object()) {
+    return false;
+  }
+  auto method = m.find("method");
+  bool paramsMayBeArray = method != m.end() && TakesNoParams(*method);
+  for (const auto& item : m.items()) {
+    const std::string& key = item.key();
+    const nlohmann::json& value = item.value();
+    bool valid = key == "id" || (key == "method" && value.is_string()) ||
+                 (key == "params" && (value.is_object() || value.is_null() ||
+                                      (value.is_array() && paramsMayBeArray))) ||
+                 (key == "sessionId" && value.is_string());
+    if (!valid) {
+      return false;
+    }
+  }
+  auto id = m.find("id");
+  if (id == m.end() || !id->is_number()) {
+    return false;
+  }
+  double value = id->get<double>();
+  return value >= std::numeric_limits<int32_t>::min() &&
+         value <= std::numeric_limits<int32_t>::max() && static_cast<int32_t>(value) == value;
+}
+
+// crdtp rejects an envelope that repeats a key, where nlohmann keeps the last.
+nlohmann::json ParseEnvelope(const std::string& message) {
+  std::set<std::string> keys;
+  bool repeated = false;
+  nlohmann::json parsed = nlohmann::json::parse(
+      message,
+      [&](int depth, nlohmann::json::parse_event_t event, nlohmann::json& value) {
+        if (depth == 1 && event == nlohmann::json::parse_event_t::key) {
+          repeated |= !keys.insert(value.get<std::string>()).second;
+        }
+        return true;
+      },
+      false);
+  return repeated ? nlohmann::json(nlohmann::json::value_t::discarded) : parsed;
+}
+
+bool IsDispatched(const std::string& message) {
+  return IsDispatchedEnvelope(ParseEnvelope(message));
+}
 }  // namespace
 
 class InspectorSessions::Channel final : public V8Inspector::Channel {
@@ -104,25 +167,66 @@ void InspectorSessions::FinishStep() {
 }
 
 void InspectorSessions::TrackPause(uint64_t connectionId, Session* session,
-                                   const std::string& method) {
-  if (method == "Debugger.enable") {
-    session->debuggerEnabled = true;
+                                   const std::string& method, const std::string& message) {
+  // Parsed only for the commands tracked here, which are rare.
+  std::optional<nlohmann::json> parsed;
+  auto accepted = [&]() -> const nlohmann::json* {
+    if (!parsed) {
+      parsed = ParseEnvelope(message);
+    }
+    return IsDispatchedEnvelope(*parsed) ? &*parsed : nullptr;
+  };
+  auto boolParam = [](const nlohmann::json& m, const char* name) -> std::optional<bool> {
+    auto params = m.find("params");
+    if (params == m.end() || !params->is_object()) {
+      return std::nullopt;
+    }
+    auto value = params->find(name);
+    if (value == params->end() || !value->is_boolean()) {
+      return std::nullopt;
+    }
+    return value->get<bool>();
+  };
+
+  if (method == "Runtime.enable") {
+    if (accepted()) {
+      session->runtimeEnabled = true;
+    }
+  } else if (method == "Debugger.enable") {
+    if (accepted()) {
+      session->debuggerEnabled = true;
+    }
   } else if (method == "Debugger.disable") {
-    session->debuggerEnabled = false;
-    session->pausePending = false;
-  } else if (method == "Debugger.setSkipAllPauses" || method == "Debugger.setBreakpointsActive") {
-    // Either can cancel the pause.
-    session->pausePending = false;
+    if (accepted()) {
+      session->debuggerEnabled = false;
+      session->pausePending = false;
+    }
+  } else if (method == "Debugger.setSkipAllPauses") {
+    const nlohmann::json* m = accepted();
+    if (m != nullptr && boolParam(*m, "skip") == true) {
+      session->pausePending = false;
+    }
+  } else if (method == "Debugger.setBreakpointsActive") {
+    const nlohmann::json* m = accepted();
+    if (m != nullptr && boolParam(*m, "active") == false) {
+      session->pausePending = false;
+    }
   } else if (method == "Debugger.pause") {
-    session->pausePending = session->debuggerEnabled && !paused_;
-  } else if (paused_ && (method == "Debugger.stepInto" || method == "Debugger.stepOver" ||
-                         method == "Debugger.stepOut")) {
+    if (accepted()) {
+      session->pausePending = session->debuggerEnabled && !paused_;
+    }
+  } else if (paused_ &&
+             (method == "Debugger.stepInto" || method == "Debugger.stepOver" ||
+              method == "Debugger.stepOut") &&
+             accepted()) {
     stepping_ = true;
     // Like V8, whose step over or into a return pauses in the next function
     // called.
     stepper_ = method == "Debugger.stepOut" ? 0 : connectionId;
-  } else if (paused_ && (method == "Debugger.resume" || method == "Debugger.continueToLocation" ||
-                         method == "Debugger.restartFrame")) {
+  } else if (paused_ &&
+             (method == "Debugger.resume" || method == "Debugger.continueToLocation" ||
+              method == "Debugger.restartFrame") &&
+             accepted()) {
     // The pause goes on after a step only if V8 rejected it.
     stepping_ = false;
     stepper_ = 0;
@@ -153,8 +257,12 @@ void InspectorSessions::Dispatch(uint64_t connectionId, const std::string& metho
 
   Session* session = it->second.get();
   // Before the dispatch, which can pause.
-  this->TrackPause(connectionId, session, method);
+  this->TrackPause(connectionId, session, method, message);
   this->DispatchTo(session, message);
+  if (method == "Runtime.disable" && session->runtimeEnabled && IsDispatched(message)) {
+    session->runtimeEnabled = false;
+    this->RestoreStackCaptureIfUnused();
+  }
   if (session->closing && session->dispatchDepth == 0 && !paused_) {
     this->Destroy(connectionId);
   }
@@ -243,6 +351,18 @@ void InspectorSessions::Destroy(uint64_t connectionId) {
   // The session uses its channel until its destructor returns.
   node.mapped()->session.reset();
   node.mapped()->channel.reset();
+  if (node.mapped()->runtimeEnabled) {
+    this->RestoreStackCaptureIfUnused();
+  }
+}
+
+void InspectorSessions::RestoreStackCaptureIfUnused() {
+  for (const auto& entry : sessions_) {
+    if (entry.second->runtimeEnabled) {
+      return;
+    }
+  }
+  tns::Runtime::CaptureUncaughtExceptionStackTraces(isolate_);
 }
 
 }  // namespace v8_inspector

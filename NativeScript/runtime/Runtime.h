@@ -98,6 +98,10 @@ class Runtime {
 
   static Runtime* GetRuntime(v8::Isolate* isolate);
 
+  // Stack traces for uncaught exceptions, which error reports need. The
+  // inspector turns them off once no session has the Runtime domain enabled.
+  static void CaptureUncaughtExceptionStackTraces(v8::Isolate* isolate);
+
   // The Node-API environment for this runtime's context. Null before Init
   // creates it and after ~Runtime destroys it.
   inline napi_env GetNapiEnv() { return napiEnv_; }

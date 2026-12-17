@@ -4,6 +4,7 @@
 #include <sys/socket.h>
 
 #include <atomic>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 
@@ -19,7 +20,10 @@ std::atomic<uint64_t> gLastConnectionId{0};
 // grow without bound. Size alone does not tell: V8 produces a heap snapshot
 // much faster than a slow link takes it.
 constexpr size_t kMaxPendingWriteBytes = 256 * 1024 * 1024;
-constexpr uint64_t kWriteStallNs = 30 * NSEC_PER_SEC;
+uint64_t WriteStallNs() {
+  static const uint64_t ns = InspectorTimeoutNs("NS_INSPECTOR_WRITE_STALL_MS", 30000);
+  return ns;
+}
 
 // How often a write in progress reports back, so that one large message on a
 // slow link still counts as progress.
@@ -100,12 +104,12 @@ void WatchForStall(std::shared_ptr<Connection> connection, uint64_t delayNs) {
       progress = connection->lastWriteProgressNs;
     }
     uint64_t stalled = now > progress ? now - progress : 0;
-    if (stalled >= kWriteStallNs) {
+    if (stalled >= WriteStallNs()) {
       NSLog(@"InspectorServer: closing a client that stopped reading");
       CloseConnection(connection);
       return;
     }
-    WatchForStall(connection, kWriteStallNs - stalled);
+    WatchForStall(connection, WriteStallNs() - stalled);
   });
 }
 
@@ -293,6 +297,19 @@ in_port_t InspectorServer::Init(
   }
 
   return listenPort;
+}
+
+uint64_t InspectorTimeoutNs(const char* name, uint64_t defaultMs) {
+#ifdef DEBUG
+  if (const char* value = getenv(name)) {
+    char* end = nullptr;
+    unsigned long long ms = strtoull(value, &end, 10);
+    if (end != value && *end == '\0') {
+      return ms * NSEC_PER_MSEC;
+    }
+  }
+#endif
+  return defaultMs * NSEC_PER_MSEC;
 }
 
 }  // namespace v8_inspector
