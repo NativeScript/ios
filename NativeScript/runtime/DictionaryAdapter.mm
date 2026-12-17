@@ -1,5 +1,6 @@
 #include "DictionaryAdapter.h"
 #import <Foundation/NSString.h>
+#include "AdapterRetainCount.h"
 #include "ArgConverter.h"
 #include "Caches.h"
 #include "DataWrapper.h"
@@ -87,6 +88,7 @@ static NSArray* ReadKeys(Isolate* isolate, Local<Context> context, Local<Object>
 }
 
 @implementation DictionaryAdapter {
+  AdapterRetainCount retainCount_;
   IsolateWrapper* wrapper_;
   std::shared_ptr<Persistent<Value>> object_;
   // The wrapper this adapter attached to the JS object, or nullptr when the
@@ -100,6 +102,8 @@ static NSArray* ReadKeys(Isolate* isolate, Local<Context> context, Local<Object>
   Persistent<Value>* claimTarget_;
 }
 
+TNS_IMPLEMENT_RETAIN_COUNT(retainCount_)
+
 - (instancetype)initWithJSObject:(Local<Object>)jsObject isolate:(Isolate*)isolate {
   if (self) {
     self->wrapper_ = new IsolateWrapper(isolate);
@@ -110,7 +114,7 @@ static NSArray* ReadKeys(Isolate* isolate, Local<Context> context, Local<Object>
     // and never writes or clears it; it still reads the object through object_.
     if (tns::GetValue(isolate, jsObject) == nullptr) {
       self->dataWrapper_ = new ObjCDataWrapper(self);
-      self->dataWrapper_->MarkAdapterClaim();
+      self->dataWrapper_->MarkAdapterClaim(&self->retainCount_);
       tns::SetValue(isolate, jsObject, self->dataWrapper_);
       if (jsObject->IsProxy()) {
         Local<Value> target = tns::UnwrapProxy(jsObject);
