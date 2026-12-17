@@ -102,8 +102,9 @@ using namespace v8;
 }
 
 - (void)dealloc {
-  // Reached from a thread inside another isolate, the teardown below runs on
-  // this adapter's own isolate instead; the object stays allocated until then.
+  // Reached from a thread that may not wait for this adapter's isolate, the
+  // teardown below runs on that isolate's thread instead; the object stays
+  // allocated until then.
   if (wrapper_->HandOffTeardown([self]() { [self dealloc]; })) {
     return;
   }

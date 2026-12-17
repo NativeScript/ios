@@ -49,11 +49,26 @@ struct HandedOffTeardown {
   std::function<void()> teardown_;
 };
 
+// Set by the native queue around a teardown it runs: the teardown calls
+// HandOffTeardown again, which must then let it run inline.
+thread_local bool runHandedOffTeardownInline = false;
+
 }  // namespace
 
 bool IsolateWrapper::HandOffTeardown(std::function<void()> teardown) const {
-  v8::Isolate* current = v8::Isolate::TryGetCurrent();
-  if (current == nullptr || current == isolate_) {
+  if (runHandedOffTeardownInline) {
+    runHandedOffTeardownInline = false;
+    return false;
+  }
+  if (v8::Isolate::TryGetCurrent() == isolate_) {
+    return false;
+  }
+  // Only this thread's own runtime is read: a foreign isolate's runtime can be
+  // freed while its isolate is pinned. A matching address that names a later
+  // isolate is harmless, as the teardown's pin is then refused.
+  Runtime* runtime = Runtime::GetCurrentRuntime();
+  if (runtime != nullptr && runtime->GetIsolate() == isolate_ &&
+      runtime->IsOnRuntimeThread()) {
     return false;
   }
   // Keeps the isolate from being disposed while it is examined here.
@@ -72,7 +87,9 @@ bool IsolateWrapper::HandOffTeardown(std::function<void()> teardown) const {
         new std::shared_ptr<HandedOffTeardown>(pending), [](void* context) {
           std::unique_ptr<std::shared_ptr<HandedOffTeardown>> entry(
               static_cast<std::shared_ptr<HandedOffTeardown>*>(context));
+          runHandedOffTeardownInline = true;
           (*entry)->Run();
+          runHandedOffTeardownInline = false;
         });
   }
   // The loop may already have run the teardown, which frees this wrapper.
