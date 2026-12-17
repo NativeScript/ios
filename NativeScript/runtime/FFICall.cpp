@@ -12,6 +12,7 @@ ffi_type* FFICall::GetArgumentType(const TypeEncoding* typeEncoding, bool isStru
         }
         case BinaryTypeEncodingType::IdEncoding:
         case BinaryTypeEncodingType::InterfaceDeclarationReference:
+        case BinaryTypeEncodingType::InterfaceIndexReference:
         case BinaryTypeEncodingType::InstanceTypeEncoding:
         case BinaryTypeEncodingType::SelectorEncoding:
         case BinaryTypeEncodingType::BlockEncoding:
@@ -292,9 +293,10 @@ const StructInfo& FFICall::GetStructInfo(size_t fieldsCount,
 }
 
 ParametrizedCall* ParametrizedCall::Get(const TypeEncoding* typeEncoding, const int initialParameterIndex, const int argsCount) {
+  const CallKey key{typeEncoding, initialParameterIndex, argsCount};
   {
     SpinLock lock(callsCacheMutex_);
-    auto it = callsCache_.find(typeEncoding);
+    auto it = callsCache_.find(key);
     if (it != callsCache_.end()) {
       return it->second;
     }
@@ -323,10 +325,12 @@ ParametrizedCall* ParametrizedCall::Get(const TypeEncoding* typeEncoding, const 
     // for a spinlock section). On a lost race the first entry wins and the
     // loser's call/cif are abandoned.
     SpinLock lock(callsCacheMutex_);
-    return callsCache_.emplace(typeEncoding, call).first->second;
+    return callsCache_.emplace(key, call).first->second;
 }
 
-robin_hood::unordered_map<const TypeEncoding*, ParametrizedCall*> ParametrizedCall::callsCache_;
+robin_hood::unordered_map<ParametrizedCall::CallKey, ParametrizedCall*,
+                          ParametrizedCall::CallKeyHash>
+    ParametrizedCall::callsCache_;
 SpinMutex ParametrizedCall::callsCacheMutex_;
 robin_hood::unordered_map<std::string, std::unique_ptr<StructInfo>>
     FFICall::structInfosCache_;

@@ -8,6 +8,7 @@
 #include <llvm/Object/MachOUniversal.h>
 #include <llvm/Support/Path.h>
 #include <sstream>
+#include <unordered_map>
 
 uint8_t convertVersion(Meta::Version version)
 {
@@ -435,21 +436,36 @@ void binary::BinarySerializer::visit(::Meta::EnumMeta* meta)
     binary::JsCodeMeta binaryStruct;
     serializeBase(meta, binaryStruct);
 
-    // generate JsCode from enum names and values
-    std::ostringstream jsCodeStream;
-    jsCodeStream << "__tsEnum({";
-    bool isFirstField = true;
-    for (::Meta::EnumField& field : meta->swiftNameFields) {
-        jsCodeStream << (isFirstField ? "" : ",") << "\"" << field.name << "\":" << field.value;
-        isFirstField = false;
-    }
-    for (::Meta::EnumField& field : meta->fullNameFields) {
-        jsCodeStream << (isFirstField ? "" : ",") << "\"" << field.name << "\":" << field.value;
-        isFirstField = false;
-    }
-    jsCodeStream << "})";
+    // Names are interned, so the great majority cost nothing here: the same
+    // strings already back this enum's constants as standalone globals.
+    std::vector<std::pair<MetaFileOffset, int64_t>> entries;
+    // A stripped name can equal another member's full name. Like a repeated key
+    // in an object literal, it keeps its first position and takes the last
+    // value: the order decides which name a shared value maps back to.
+    std::unordered_map<std::string, size_t> positions;
+    auto addFields = [&](std::vector<::Meta::EnumField>& fields) {
+      for (::Meta::EnumField& field : fields) {
+        // Values that would not fit signed are already emitted signed by
+        // MetaFactory, so this round-trips the full range.
+        int64_t value = std::strtoll(field.value.c_str(), nullptr, 10);
+        auto [it, inserted] = positions.try_emplace(field.name, entries.size());
+        if (inserted) {
+          entries.emplace_back(this->heapWriter.push_string(field.name), value);
+        } else {
+          entries[it->second].second = value;
+        }
+      }
+    };
+    addFields(meta->swiftNameFields);
+    addFields(meta->fullNameFields);
 
-    binaryStruct._jsCode = this->heapWriter.push_string(jsCodeStream.str());
+    binaryStruct._flags |= BinaryFlags::JsCodeIsEnumTable;
+    binaryStruct._jsCode =
+        this->heapWriter.push_arrayCount((MetaArrayCount)entries.size());
+    for (std::pair<MetaFileOffset, int64_t>& entry : entries) {
+      this->heapWriter.push_pointer(entry.first);
+      this->heapWriter.push_long(entry.second);
+    }
     this->file->registerInGlobalTables(*meta, binaryStruct.save(this->heapWriter));
 }
 

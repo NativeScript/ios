@@ -588,16 +588,40 @@ Local<Value> MetadataBuilder::ResolveMetaValue(Local<Context> context, const Met
     }
 
     const JsCodeMeta* jsCodeMeta = static_cast<const JsCodeMeta*>(meta);
-    std::string jsCode = jsCodeMeta->jsCode();
-    Local<Script> script;
-    if (!Script::Compile(context, tns::ToV8String(isolate, jsCode)).ToLocal(&script)) {
-      tns::Assert(false, isolate);
-    }
-    tns::Assert(!script.IsEmpty(), isolate);
-
     Local<Value> result;
-    if (!script->Run(context).ToLocal(&result)) {
-      tns::Assert(false, isolate);
+    if (jsCodeMeta->isEnumTable()) {
+      // Same object __tsEnum builds (runtime/js/inline-functions.js); keep them
+      // in step. Stored order matters: the last of several names sharing a value
+      // gets the reverse entry. Members are defined, not Set, so the object
+      // stays in fast mode and Object.prototype setters never run.
+      Local<Object> enumObject = Object::New(isolate);
+      const Array<EnumField>* fields = jsCodeMeta->enumFields();
+      for (int i = 0; i < fields->count; i++) {
+        const EnumField& field = (*fields)[i];
+        Local<v8::String> name = tns::ToV8String(isolate, field.name.valuePtr());
+        Local<Value> value = Number::New(isolate, static_cast<double>(field.value));
+        Local<v8::String> valueKey;
+        if (!value->ToString(context).ToLocal(&valueKey) ||
+            !enumObject->CreateDataProperty(context, name, value).FromMaybe(false) ||
+            !enumObject->CreateDataProperty(context, valueKey, name).FromMaybe(false)) {
+          tns::Assert(false, isolate);
+        }
+      }
+      if (!enumObject->SetIntegrityLevel(context, IntegrityLevel::kFrozen).FromMaybe(false)) {
+        tns::Assert(false, isolate);
+      }
+      result = enumObject;
+    } else {
+      std::string jsCode = jsCodeMeta->jsCode();
+      Local<Script> script;
+      if (!Script::Compile(context, tns::ToV8String(isolate, jsCode)).ToLocal(&script)) {
+        tns::Assert(false, isolate);
+      }
+      tns::Assert(!script.IsEmpty(), isolate);
+
+      if (!script->Run(context).ToLocal(&result)) {
+        tns::Assert(false, isolate);
+      }
     }
     if (state != nullptr) {
       state->values.emplace(meta, std::make_unique<Persistent<Value>>(isolate, result));

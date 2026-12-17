@@ -204,7 +204,9 @@ ios-spm exposes two iOS products:
 - **`NativeScriptSDK`** — additionally links `NativeScriptDefaultMetadata`, a separate
   framework carrying a default snapshot of iOS SDK metadata, for apps that embed NativeScript
   without generating metadata of their own. Built by `./build_default_metadata.sh` (iOS
-  family only; there is no visionOS build).
+  family only; there is no visionOS build). The snapshot is checked in: run
+  `./generate_default_metadata.sh` and commit the result whenever the metadata format changes,
+  since the runtime reads only the current format.
 
 At startup the runtime uses `Config.MetadataPtr` if set, otherwise a `__DATA,__TNSMetadata`
 section linked into the host executable, otherwise `NativeScriptDefaultMetadata.framework` if
