@@ -3,8 +3,12 @@
 #include <MobileCoreServices/MobileCoreServices.h>
 #include <codecvt>
 #include <locale>
+#include <tuple>
 #include "Helpers.h"
 #include "JsV8InspectorClient.h"
+#include "ns/JsError.h"
+#include "ns/loader/CommonJs.h"
+#include "ns/loader/LoaderState.h"
 
 using namespace v8;
 
@@ -97,4 +101,25 @@ Local<v8::Function> v8_inspector::GetDebuggerFunctionFromObject(Local<Context> c
   }
 
   return Local<v8::Function>();
+}
+
+void v8_inspector::InstallConsoleRequire(Local<Context> context, Local<Object> commandLineAPI) {
+  namespace loader = nativescript::common::loader;
+  Isolate* isolate = Isolate::GetCurrent();
+  const std::shared_ptr<const nativescript::common::LoaderConfig> config =
+      loader::CaptureLoaderConfig(isolate);
+  if (config == nullptr || loader::IsClosing(isolate)) {
+    return;
+  }
+  HandleScope scope(isolate);
+  TryCatch tc(isolate);
+  try {
+    Local<v8::Function> require = loader::RequireFunctionFor(
+        context, config->appRoot,
+        loader::ModuleEvaluationOptions::Require(loader::ModuleEvaluationPolicy::kSyncStrict));
+    std::ignore =
+        commandLineAPI->CreateDataProperty(context, tns::ToV8String(isolate, "require"), require);
+  } catch (const nativescript::common::JsError&) {
+  } catch (const nativescript::common::Terminated&) {
+  }
 }

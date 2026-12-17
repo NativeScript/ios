@@ -78,6 +78,9 @@ class WorkerInspectorClient final : public V8InspectorClient {
 
   v8::Local<v8::Context> ensureDefaultContextInGroup(
       int contextGroupId) override;
+  void installAdditionalCommandLineAPI(
+      v8::Local<v8::Context> context,
+      v8::Local<v8::Object> commandLineAPI) override;
 
   int workerId_;
   std::string sessionId_;

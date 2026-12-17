@@ -285,9 +285,12 @@ class JsV8InspectorClient : V8InspectorClient {
   void SendAttachedToTarget(uint64_t connectionId,
                             WorkerInspectorClient* client);
 
-  // Override of V8InspectorClient
+  // Overrides of V8InspectorClient
   v8::Local<v8::Context> ensureDefaultContextInGroup(
       int contextGroupId) override;
+  void installAdditionalCommandLineAPI(
+      v8::Local<v8::Context> context,
+      v8::Local<v8::Object> commandLineAPI) override;
 
   void enableInspector(int argc, char** argv);
   void StartDebuggerWait();
