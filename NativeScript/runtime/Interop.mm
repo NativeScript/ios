@@ -92,9 +92,10 @@ bool Interop::IsJSBlock(const void* block) {
 
 Local<Value> Interop::JSBlockCallback(Isolate* isolate, const void* block) {
   const JSBlock* jsBlock = static_cast<const JSBlock*>(block);
-  // Dispose frees the callback wrapper after it releases the Locker, so only
-  // a block not yet disposing is read; one that starts disposing now waits
-  // for the caller's Locker before it touches the wrapper.
+  // The caller's Locker keeps the callback wrapper, which a dispose frees only
+  // once it has held that Locker, but not the block: a dispose on a thread
+  // that may not wait for the Locker returns at once, and libclosure then
+  // frees the block. A block already disposing is not read.
   if (!IsJSBlock(block) ||
       (__atomic_load_n(&jsBlock->flags, __ATOMIC_ACQUIRE) & kBlockDeallocating) != 0) {
     return Local<Value>();

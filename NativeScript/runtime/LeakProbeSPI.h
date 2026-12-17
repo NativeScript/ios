@@ -92,7 +92,8 @@ struct Host {
   // Whether the runtime made `block` (alive) for JS.
   bool (*isJSBlock)(const void* block);
   // The JS function a JS block made for this isolate calls; empty for other
-  // blocks and once the block is disposing. The caller holds the Locker.
+  // blocks and once the block is disposing. The caller holds the Locker and
+  // keeps `block` allocated: the Locker alone does not.
   v8::Local<v8::Value> (*jsBlockCallback)(v8::Isolate* isolate,
                                           const void* block);
   // The closest class of `cls` that JS did not create.
