@@ -140,6 +140,17 @@ static bool ReadCount(Isolate* isolate, Local<Context> context, Local<Object> ob
   return result;
 }
 
+// NSArray's implementation raises once -count reads less than the range it
+// was handed, which native walks such as -description and fast enumeration
+// compute from an earlier -count: JS may shrink the array, or the isolate may
+// be torn down, in between. Indexes past the end read as nil instead, as
+// -objectAtIndex: reads them.
+- (void)getObjects:(id __unsafe_unretained[])objects range:(NSRange)range {
+  for (NSUInteger i = 0; i < range.length; i++) {
+    objects[i] = [self objectAtIndex:range.location + i];
+  }
+}
+
 - (void)dealloc {
   if (!tns::TearDownAdapter(self, wrapper_, dataWrapper_, object_.get(), {object_.get()})) {
     return;

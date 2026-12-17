@@ -103,8 +103,11 @@
 // last references to it, so its final release lands on a background thread
 // once they end.
 + (void)query:(id)collection fromThreads:(int)threads forMilliseconds:(int)ms;
-// How many collections passed to query:fromThreads:forMilliseconds: are still
-// held.
+// Like query:fromThreads:forMilliseconds:, but walks `collection` with fast
+// enumeration, which reads every element against a -count read earlier.
++ (void)walk:(id)collection fromThreads:(int)threads forMilliseconds:(int)ms;
+// How many collections passed to query:fromThreads:forMilliseconds: or
+// walk:fromThreads:forMilliseconds: are still held.
 + (int)queriesInFlight;
 
 - (void (^)())getBlock;

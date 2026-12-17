@@ -49,6 +49,12 @@ describe("Collection adapters read from native threads", function () {
         terminateWhileQueried("dictionary", 0, done);
     });
 
+    // Fast enumeration reads each batch against a -count read before it, so
+    // the isolate goes away between the two.
+    it("survive the teardown of the worker that made an array adapter native code walks", function (done) {
+        terminateWhileQueried("walked array", 0, done);
+    });
+
     it("enumerate a Map's dictionary adapter off its isolate's thread", function (done) {
         TNSTestNativeCallbacks.queryFromThreadsForMilliseconds(new Map([["a", 1], ["b", 2]]), 2, 50);
         (function poll() {

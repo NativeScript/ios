@@ -415,7 +415,7 @@
 
 static atomic_int queriesInFlight;
 
-+ (void)query:(id)collection fromThreads:(int)threads forMilliseconds:(int)ms {
+static void QueryFromThreads(id collection, int threads, int ms, void (^read)(id)) {
   uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)ms * NSEC_PER_MSEC;
   __block id held = collection;
   dispatch_group_t group = dispatch_group_create();
@@ -425,18 +425,7 @@ static atomic_int queriesInFlight;
       id queried = held;
       while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline) {
         @autoreleasepool {
-          if ([queried isKindOfClass:[NSArray class]]) {
-            NSArray* array = queried;
-            if (array.count > 0) {
-              UNUSED([array objectAtIndex:0]);
-            }
-          } else if ([queried isKindOfClass:[NSDictionary class]]) {
-            NSDictionary* dictionary = queried;
-            UNUSED(dictionary.count);
-            for (id key in dictionary) {
-              UNUSED([dictionary objectForKey:key]);
-            }
-          }
+          read(queried);
         }
       }
     });
@@ -444,6 +433,31 @@ static atomic_int queriesInFlight;
   dispatch_group_notify(group, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
     held = nil;
     atomic_fetch_sub(&queriesInFlight, 1);
+  });
+}
+
++ (void)query:(id)collection fromThreads:(int)threads forMilliseconds:(int)ms {
+  QueryFromThreads(collection, threads, ms, ^(id queried) {
+    if ([queried isKindOfClass:[NSArray class]]) {
+      NSArray* array = queried;
+      if (array.count > 0) {
+        UNUSED([array objectAtIndex:0]);
+      }
+    } else if ([queried isKindOfClass:[NSDictionary class]]) {
+      NSDictionary* dictionary = queried;
+      UNUSED(dictionary.count);
+      for (id key in dictionary) {
+        UNUSED([dictionary objectForKey:key]);
+      }
+    }
+  });
+}
+
++ (void)walk:(id)collection fromThreads:(int)threads forMilliseconds:(int)ms {
+  QueryFromThreads(collection, threads, ms, ^(id queried) {
+    for (id element in queried) {
+      UNUSED(element);
+    }
   });
 }
 
