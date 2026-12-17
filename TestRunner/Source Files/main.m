@@ -25,6 +25,10 @@ int main(int argc, char *argv[]) {
         config.Arguments = argv;
 
         nativescript = [[NativeScript alloc] initWithConfig:config];
+        // Checked by RunScriptStringTests.js. Has to run from here: a call made from a spec
+        // already has a V8 context entered.
+        [nativescript runScriptString:@"globalThis.__runScriptStringResult = [1, 2, 3].map(x => x * 2).join();"
+                              runLoop:NO];
         [nativescript runMainApplication];
 
         return 0;

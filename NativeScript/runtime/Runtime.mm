@@ -590,6 +590,7 @@ void Runtime::RunScript(const std::string script) {
   v8::Locker locker(isolate);
   Isolate::Scope isolate_scope(isolate);
   HandleScope handle_scope(isolate);
+  Context::Scope context_scope(Caches::Get(isolate)->GetContext());
   this->moduleInternal_->RunScript(isolate, script);
 }
 
