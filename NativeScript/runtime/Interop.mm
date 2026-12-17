@@ -329,7 +329,12 @@ void Interop::SetFFIParams(Local<Context> context, const TypeEncoding* typeEncod
     enc = enc->next();
     Local<Value> arg = args[i - initialParameterIndex];
     void* argBuffer = call->ArgumentBuffer(i);
-    Interop::WriteValue(context, enc, argBuffer, arg);
+    bool retained = false;
+    Interop::WriteValue(context, enc, argBuffer, arg,
+                        FFICall::CanReleaseArgument(i) ? &retained : nullptr);
+    if (retained) {
+      call->ReleaseArgumentWhenDone(i);
+    }
   }
 }
 
@@ -458,7 +463,7 @@ void Interop::WriteTypeValue(Local<Context> context, BaseDataWrapper* typeWrappe
 }
 
 void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncoding, void* dest,
-                         Local<Value> arg) {
+                         Local<Value> arg, bool* retained) {
   Isolate* isolate = v8::Isolate::GetCurrent();
   // Classification and native-wrapper lookups use the Proxy target, whose type
   // and internal fields a Proxy hides; JS-backed reads go through `source`.
@@ -868,7 +873,7 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
   } else if (argHelper.isObject()) {
     Local<Object> obj = arg.As<Object>();
     id objcData = nil;
-    BaseDataWrapper* wrapper = tns::GetValueForMarshalling(isolate, obj, &objcData);
+    BaseDataWrapper* wrapper = tns::GetValueForMarshalling(isolate, obj, &objcData, retained);
 
     if (wrapper != nullptr) {
       if (wrapper->Type() == WrapperType::Enum) {

@@ -750,6 +750,54 @@ describe("GC finalizer callbacks", function () {
         holder.removeAllObjects();
     });
 
+    // A JS object passed to native code again gets the adapter native code
+    // still holds, which must outlive the call whoever else lets go of it.
+    describe("an adapter passed to native code again", function () {
+        function hold(count) {
+            var held = [];
+            for (var i = 0; i < count; i++) {
+                var value = { index: i };
+                var holder = NSMutableArray.alloc().init();
+                holder.addObject(value);
+                held.push({ value: value, holder: holder });
+            }
+            return held;
+        }
+
+        it("outlives the call that drops the last other reference", function (done) {
+            var held = hold(20);
+            // The references marshalling autoreleased are gone by the next turn.
+            setTimeout(function () {
+                held.forEach(function (entry) {
+                    expect(TNSTestNativeCallbacks.emptyHolderThenReturn(entry.holder, entry.value))
+                        .toBe(entry.value);
+                    expect(entry.holder.count).toBe(0);
+                });
+                done();
+            });
+        });
+
+        it("survives a race with its last release on another thread", function (done) {
+            var held = hold(500);
+            setTimeout(function () {
+                held.forEach(function (entry, i) {
+                    TNSTestNativeCallbacks.emptyHolderInBackground(entry.holder);
+                    for (var k = 0; k < 20; k++) {
+                        if (TNSTestNativeCallbacks.dictionaryValueForKeyKey(entry.value, "index") !== i) {
+                            fail("read another value for object " + i);
+                        }
+                    }
+                });
+                __collect();
+                held.forEach(function (entry, i) {
+                    entry.holder.addObject(entry.value);
+                    expect(entry.holder.lastObject).toBe(entry.value);
+                });
+                done();
+            });
+        });
+    });
+
     describe("cross-isolate finalizer release", function () {
         var worker, timer, observer, originalTimeout;
         beforeEach(function () {

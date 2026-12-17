@@ -16,6 +16,10 @@
 #include "UnfairLock.h"
 #include "libffi.h"
 
+// Part of the ARC runtime ABI (clang's AutomaticReferenceCounting
+// specification), which no SDK header declares.
+extern "C" id objc_loadWeakRetained(id* location);
+
 namespace v8_inspector {
 class WorkerInspectorClient;
 }
@@ -413,6 +417,8 @@ class ObjCDataWrapper : public BaseDataWrapper {
   // adapter until the autorelease pool drains, or returns nil once its last
   // release has started, including while -dealloc waits for another isolate.
   id Data() { return adapterClaim_ ? objc_loadWeak(&data_) : data_; }
+  // A claim's adapter with a reference the caller owns, or nil like Data().
+  id RetainClaimed() { return objc_loadWeakRetained(&data_); }
 
   // The adapter owns its claim, including after isolate teardown. Retirement
   // of the JS object must neither release the adapter nor free the claim.

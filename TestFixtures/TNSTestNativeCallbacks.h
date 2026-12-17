@@ -120,6 +120,10 @@
 // What -getObjects:andKeys:count: writes for `count` entries: each key followed
 // by its object, with NSNull for nil.
 + (NSArray*)entriesOf:(NSDictionary*)dictionary count:(int)count;
+// Empties `holder`, which may drop the last reference to `object` but the
+// caller's, then reads `object` and returns it.
++ (id)emptyHolder:(NSMutableArray*)holder thenReturn:(__unsafe_unretained NSDictionary*)object;
++ (void)emptyHolderInBackground:(NSMutableArray*)holder;
 // Every key `dictionary`'s key enumerator returns, calling `step` with each one
 // before asking for the next.
 + (NSArray*)keysOf:(NSDictionary*)dictionary step:(void (^)(NSString*))step;

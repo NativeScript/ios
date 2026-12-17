@@ -516,6 +516,18 @@ static void QueryFromThreads(id collection, int threads, int ms, void (^read)(id
   return result;
 }
 
++ (id)emptyHolder:(NSMutableArray*)holder thenReturn:(__unsafe_unretained NSDictionary*)object {
+  [holder removeAllObjects];
+  UNUSED([object count]);
+  return object;
+}
+
++ (void)emptyHolderInBackground:(NSMutableArray*)holder {
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    [holder removeAllObjects];
+  });
+}
+
 + (NSArray*)keysOf:(NSDictionary*)dictionary step:(void (^)(NSString*))step {
   NSMutableArray* keys = [NSMutableArray array];
   NSEnumerator* enumerator = [dictionary keyEnumerator];

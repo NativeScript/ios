@@ -314,8 +314,10 @@ BaseDataWrapper* GetValue(v8::Isolate* isolate, const v8::Local<v8::Value>& val)
 // adapter's last release has started is detached and reads as null, so the
 // value gets a fresh adapter that attaches its own claim. For an ObjC object
 // wrapper, `data` receives its object, so callers need not load a claim again.
+// With `retained`, an adapter is not autoreleased: it is set, and the caller
+// owns a reference to `data`, which also keeps the returned wrapper valid.
 BaseDataWrapper* GetValueForMarshalling(v8::Isolate* isolate, const v8::Local<v8::Value>& val,
-                                        id* data = nullptr);
+                                        id* data = nullptr, bool* retained = nullptr);
 
 class IsolateWrapper;
 // The isolate side of a collection adapter's -dealloc. False when the teardown

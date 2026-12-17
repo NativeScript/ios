@@ -93,6 +93,9 @@ class FFICall : public BaseCall {
   }
 
   ~FFICall() {
+    if (this->argumentsToRelease_ != 0) {
+      this->ReleaseArguments();
+    }
     if (this->useDynamicBuffer_) {
       free(this->buffer_);
     }
@@ -120,12 +123,23 @@ class FFICall : public BaseCall {
 
   inline void** ArgsArray() { return this->argsArray_; }
 
+  // Releases the object argument at `index` along with this call, which
+  // outlives the conversion of its result: that may be the argument itself.
+  inline void ReleaseArgumentWhenDone(unsigned index) {
+    this->argumentsToRelease_ |= uint64_t{1} << index;
+  }
+  static inline bool CanReleaseArgument(unsigned index) { return index < 64; }
+
  private:
+  void ReleaseArguments();
+
   static robin_hood::unordered_map<std::string, std::unique_ptr<StructInfo>>
       structInfosCache_;
   static SpinMutex structInfosCacheMutex_;
   void** argsArray_;
   bool useDynamicBuffer_;
+  // Bit i stands for argument i.
+  uint64_t argumentsToRelease_ = 0;
   uint8_t staticBuffer[512];
 };
 
