@@ -23,12 +23,11 @@ class ModuleInternal {
   // top-level await is still running, for the caller to settle on its loop;
   // empty otherwise. Throws JsError or Terminated when the entry fails.
   v8::MaybeLocal<v8::Promise> RunModule(v8::Isolate* isolate, std::string path);
-  void RunScript(v8::Isolate* isolate, std::string script);
-
- private:
-  v8::MaybeLocal<v8::Value> RunScriptString(v8::Isolate* isolate,
-                                            v8::Local<v8::Context> context,
-                                            const std::string script);
+  // Runs `script` as a function body whose `require` resolves from the app
+  // root, so its top-level declarations stay local to it. An error it leaves
+  // uncaught is reported; the result is the exception uncaughtErrorPolicy wants
+  // thrown to the native caller, once every V8 scope is closed, or nil.
+  id RunScript(v8::Isolate* isolate, const std::string& script);
 };
 
 }  // namespace tns

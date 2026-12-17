@@ -1,8 +1,11 @@
 #include "ModuleInternal.h"
 #include <string>
+#include <tuple>
+#include "ArgConverter.h"
 #include "Caches.h"
 #include "Helpers.h"
 #include "RuntimeConfig.h"
+#include "ns/JsError.h"
 #include "ns/loader/Boot.h"
 #include "ns/loader/CommonJs.h"
 #include "ns/loader/LoaderState.h"
@@ -62,34 +65,32 @@ MaybeLocal<Promise> ModuleInternal::RunModule(Isolate* isolate, std::string path
   return loader::RunCommonJsEntry(context, path);
 }
 
-MaybeLocal<Value> ModuleInternal::RunScriptString(Isolate* isolate, Local<Context> context,
-                                                  const std::string scriptString) {
-  ScriptCompiler::CompileOptions options = ScriptCompiler::kNoCompileOptions;
-  ScriptCompiler::Source source(tns::ToV8String(isolate, scriptString));
+id ModuleInternal::RunScript(Isolate* isolate, const std::string& script) {
+  Local<Context> context = Caches::Get(isolate)->GetContext();
+  // The host's call enters the isolate through a fresh Isolate::Scope, which
+  // has no current context.
+  Context::Scope context_scope(context);
+  DefineGlobalDirname(isolate, context);
   TryCatch tc(isolate);
-
-  // Handle script compilation safely
-  Local<Script> script;
-  if (!ScriptCompiler::Compile(context, &source, options).ToLocal(&script)) {
-    // Compilation failed - return empty MaybeLocal to indicate failure
-    return MaybeLocal<Value>();
+  try {
+    Local<Value> require = loader::RequireFunctionFor(
+        context, loader::LoaderConfigFor(isolate).appRoot,
+        loader::ModuleEvaluationOptions::Require(loader::ModuleEvaluationPolicy::kSyncStrict));
+    Local<v8::String> parameter = ToV8String(isolate, "require");
+    ScriptCompiler::Source source(ToV8String(isolate, script));
+    Local<v8::Function> function;
+    if (ScriptCompiler::CompileFunction(context, &source, 1, &parameter).ToLocal(&function)) {
+      std::ignore = function->Call(context, context->Global(), 1, &require);
+    }
+  } catch (const nativescript::common::JsError& ex) {
+    ex.ThrowToV8(isolate);
+  } catch (const nativescript::common::Terminated&) {
+    return nil;
   }
-
-  MaybeLocal<Value> result = script->Run(context);
-  return result;
-}
-
-void ModuleInternal::RunScript(Isolate* isolate, std::string script) {
-  std::shared_ptr<Caches> cache = Caches::Get(isolate);
-  Local<Context> context = cache->GetContext();
-  Local<Object> globalObject = context->Global();
-  Local<Value> requireObj;
-  bool success = globalObject->Get(context, ToV8String(isolate, "require")).ToLocal(&requireObj);
-  if (!success || !requireObj->IsFunction()) {
-    Log(@"Warning: Failed to get require function from global object in RunScript");
-    return;
+  if (tc.HasTerminated()) {
+    return nil;
   }
-  this->RunScriptString(isolate, context, script);
+  return ArgConverter::HandleBoundaryException(context, tc);
 }
 
 }  // namespace tns
