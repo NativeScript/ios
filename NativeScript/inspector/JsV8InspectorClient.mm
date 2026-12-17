@@ -1129,9 +1129,10 @@ void JsV8InspectorClient::DispatchPastJsDomains(uint64_t connectionId, const std
       auto returnString =
           GetReturnMessageFromDomainHandlerResult(result, json_message["id"]);
 
-      // Otherwise the handler answers later, and that answer settles it.
-      if (returnString.size() > 0) {
-        this->pendingJsReplies_.erase(handlerId);
+      // Otherwise the handler answers later, and that answer settles it. A
+      // handler that already answered through __inspectorSendEvent was
+      // settled and replied to there.
+      if (returnString.size() > 0 && this->pendingJsReplies_.erase(handlerId) != 0) {
         if (enabling) {
           this->SettleJsDomainEnable(context, domain, connectionId, generation, true);
         }
@@ -1139,18 +1140,23 @@ void JsV8InspectorClient::DispatchPastJsDomains(uint64_t connectionId, const std
       }
       return;
     }
-    this->pendingJsReplies_.erase(handlerId);
-    if (enabling) {
+    bool pending = this->pendingJsReplies_.erase(handlerId) != 0;
+    if (enabling && pending) {
       this->SettleJsDomainEnable(context, domain, connectionId, generation, false);
     }
     // A legacy disable that failed leaves the enable it forgot, unless the
-    // frontend sent another enable or disable while the handler ran.
-    if (forgotten && hasHandler && this->jsDomainRouter_.IsEmpty()) {
+    // frontend sent another enable or disable while the handler ran. The
+    // handler may have loaded ns:inspector, whose router then takes it.
+    if (forgotten && hasHandler) {
       auto commands = this->jsDomainLastCommands_.find(domain);
       if (commands != this->jsDomainLastCommands_.end()) {
         auto last = commands->second.find(connectionId);
         if (last != commands->second.end() && last->second == commandMark) {
-          this->rememberedEnables_[domain].insert(connectionId);
+          if (this->jsDomainRouter_.IsEmpty()) {
+            this->rememberedEnables_[domain].insert(connectionId);
+          } else if (sessions_->Has(connectionId)) {
+            this->NotifyJsDomainEnabled(context, connectionId, domain);
+          }
         }
       }
     }
@@ -1158,9 +1164,11 @@ void JsV8InspectorClient::DispatchPastJsDomains(uint64_t connectionId, const std
     // The handler owns the command, so V8, which does not know the domain,
     // must not answer it instead.
     if (thrownMessage.has_value()) {
-      json error = {{"id", json_message["id"]},
-                    {"error", {{"code", -32000}, {"message", *thrownMessage}}}};
-      this->SendRawToConnection(connectionId, error.dump());
+      if (pending) {
+        json error = {{"id", json_message["id"]},
+                      {"error", {{"code", -32000}, {"message", *thrownMessage}}}};
+        this->SendRawToConnection(connectionId, error.dump());
+      }
       return;
     }
   }
