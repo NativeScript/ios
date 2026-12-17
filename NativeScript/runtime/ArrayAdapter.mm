@@ -38,6 +38,29 @@ using namespace v8;
   return self;
 }
 
+// With the isolate locked and entered. False when JS threw; `pendingThrow`
+// then holds what the boundary reports, if anything.
+static bool ReadCount(IsolateWrapper* wrapper, Local<Object> object, NSUInteger* result,
+                      NSException* __strong* pendingThrow) {
+  Isolate* isolate = wrapper->Isolate();
+  if (object->IsArray()) {
+    *result = object.As<v8::Array>()->Length();
+    return true;
+  }
+  Local<Context> context = wrapper->GetCache()->GetContext();
+  Local<v8::Array> propertyNames;
+  TryCatch tc(isolate);
+  if (object->GetPropertyNames(context).ToLocal(&propertyNames)) {
+    *result = propertyNames->Length();
+    return true;
+  }
+  NSException* ex = ArgConverter::HandleBoundaryException(context, tc);
+  if (ex != nil) {
+    *pendingThrow = ex;
+  }
+  return false;
+}
+
 - (NSUInteger)count {
   auto isolate = wrapper_->Isolate();
   NSUInteger result = 0;
@@ -59,20 +82,8 @@ using namespace v8;
     HandleScope handle_scope(isolate);
 
     Local<Object> object = self->object_->Get(isolate).As<Object>();
-    if (object->IsArray()) {
-      result = object.As<v8::Array>()->Length();
-    } else {
-      Local<Context> context = wrapper_->GetCache()->GetContext();
-      Local<v8::Array> propertyNames;
-      TryCatch tc(isolate);
-      if (object->GetPropertyNames(context).ToLocal(&propertyNames)) {
-        result = propertyNames->Length();
-      } else {
-        NSException* ex = ArgConverter::HandleBoundaryException(context, tc);
-        if (ex != nil) {
-          pendingThrow = ex;
-        }
-      }
+    if (!ReadCount(wrapper_, object, &result, &pendingThrow)) {
+      result = 0;
     }
   }
   if (pendingThrow != nil) {
@@ -83,11 +94,6 @@ using namespace v8;
 
 - (id)objectAtIndex:(NSUInteger)index {
   auto isolate = wrapper_->Isolate();
-  if (!(index < [self count])) {
-    // Out of bounds: return the adapter default rather than aborting.
-    return nil;
-  }
-
   id result = nil;
   NSException* __strong pendingThrow = nil;
   {
@@ -103,22 +109,26 @@ using namespace v8;
     HandleScope handle_scope(isolate);
 
     Local<Object> object = self->object_->Get(isolate).As<Object>();
-    Local<Context> context = wrapper_->GetCache()->GetContext();
-    Local<Value> item;
-    TryCatch tc(isolate);
-    if (!object->Get(context, (uint)index).ToLocal(&item)) {
-      NSException* ex = ArgConverter::HandleBoundaryException(context, tc);
-      if (ex != nil) {
-        pendingThrow = ex;
-      }
-    } else if (!item->IsNullOrUndefined()) {
-      try {
-        result = Interop::ToObject(context, item);
-      } catch (NativeScriptException& ex) {
-        ex.ReThrowToV8(isolate);
-      }
-      if (tc.HasCaught()) {
-        pendingThrow = ArgConverter::HandleBoundaryException(context, tc);
+    NSUInteger count = 0;
+    // Out of bounds: return the adapter default rather than aborting.
+    if (ReadCount(wrapper_, object, &count, &pendingThrow) && index < count) {
+      Local<Context> context = wrapper_->GetCache()->GetContext();
+      Local<Value> item;
+      TryCatch tc(isolate);
+      if (!object->Get(context, (uint)index).ToLocal(&item)) {
+        NSException* ex = ArgConverter::HandleBoundaryException(context, tc);
+        if (ex != nil) {
+          pendingThrow = ex;
+        }
+      } else if (!item->IsNullOrUndefined()) {
+        try {
+          result = Interop::ToObject(context, item);
+        } catch (NativeScriptException& ex) {
+          ex.ReThrowToV8(isolate);
+        }
+        if (tc.HasCaught()) {
+          pendingThrow = ArgConverter::HandleBoundaryException(context, tc);
+        }
       }
     }
   }
