@@ -272,4 +272,9 @@ Local<Context> WorkerInspectorClient::ensureDefaultContextInGroup(int contextGro
   return context_.Get(isolate_);
 }
 
+void WorkerInspectorClient::installAdditionalCommandLineAPI(Local<Context> context,
+                                                            Local<Object> commandLineAPI) {
+  InstallConsoleRequire(context, commandLineAPI);
+}
+
 }  // namespace v8_inspector

@@ -1794,6 +1794,11 @@ Local<Context> JsV8InspectorClient::ensureDefaultContextInGroup(int contextGroup
   return context_.Get(isolate_);
 }
 
+void JsV8InspectorClient::installAdditionalCommandLineAPI(Local<Context> context,
+                                                          Local<Object> commandLineAPI) {
+  InstallConsoleRequire(context, commandLineAPI);
+}
+
 void JsV8InspectorClient::PauseBeforeApp() {
   Isolate* isolate = isolate_;
   v8::Locker locker(isolate);
