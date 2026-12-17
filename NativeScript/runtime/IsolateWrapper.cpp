@@ -53,6 +53,15 @@ struct HandedOffTeardown {
 // HandOffTeardown again, which must then let it run inline.
 thread_local bool runHandedOffTeardownInline = false;
 
+// Serial, so teardowns refused by stopping loops wait for their Lockers one at
+// a time instead of each parking a thread. Never released: exit() may still
+// be handing teardowns off.
+dispatch_queue_t HandedOffTeardownQueue() {
+  static dispatch_queue_t queue = dispatch_queue_create(
+      "org.nativescript.handed-off-teardown", DISPATCH_QUEUE_SERIAL);
+  return queue;
+}
+
 }  // namespace
 
 bool IsolateWrapper::HandOffTeardown(std::function<void()> teardown) const {
@@ -83,7 +92,7 @@ bool IsolateWrapper::HandOffTeardown(std::function<void()> teardown) const {
     // A stopped loop can still have an active wrapper walk. Finish from a
     // thread holding no isolate lock, so it may wait for that walk safely.
     dispatch_async_f(
-        dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
+        HandedOffTeardownQueue(),
         new std::shared_ptr<HandedOffTeardown>(pending), [](void* context) {
           std::unique_ptr<std::shared_ptr<HandedOffTeardown>> entry(
               static_cast<std::shared_ptr<HandedOffTeardown>*>(context));
