@@ -176,6 +176,11 @@ Local<Value> ArgConverter::Invoke(Local<Context> context, Class klass, Local<Obj
     } else if (wrapper->Type() == WrapperType::ObjCObject) {
       ObjCDataWrapper* objcWrapper = static_cast<ObjCDataWrapper*>(wrapper);
       target = objcWrapper->Data();
+      if (target == nil && objcWrapper->IsAdapterClaim()) {
+        const char* jsNameStr = meta ? meta->jsName() : "<unknown>";
+        tns::ThrowReleasedObject(isolate, tns::ReleasedReason::kNone,
+                                 std::string("method '") + jsNameStr + "' receiver");
+      }
 
       auto cache = Caches::Get(isolate);
       auto it = cache->ClassPrototypes.find(std::string_view(object_getClassName(target)));

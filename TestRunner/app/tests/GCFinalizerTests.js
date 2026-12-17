@@ -827,19 +827,21 @@ describe("GC finalizer callbacks", function () {
                 center.postNotificationNameObjectUserInfo("adapter-claim-release", object, null);
                 // The notifications stay autoreleased until this turn ends.
                 timer = setTimeout(function () {
-                    worker.postMessage("release");
-                    // The worker releases the bytes' adapter first, so it is
-                    // released once the object's handle is gone.
-                    var handleReleased = false;
+                    // Polled without touching the adapters: a read on this
+                    // thread holds one for a moment, and could leave the last
+                    // release, and the teardown, to this thread.
+                    var released = new Int32Array(new SharedArrayBuffer(4));
+                    worker.postMessage(released);
                     var deadline = Date.now() + 5000;
-                    while (!handleReleased && Date.now() < deadline) {
-                        try {
-                            interop.handleof(object);
-                        } catch (e) {
-                            handleReleased = true;
-                        }
-                    }
-                    expect(handleReleased).toBe(true);
+                    while (Atomics.load(released, 0) === 0 && Date.now() < deadline) {}
+                    expect(Atomics.load(released, 0)).toBe(1);
+                    expect(function () {
+                        interop.handleof(object);
+                    }).toThrow();
+                    // Before the assignment below, which detaches the claim.
+                    expect(function () {
+                        NSObject.prototype.isEqual.call(object, null);
+                    }).toThrowError(ReferenceError);
                     var element = NSObject.new();
                     var array = NSMutableArray.arrayWithObject(element);
                     array[0] = object;
