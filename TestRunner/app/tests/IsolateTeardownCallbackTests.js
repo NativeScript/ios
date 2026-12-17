@@ -55,6 +55,13 @@ describe("Collection adapters read from native threads", function () {
         terminateWhileQueried("walked array", 0, done);
     });
 
+    // A copy spans several Locker sections, so the isolate goes away between two.
+    it("survive the teardown of the worker that made an adapter native code copies", function (done) {
+        terminateWhileQueried("copied array", 0, function () {
+            terminateWhileQueried("copied dictionary", 0, done);
+        });
+    });
+
     it("enumerate a Map's dictionary adapter off its isolate's thread", function (done) {
         TNSTestNativeCallbacks.queryFromThreadsForMilliseconds(new Map([["a", 1], ["b", 2]]), 2, 50);
         (function poll() {

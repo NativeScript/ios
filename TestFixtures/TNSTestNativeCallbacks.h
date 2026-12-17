@@ -106,8 +106,10 @@
 // Like query:fromThreads:forMilliseconds:, but walks `collection` with fast
 // enumeration, which reads every element against a -count read earlier.
 + (void)walk:(id)collection fromThreads:(int)threads forMilliseconds:(int)ms;
-// How many collections passed to query:fromThreads:forMilliseconds: or
-// walk:fromThreads:forMilliseconds: are still held.
+// Like query:fromThreads:forMilliseconds:, but reads all of `collection` at
+// once, as copying it does, into a buffer it checks every entry of.
++ (void)copyEntries:(id)collection fromThreads:(int)threads forMilliseconds:(int)ms;
+// How many collections passed to the three methods above are still held.
 + (int)queriesInFlight;
 // The first object `dictionary`'s key enumerator returns, without asking its
 // count first as fast enumeration does.
@@ -115,6 +117,9 @@
 // What -getObjects:range: writes for `count` elements from `start`, with NSNull
 // for nil.
 + (NSArray*)objectsOf:(NSArray*)array from:(int)start count:(int)count;
+// What -getObjects:andKeys:count: writes for `count` entries: each key followed
+// by its object, with NSNull for nil.
++ (NSArray*)entriesOf:(NSDictionary*)dictionary count:(int)count;
 // Every key `dictionary`'s key enumerator returns, calling `step` with each one
 // before asking for the next.
 + (NSArray*)keysOf:(NSDictionary*)dictionary step:(void (^)(NSString*))step;
