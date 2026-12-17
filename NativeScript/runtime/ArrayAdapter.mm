@@ -94,8 +94,9 @@ static bool ReadCount(Isolate* isolate, Local<Context> context, Local<Object> ob
   return result;
 }
 
-// How many elements one Locker section reads. A walk from another thread keeps
-// the isolate's own thread waiting for at most one section's elements.
+// How many elements one Locker section reads. Another thread may take the Locker
+// between two sections, but V8's Locker is not fair: a long walk can also win
+// it back every time and keep the others waiting until it ends.
 static constexpr NSUInteger kMaxReadsPerLock = 512;
 
 // Reads `count` elements from `start` in one Locker section; indexes past the
