@@ -415,7 +415,7 @@ void ArgConverter::MethodCallback(ffi_cif* cif, void* retValue, void** argValues
     // lock cannot dispose the isolate before the wait is over. Free when this
     // thread has already entered the isolate.
     IsolatePin pin = data->isolateWrapper_.Pin();
-    if (!pin || !data->isolateWrapper_.IsValid()) {
+    if (!pin || !data->isolateWrapper_.IsAlive()) {
       memset(retValue, 0, cif->rtype->size);
       [consumedArgument release];
       return;

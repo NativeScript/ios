@@ -2084,7 +2084,7 @@ v8::Intercepted MetadataBuilder::SwizzledPropertyCallback(
         // it is gone. Validity is checked before and again after taking the
         // Locker, for the reasons given in ArgConverter::MethodCallback.
         IsolatePin pin = context->isolateWrapper_.Pin();
-        if (!pin || !context->isolateWrapper_.IsValid()) {
+        if (!pin || !context->isolateWrapper_.IsAlive()) {
           memset(retValue, 0, cif->rtype->size);
           return;
         }
@@ -2145,7 +2145,7 @@ v8::Intercepted MetadataBuilder::SwizzledPropertyCallback(
       NSException* __strong pendingThrow = nil;
       {
         IsolatePin pin = context->isolateWrapper_.Pin();
-        if (!pin || !context->isolateWrapper_.IsValid()) {
+        if (!pin || !context->isolateWrapper_.IsAlive()) {
           return;
         }
         v8::Locker locker(isolate);

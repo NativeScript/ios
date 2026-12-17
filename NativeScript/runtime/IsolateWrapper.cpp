@@ -29,6 +29,8 @@ bool IsolateWrapper::IsValid() const {
   return !cache->IsTearingDown() && cache->getGateId() == gateId_;
 }
 
+bool IsolateWrapper::IsAlive() const { return Runtime::IsAlive(isolate_); }
+
 namespace {
 
 // Runs the teardown from the loop entry, or from the entry's destructor when

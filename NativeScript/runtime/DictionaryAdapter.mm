@@ -49,7 +49,7 @@ using namespace tns;
   NSException* __strong pendingThrow = nil;
   {
     IsolatePin pin = wrapper_->Pin();
-    if (!pin || !wrapper_->IsValid()) {
+    if (!pin || !wrapper_->IsAlive()) {
       return nil;
     }
     v8::Locker locker(isolate);
@@ -150,7 +150,7 @@ using namespace tns;
   NSException* __strong pendingThrow = nil;
   {
     IsolatePin pin = wrapper_->Pin();
-    if (!pin || !wrapper_->IsValid()) {
+    if (!pin || !wrapper_->IsAlive()) {
       return nil;
     }
     v8::Locker locker(isolate);
@@ -188,7 +188,7 @@ using namespace tns;
   NSException* __strong pendingThrow = nil;
   {
     IsolatePin pin = wrapper_->Pin();
-    if (!pin || !wrapper_->IsValid()) {
+    if (!pin || !wrapper_->IsAlive()) {
       return nil;
     }
     v8::Locker locker(isolate);
@@ -274,7 +274,7 @@ using namespace tns;
   NSException* __strong pendingThrow = nil;
   {
     IsolatePin pin = wrapper_->Pin();
-    if (!pin || !wrapper_->IsValid()) {
+    if (!pin || !wrapper_->IsAlive()) {
       return 0;
     }
     v8::Locker locker(isolate);
@@ -314,7 +314,7 @@ using namespace tns;
   NSException* __strong pendingThrow = nil;
   {
     IsolatePin pin = wrapper_->Pin();
-    if (!pin || !wrapper_->IsValid()) {
+    if (!pin || !wrapper_->IsAlive()) {
       return nil;
     }
     v8::Locker locker(isolate);
@@ -371,7 +371,7 @@ using namespace tns;
 - (NSEnumerator*)keyEnumerator {
   Isolate* isolate = wrapper_->Isolate();
   IsolatePin pin = wrapper_->Pin();
-  if (!pin || !wrapper_->IsValid()) {
+  if (!pin || !wrapper_->IsAlive()) {
     return nil;
   }
   v8::Locker locker(isolate);

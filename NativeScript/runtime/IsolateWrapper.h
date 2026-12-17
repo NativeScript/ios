@@ -66,6 +66,10 @@ class IsolatePin {
 class IsolateWrapper {
 public:
     bool IsValid() const;
+    // Whether the isolate's teardown has not begun. Unlike IsValid it reads no
+    // isolate data slot, so it is safe to call without the Locker; call it
+    // while pinned, and check IsValid again once the Locker is held.
+    bool IsAlive() const;
     inline std::shared_ptr<tns::Caches> GetCache() const {
         return tns::Caches::Get(isolate_);
     }

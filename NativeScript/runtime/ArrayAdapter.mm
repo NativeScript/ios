@@ -48,7 +48,7 @@ using namespace v8;
     // Any thread may read the array, so the isolate can be torn down while
     // this one waits for the Locker; validity is checked again once it is held.
     IsolatePin pin = wrapper_->Pin();
-    if (!pin || !wrapper_->IsValid()) {
+    if (!pin || !wrapper_->IsAlive()) {
       return 0;
     }
     v8::Locker locker(isolate);
@@ -92,7 +92,7 @@ using namespace v8;
   NSException* __strong pendingThrow = nil;
   {
     IsolatePin pin = wrapper_->Pin();
-    if (!pin || !wrapper_->IsValid()) {
+    if (!pin || !wrapper_->IsAlive()) {
       return nil;
     }
     v8::Locker locker(isolate);
