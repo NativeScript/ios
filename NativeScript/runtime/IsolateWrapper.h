@@ -99,14 +99,15 @@ public:
     // any thread. Only this isolate's runtime thread, or a thread already
     // holding its Locker, may wait for that Locker: any other thread may hold
     // another isolate's Locker that a thread inside this isolate is waiting
-    // for, or be the main thread. From such a thread `teardown` is posted to
-    // this isolate's loop and true is returned; the caller must then return
-    // without touching anything `teardown` frees, this wrapper included.
-    // `teardown` runs once: from the loop, or when the loop drops the entry
-    // while shutting down. If the loop refuses the post, a native queue runs
-    // it without holding any isolate lock. False means the caller runs the
-    // teardown itself. The teardown must call this first, and must pin and
-    // check IsTornDown() under the Locker before touching handles.
+    // for, or be the main thread. From such a thread `teardown` is queued for
+    // this isolate's loop, which runs the queued teardowns from one entry, and
+    // true is returned; the caller must then return without touching anything
+    // `teardown` frees, this wrapper included. `teardown` runs once: from the
+    // loop, or when the loop drops the entry while shutting down. If the loop
+    // refuses the post, a native queue runs it without holding any isolate
+    // lock. False means the caller runs the teardown itself. The teardown must
+    // call this first, and must pin and check IsTornDown() under the Locker
+    // before touching handles.
     bool HandOffTeardown(std::function<void()> teardown) const;
 
    private:

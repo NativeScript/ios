@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <vector>
 
 #include "NativeScriptPlatform.h"
 #include "Runtime.h"
@@ -38,23 +39,7 @@ bool IsolateWrapper::IsAlive() const { return Runtime::IsAlive(isolate_); }
 
 namespace {
 
-// Runs the teardown from the loop entry, or from the entry's destructor when
-// the loop drops it unrun.
-struct HandedOffTeardown {
-  explicit HandedOffTeardown(std::function<void()> teardown)
-      : teardown_(std::move(teardown)) {}
-  ~HandedOffTeardown() { Run(); }
-  void Run() {
-    std::function<void()> teardown = std::move(teardown_);
-    teardown_ = nullptr;
-    if (teardown) {
-      teardown();
-    }
-  }
-
- private:
-  std::function<void()> teardown_;
-};
+using Teardowns = std::vector<std::function<void()>>;
 
 // Set by the native queue around a teardown it runs: the teardown calls
 // HandOffTeardown again, which must then let it run inline.
@@ -68,6 +53,72 @@ dispatch_queue_t HandedOffTeardownQueue() {
       "org.nativescript.handed-off-teardown", DISPATCH_QUEUE_SERIAL);
   return queue;
 }
+
+// Handed-off teardowns by gate id. An entry exists only while the drain that
+// will take it is posted or about to be.
+static UnfairMutex pendingTeardownsMutex;
+
+// Never destroyed, like Gates().
+robin_hood::unordered_map<int, Teardowns>& PendingTeardowns() {
+  static auto* pending = new robin_hood::unordered_map<int, Teardowns>();
+  return *pending;
+}
+
+// True when `teardown` starts a batch, whose drain the caller must post.
+bool QueueTeardown(int gateId, std::function<void()> teardown) {
+  std::lock_guard<UnfairMutex> lock(pendingTeardownsMutex);
+  auto entry = PendingTeardowns().try_emplace(gateId);
+  entry.first->second.push_back(std::move(teardown));
+  return entry.second;
+}
+
+Teardowns TakeTeardowns(int gateId) {
+  std::lock_guard<UnfairMutex> lock(pendingTeardownsMutex);
+  Teardowns teardowns;
+  auto it = PendingTeardowns().find(gateId);
+  if (it != PendingTeardowns().end()) {
+    teardowns = std::move(it->second);
+    PendingTeardowns().erase(it);
+  }
+  return teardowns;
+}
+
+// A stopped loop can still have an active wrapper walk. Finish from a thread
+// holding no isolate lock, so it may wait for that walk safely.
+void RunOnTeardownQueue(Teardowns teardowns) {
+  dispatch_async_f(
+      HandedOffTeardownQueue(), new Teardowns(std::move(teardowns)),
+      [](void* context) {
+        std::unique_ptr<Teardowns> teardowns(static_cast<Teardowns*>(context));
+        for (std::function<void()>& teardown : *teardowns) {
+          runHandedOffTeardownInline = true;
+          teardown();
+          runHandedOffTeardownInline = false;
+        }
+      });
+}
+
+// Runs a gate's batch from the loop entry, or from the entry's destructor when
+// the loop drops it unrun.
+class TeardownDrain {
+ public:
+  explicit TeardownDrain(int gateId) : gateId_(gateId) {}
+  ~TeardownDrain() { Run(); }
+  void Run() {
+    if (done_) {
+      return;
+    }
+    done_ = true;
+    for (std::function<void()>& teardown : TakeTeardowns(gateId_)) {
+      teardown();
+    }
+  }
+  void Cancel() { done_ = true; }
+
+ private:
+  int gateId_;
+  bool done_ = false;
+};
 
 }  // namespace
 
@@ -92,23 +143,20 @@ bool IsolateWrapper::HandOffTeardown(std::function<void()> teardown) const {
   if (!pin || v8::Locker::IsLocked(isolate_)) {
     return false;
   }
-  std::shared_ptr<EventLoop> loop =
-      NativeScriptPlatform::Instance()->LookupEventLoop(isolate_);
-  auto pending = std::make_shared<HandedOffTeardown>(std::move(teardown));
-  if (loop == nullptr || !loop->PostInternal([pending]() { pending->Run(); })) {
-    // A stopped loop can still have an active wrapper walk. Finish from a
-    // thread holding no isolate lock, so it may wait for that walk safely.
-    dispatch_async_f(
-        HandedOffTeardownQueue(),
-        new std::shared_ptr<HandedOffTeardown>(pending), [](void* context) {
-          std::unique_ptr<std::shared_ptr<HandedOffTeardown>> entry(
-              static_cast<std::shared_ptr<HandedOffTeardown>*>(context));
-          runHandedOffTeardownInline = true;
-          (*entry)->Run();
-          runHandedOffTeardownInline = false;
-        });
+  // Once queued, a drain already posted may run the teardown, which frees this
+  // wrapper.
+  v8::Isolate* isolate = isolate_;
+  int gateId = gateId_;
+  if (!QueueTeardown(gateId, std::move(teardown))) {
+    return true;
   }
-  // The loop may already have run the teardown, which frees this wrapper.
+  std::shared_ptr<EventLoop> loop =
+      NativeScriptPlatform::Instance()->LookupEventLoop(isolate);
+  auto drain = std::make_shared<TeardownDrain>(gateId);
+  if (loop == nullptr || !loop->PostInternal([drain]() { drain->Run(); })) {
+    drain->Cancel();
+    RunOnTeardownQueue(TakeTeardowns(gateId));
+  }
   return true;
 }
 
