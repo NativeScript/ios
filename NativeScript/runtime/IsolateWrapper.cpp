@@ -9,6 +9,8 @@
 #include "IsolateWrapper.h"
 
 #include <dispatch/dispatch.h>
+#include <sched.h>
+#include <time.h>
 
 #include <cstdint>
 #include <mutex>
@@ -20,6 +22,16 @@
 #include "robin_hood.h"
 
 namespace tns {
+
+void LetWaitersLock() {
+  static constexpr uint64_t kIntervalNs = 50'000;
+  static thread_local uint64_t lastYield = 0;
+  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  if (now - lastYield > kIntervalNs) {
+    lastYield = now;
+    sched_yield();
+  }
+}
 
 bool IsolateWrapper::IsValid() const {
   return Runtime::IsAlive(isolate_) && LockedCache() != nullptr;

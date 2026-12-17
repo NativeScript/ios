@@ -37,6 +37,13 @@ bool IsClosed(int id);
 bool RetireIfUnpinned(int id);
 }  // namespace IsolateGates
 
+// Lets threads waiting for a Locker this thread has just released take it, at
+// most once every 50 us. The Locker's mutex favors the running thread: one that
+// reads an adapter element by element locks it again before a woken waiter,
+// often the isolate's own thread, gets to run, and can keep it out for as long
+// as it reads.
+void LetWaitersLock();
+
 // Owns a pin for its scope. Declare it before the Locker it guards, so the
 // Locker is released first. A thread that has entered the isolate takes no
 // pin: an entered isolate stays in use, which already defers its disposal.
@@ -49,6 +56,7 @@ class IsolatePin {
   ~IsolatePin() {
     if (pinned_) {
       IsolateGates::Unpin(id_);
+      LetWaitersLock();
     }
   }
   IsolatePin(const IsolatePin&) = delete;
