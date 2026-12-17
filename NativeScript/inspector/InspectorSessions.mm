@@ -30,8 +30,7 @@ constexpr const char* kDisableDebugger = "{\"id\":0,\"method\":\"Debugger.disabl
 // never reads their params, so it runs them even with array params.
 bool TakesNoParams(const nlohmann::json& method) {
   return method == "Runtime.enable" || method == "Runtime.disable" ||
-         method == "Debugger.disable" || method == "Debugger.pause" ||
-         method == "Debugger.stepOut";
+         method == "Debugger.disable" || method == "Debugger.pause" || method == "Debugger.stepOut";
 }
 
 // The envelope crdtp's Dispatchable accepts. An id is any number with an

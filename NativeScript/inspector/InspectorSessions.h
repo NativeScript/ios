@@ -85,8 +85,8 @@ class InspectorSessions {
   void FinishStep();
   // Only for commands V8 runs: it answers any other with an error and
   // changes nothing.
-  void TrackPause(uint64_t connectionId, Session* session, const std::string& method,
-                  const std::string& message);
+  void TrackPause(uint64_t connectionId, Session* session,
+                  const std::string& method, const std::string& message);
 
   void DispatchTo(Session* session, const std::string& message);
   void Destroy(uint64_t connectionId);

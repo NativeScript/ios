@@ -162,8 +162,9 @@ class JsV8InspectorClient : V8InspectorClient {
   uint64_t lastEnablerGeneration_ = 0;
   // An enable was answered: by the handler's return, its throw, or a reply it
   // sent later.
-  void SettleJsDomainEnable(v8::Local<v8::Context> context, const std::string& domain,
-                            uint64_t connectionId, uint64_t generation, bool succeeded);
+  void SettleJsDomainEnable(v8::Local<v8::Context> context,
+                            const std::string& domain, uint64_t connectionId,
+                            uint64_t generation, bool succeeded);
 
   // Requests a JS domain handler answers later, through __inspectorSendEvent,
   // by the id it was given: one unique across frontends, standing for the
