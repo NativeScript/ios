@@ -94,19 +94,28 @@ static bool ReadCount(Isolate* isolate, Local<Context> context, Local<Object> ob
   return result;
 }
 
-- (id)objectAtIndex:(NSUInteger)index {
+// How many elements one Locker section reads. A thread waiting for the Locker
+// during a long walk gets it between two sections (LetWaitersLock).
+static constexpr NSUInteger kMaxReadsPerLock = 512;
+
+// Reads `count` elements from `start` in one Locker section; indexes past the
+// array's current length read as nil. The elements carry the references
+// Interop::ToObject gives them, like any -objectAtIndex: result. False when the
+// isolate is gone, with nothing written.
+- (bool)readObjects:(id __unsafe_unretained[])objects
+               from:(NSUInteger)start
+              count:(NSUInteger)count {
   auto isolate = wrapper_->Isolate();
-  id result = nil;
   NSException* __strong pendingThrow = nil;
   {
     IsolatePin pin = wrapper_->Pin();
     if (!pin || (!pin.Entered() && !wrapper_->IsAlive())) {
-      return nil;
+      return false;
     }
     v8::Locker locker(isolate);
     Caches* cache = wrapper_->LockedCache();
     if (cache == nullptr) {
-      return nil;
+      return false;
     }
     Isolate::Scope isolate_scope(isolate);
     HandleScope handle_scope(isolate);
@@ -114,19 +123,21 @@ static bool ReadCount(Isolate* isolate, Local<Context> context, Local<Object> ob
     Context::Scope context_scope(context);
 
     Local<Object> object = self->object_->Get(isolate).As<Object>();
-    NSUInteger count = 0;
-    // Out of bounds: return the adapter default rather than aborting.
-    if (ReadCount(isolate, context, object, &count, &pendingThrow) && index < count) {
+    for (NSUInteger i = 0; i < count && pendingThrow == nil; i++) {
+      HandleScope element_scope(isolate);
+      objects[i] = nil;
+      // Read per element: an element's getter may shrink the array.
+      NSUInteger length = 0;
+      if (!ReadCount(isolate, context, object, &length, &pendingThrow) || start + i >= length) {
+        continue;
+      }
       Local<Value> item;
       TryCatch tc(isolate);
-      if (!object->Get(context, (uint)index).ToLocal(&item)) {
-        NSException* ex = ArgConverter::HandleBoundaryException(context, tc);
-        if (ex != nil) {
-          pendingThrow = ex;
-        }
+      if (!object->Get(context, (uint)(start + i)).ToLocal(&item)) {
+        pendingThrow = ArgConverter::HandleBoundaryException(context, tc);
       } else if (!item->IsNullOrUndefined()) {
         try {
-          result = Interop::ToObject(context, item);
+          objects[i] = Interop::ToObject(context, item);
         } catch (NativeScriptException& ex) {
           ex.ReThrowToV8(isolate);
         }
@@ -139,6 +150,13 @@ static bool ReadCount(Isolate* isolate, Local<Context> context, Local<Object> ob
   if (pendingThrow != nil) {
     @throw pendingThrow;
   }
+  return true;
+}
+
+- (id)objectAtIndex:(NSUInteger)index {
+  id __unsafe_unretained result = nil;
+  // Out of bounds: return the adapter default rather than aborting.
+  [self readObjects:&result from:index count:1];
   return result;
 }
 
@@ -148,8 +166,13 @@ static bool ReadCount(Isolate* isolate, Local<Context> context, Local<Object> ob
 // be torn down, in between. Indexes past the end read as nil instead, as
 // -objectAtIndex: reads them.
 - (void)getObjects:(id __unsafe_unretained[])objects range:(NSRange)range {
-  for (NSUInteger i = 0; i < range.length; i++) {
-    objects[i] = [self objectAtIndex:range.location + i];
+  for (NSUInteger read = 0; read < range.length;) {
+    NSUInteger count = MIN(range.length - read, kMaxReadsPerLock);
+    if (![self readObjects:objects + read from:range.location + read count:count]) {
+      memset(static_cast<void*>(objects + read), 0, (range.length - read) * sizeof(id));
+      return;
+    }
+    read += count;
   }
 }
 

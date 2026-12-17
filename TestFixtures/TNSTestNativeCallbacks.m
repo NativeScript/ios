@@ -469,6 +469,21 @@ static void QueryFromThreads(id collection, int threads, int ms, void (^read)(id
   return [[dictionary keyEnumerator] nextObject];
 }
 
++ (NSArray*)objectsOf:(NSArray*)array from:(int)start count:(int)count {
+  id __unsafe_unretained* objects = (id __unsafe_unretained*)malloc(MAX(count, 1) * sizeof(id));
+  memset((void*)objects, 0xAA, MAX(count, 1) * sizeof(id));
+  NSMutableArray* result = [NSMutableArray array];
+  @try {
+    [array getObjects:objects range:NSMakeRange(start, count)];
+    for (int i = 0; i < count; i++) {
+      [result addObject:objects[i] ?: [NSNull null]];
+    }
+  } @finally {
+    free((void*)objects);
+  }
+  return result;
+}
+
 + (NSArray*)keysOf:(NSDictionary*)dictionary step:(void (^)(NSString*))step {
   NSMutableArray* keys = [NSMutableArray array];
   NSEnumerator* enumerator = [dictionary keyEnumerator];

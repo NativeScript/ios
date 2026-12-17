@@ -112,6 +112,9 @@
 // The first object `dictionary`'s key enumerator returns, without asking its
 // count first as fast enumeration does.
 + (id)firstKeyOf:(NSDictionary*)dictionary;
+// What -getObjects:range: writes for `count` elements from `start`, with NSNull
+// for nil.
++ (NSArray*)objectsOf:(NSArray*)array from:(int)start count:(int)count;
 // Every key `dictionary`'s key enumerator returns, calling `step` with each one
 // before asking for the next.
 + (NSArray*)keysOf:(NSDictionary*)dictionary step:(void (^)(NSString*))step;
