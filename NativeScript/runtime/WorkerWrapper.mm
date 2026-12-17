@@ -303,10 +303,15 @@ void WorkerWrapper::BackgroundLooper(std::function<void()> func) {
         },
         this);
 
-    // Publishes the isolate itself, before it runs the entry script.
-    func();
+    // Run-loop callouts get a pool from CFRunLoop. The boot phase runs before
+    // the loop, where only the operation's pool would cover it, and that one
+    // drains when the worker exits.
+    @autoreleasepool {
+      // Publishes the isolate itself, before it runs the entry script.
+      func();
 
-    this->DrainPendingTasks();
+      this->DrainPendingTasks();
+    }
 
     // Terminate()'s CFRunLoopStop only ends the activation running at that
     // moment: one that lands before the loop below is entered, or while a

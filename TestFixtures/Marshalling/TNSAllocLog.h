@@ -14,6 +14,12 @@
 + (void (^)(id))objectSink;
 - (void)dealloc;
 
+// Creates an instance whose only reference is in the current autorelease pool,
+// so its dealloc marks when that pool drains.
++ (void)autoreleaseInstance;
+// Whether the last +autoreleaseInstance object is still alive.
++ (BOOL)autoreleasedInstanceAlive;
+
 @end
 
 // -init answers a new TNSAllocLog in place of the receiver.
