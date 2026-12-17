@@ -148,9 +148,22 @@ class JsV8InspectorClient : V8InspectorClient {
   // Frontends that sent <Domain>.enable to a JS domain handler (DOM, CSS,
   // Network, ... from @nativescript/core). Those handlers are global, so a
   // <Domain>.disable only reaches them once no other frontend wants the
-  // domain. Needs the isolate's Locker. The value says whether an enable
-  // finished; one still running owns the entry it inserted.
-  std::map<std::string, std::map<uint64_t, bool>> jsDomainEnablers_;
+  // domain. A frontend wants it while one of its enables succeeded or is
+  // still unanswered, until its disable or disconnect. Needs the isolate's
+  // Locker.
+  struct JsDomainEnabler {
+    // Unique per entry: an enable answered after its frontend's disable, or
+    // a later re-enable, leaves the new entry alone.
+    uint64_t generation;
+    int unanswered = 0;
+    bool succeeded = false;
+  };
+  std::map<std::string, std::map<uint64_t, JsDomainEnabler>> jsDomainEnablers_;
+  uint64_t lastEnablerGeneration_ = 0;
+  // An enable was answered: by the handler's return, its throw, or a reply it
+  // sent later.
+  void SettleJsDomainEnable(v8::Local<v8::Context> context, const std::string& domain,
+                            uint64_t connectionId, uint64_t generation, bool succeeded);
 
   // Requests a JS domain handler answers later, through __inspectorSendEvent,
   // by the id it was given: one unique across frontends, standing for the
@@ -158,6 +171,9 @@ class JsV8InspectorClient : V8InspectorClient {
   struct PendingJsReply {
     uint64_t connectionId;
     nlohmann::json id;
+    // For an enable: its domain, and the entry generation it counts in.
+    std::string enableDomain;
+    uint64_t enableGeneration = 0;
   };
   std::map<int64_t, PendingJsReply> pendingJsReplies_;
 
@@ -175,7 +191,8 @@ class JsV8InspectorClient : V8InspectorClient {
   void DispatchPastJsDomains(uint64_t connectionId, const std::string& message,
                              nlohmann::json json_message, v8::Local<v8::Value> arg,
                              v8::Local<v8::Context> context, bool checkpoint);
-  // A legacy enable succeeded; the router may have attached while it ran.
+  // A legacy enable succeeded; the router may have attached while it ran, or
+  // before its deferred reply.
   void NotifyJsDomainEnabled(v8::Local<v8::Context> context, uint64_t connectionId,
                              const std::string& domain);
   void NotifyJsDomainsClosed(uint64_t connectionId);

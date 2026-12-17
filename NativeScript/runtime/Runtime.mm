@@ -353,6 +353,10 @@ Runtime* Runtime::GetRuntime(v8::Isolate* isolate) {
   return static_cast<Runtime*>(isolate->GetData(Constants::RUNTIME_SLOT));
 }
 
+void Runtime::CaptureUncaughtExceptionStackTraces(Isolate* isolate) {
+  isolate->SetCaptureStackTraceForUncaughtExceptions(true, 100, StackTrace::kOverview);
+}
+
 void Runtime::Init(std::shared_ptr<const nativescript::common::LoaderConfig> loaderConfig) {
   Isolate* isolate = isolate_;
   bool isWorker = IsRuntimeWorker();
@@ -405,7 +409,7 @@ void Runtime::Init(std::shared_ptr<const nativescript::common::LoaderConfig> loa
   LazyGlobals::Init(isolate, globalTemplate);
   MetadataBuilder::RegisterConstantsOnGlobalObject(isolate, globalTemplate, isWorker);
 
-  isolate->SetCaptureStackTraceForUncaughtExceptions(true, 100, StackTrace::kOverview);
+  CaptureUncaughtExceptionStackTraces(isolate);
 
   nativescript::common::loader::InstallHostCallbacks(isolate);
 
