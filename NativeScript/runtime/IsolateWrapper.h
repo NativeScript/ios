@@ -54,6 +54,11 @@ class IsolatePin {
   IsolatePin(const IsolatePin&) = delete;
   IsolatePin& operator=(const IsolatePin&) = delete;
   explicit operator bool() const { return usable_; }
+  // Whether this thread has entered the isolate, and so took no pin. Such a
+  // thread need not check IsAlive before taking the Locker: the isolate cannot
+  // be disposed while it is entered here, and LockedCache, read under the
+  // Locker, sees a teardown that has begun on any thread.
+  bool Entered() const { return usable_ && !pinned_; }
 
  private:
   int id_;
@@ -70,6 +75,11 @@ public:
     // isolate data slot, so it is safe to call without the Locker; call it
     // while pinned, and check IsValid again once the Locker is held.
     bool IsAlive() const;
+    // For a thread holding the isolate's Locker, which Caches::Remove also
+    // takes: the isolate's Caches, or nullptr once its teardown has begun or
+    // when they belong to a later isolate at this address. Cheaper than
+    // IsValid followed by GetCache.
+    tns::Caches* LockedCache() const;
     inline std::shared_ptr<tns::Caches> GetCache() const {
         return tns::Caches::Get(isolate_);
     }

@@ -22,17 +22,21 @@
 namespace tns {
 
 bool IsolateWrapper::IsValid() const {
-  if (!Runtime::IsAlive(isolate_)) {
-    return false;
-  }
+  return Runtime::IsAlive(isolate_) && LockedCache() != nullptr;
+}
+
+Caches* IsolateWrapper::LockedCache() const {
   // Read in place: a thread that may read the slot at all cannot race
   // Caches::Remove, so copying the shared_ptr would keep nothing alive.
   void* slot = isolate_->GetData(tns::Constants::CACHES_ISOLATE_SLOT);
   if (slot == nullptr) {
-    return false;
+    return nullptr;
   }
-  const Caches* cache = static_cast<std::shared_ptr<Caches>*>(slot)->get();
-  return !cache->IsTearingDown() && cache->getGateId() == gateId_;
+  Caches* cache = static_cast<std::shared_ptr<Caches>*>(slot)->get();
+  if (cache->IsTearingDown() || cache->getGateId() != gateId_) {
+    return nullptr;
+  }
+  return cache;
 }
 
 bool IsolateWrapper::IsAlive() const { return Runtime::IsAlive(isolate_); }

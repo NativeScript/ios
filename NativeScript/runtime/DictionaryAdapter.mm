@@ -49,11 +49,12 @@ using namespace tns;
   NSException* __strong pendingThrow = nil;
   {
     IsolatePin pin = wrapper_->Pin();
-    if (!pin || !wrapper_->IsAlive()) {
+    if (!pin || (!pin.Entered() && !wrapper_->IsAlive())) {
       return nil;
     }
     v8::Locker locker(isolate);
-    if (!wrapper_->IsValid()) {
+    Caches* cache = wrapper_->LockedCache();
+    if (cache == nullptr) {
       return nil;
     }
     Isolate::Scope isolate_scope(isolate);
@@ -61,7 +62,7 @@ using namespace tns;
 
     // Threads other than the isolate's own have no context entered, and
     // Map::AsArray reads the entered one.
-    Local<Context> context = wrapper_->GetCache()->GetContext();
+    Local<Context> context = cache->GetContext();
     Context::Scope context_scope(context);
     Local<v8::Array> array = self->map_->Get(isolate).As<Map>()->AsArray();
 
@@ -153,17 +154,18 @@ using namespace tns;
   NSException* __strong pendingThrow = nil;
   {
     IsolatePin pin = wrapper_->Pin();
-    if (!pin || !wrapper_->IsAlive()) {
+    if (!pin || (!pin.Entered() && !wrapper_->IsAlive())) {
       return nil;
     }
     v8::Locker locker(isolate);
-    if (!wrapper_->IsValid()) {
+    Caches* cache = wrapper_->LockedCache();
+    if (cache == nullptr) {
       return nil;
     }
     Isolate::Scope isolate_scope(isolate);
     HandleScope handle_scope(isolate);
 
-    Local<Context> context = wrapper_->GetCache()->GetContext();
+    Local<Context> context = cache->GetContext();
     Context::Scope context_scope(context);
     Local<v8::Array> properties = [self getProperties];
     if (self->index_ < properties->Length()) {
@@ -192,17 +194,18 @@ using namespace tns;
   NSException* __strong pendingThrow = nil;
   {
     IsolatePin pin = wrapper_->Pin();
-    if (!pin || !wrapper_->IsAlive()) {
+    if (!pin || (!pin.Entered() && !wrapper_->IsAlive())) {
       return nil;
     }
     v8::Locker locker(isolate);
-    if (!wrapper_->IsValid()) {
+    Caches* cache = wrapper_->LockedCache();
+    if (cache == nullptr) {
       return nil;
     }
     Isolate::Scope isolate_scope(isolate);
     HandleScope handle_scope(isolate);
 
-    Local<Context> context = wrapper_->GetCache()->GetContext();
+    Local<Context> context = cache->GetContext();
     Context::Scope context_scope(context);
     Local<v8::Array> properties = [self getProperties];
     for (int i = 0; i < properties->Length(); i++) {
@@ -279,16 +282,17 @@ using namespace tns;
   NSException* __strong pendingThrow = nil;
   {
     IsolatePin pin = wrapper_->Pin();
-    if (!pin || !wrapper_->IsAlive()) {
+    if (!pin || (!pin.Entered() && !wrapper_->IsAlive())) {
       return 0;
     }
     v8::Locker locker(isolate);
-    if (!wrapper_->IsValid()) {
+    Caches* cache = wrapper_->LockedCache();
+    if (cache == nullptr) {
       return 0;
     }
     Isolate::Scope isolate_scope(isolate);
     HandleScope handle_scope(isolate);
-    Local<Context> context = wrapper_->GetCache()->GetContext();
+    Local<Context> context = cache->GetContext();
     Context::Scope context_scope(context);
 
     Local<Object> obj = self->object_->Get(isolate).As<Object>();
@@ -320,17 +324,18 @@ using namespace tns;
   NSException* __strong pendingThrow = nil;
   {
     IsolatePin pin = wrapper_->Pin();
-    if (!pin || !wrapper_->IsAlive()) {
+    if (!pin || (!pin.Entered() && !wrapper_->IsAlive())) {
       return nil;
     }
     v8::Locker locker(isolate);
-    if (!wrapper_->IsValid()) {
+    Caches* cache = wrapper_->LockedCache();
+    if (cache == nullptr) {
       return nil;
     }
     Isolate::Scope isolate_scope(isolate);
     HandleScope handle_scope(isolate);
 
-    Local<Context> context = wrapper_->GetCache()->GetContext();
+    Local<Context> context = cache->GetContext();
     Context::Scope context_scope(context);
     Local<Object> obj = self->object_->Get(isolate).As<Object>();
 
@@ -378,11 +383,11 @@ using namespace tns;
 - (NSEnumerator*)keyEnumerator {
   Isolate* isolate = wrapper_->Isolate();
   IsolatePin pin = wrapper_->Pin();
-  if (!pin || !wrapper_->IsAlive()) {
+  if (!pin || (!pin.Entered() && !wrapper_->IsAlive())) {
     return nil;
   }
   v8::Locker locker(isolate);
-  if (!wrapper_->IsValid()) {
+  if (wrapper_->LockedCache() == nullptr) {
     return nil;
   }
   Isolate::Scope isolate_scope(isolate);

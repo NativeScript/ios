@@ -69,17 +69,18 @@ static bool ReadCount(Isolate* isolate, Local<Context> context, Local<Object> ob
     // Any thread may read the array, so the isolate can be torn down while
     // this one waits for the Locker; validity is checked again once it is held.
     IsolatePin pin = wrapper_->Pin();
-    if (!pin || !wrapper_->IsAlive()) {
+    if (!pin || (!pin.Entered() && !wrapper_->IsAlive())) {
       return 0;
     }
     v8::Locker locker(isolate);
-    if (!wrapper_->IsValid()) {
+    Caches* cache = wrapper_->LockedCache();
+    if (cache == nullptr) {
       return 0;
     }
     Isolate::Scope isolate_scope(isolate);
     HandleScope handle_scope(isolate);
     // Threads other than the isolate's own have no context entered.
-    Local<Context> context = wrapper_->GetCache()->GetContext();
+    Local<Context> context = cache->GetContext();
     Context::Scope context_scope(context);
 
     Local<Object> object = self->object_->Get(isolate).As<Object>();
@@ -99,16 +100,17 @@ static bool ReadCount(Isolate* isolate, Local<Context> context, Local<Object> ob
   NSException* __strong pendingThrow = nil;
   {
     IsolatePin pin = wrapper_->Pin();
-    if (!pin || !wrapper_->IsAlive()) {
+    if (!pin || (!pin.Entered() && !wrapper_->IsAlive())) {
       return nil;
     }
     v8::Locker locker(isolate);
-    if (!wrapper_->IsValid()) {
+    Caches* cache = wrapper_->LockedCache();
+    if (cache == nullptr) {
       return nil;
     }
     Isolate::Scope isolate_scope(isolate);
     HandleScope handle_scope(isolate);
-    Local<Context> context = wrapper_->GetCache()->GetContext();
+    Local<Context> context = cache->GetContext();
     Context::Scope context_scope(context);
 
     Local<Object> object = self->object_->Get(isolate).As<Object>();
