@@ -59,7 +59,10 @@ using namespace tns;
     Isolate::Scope isolate_scope(isolate);
     HandleScope handle_scope(isolate);
 
+    // Threads other than the isolate's own have no context entered, and
+    // Map::AsArray reads the entered one.
     Local<Context> context = wrapper_->GetCache()->GetContext();
+    Context::Scope context_scope(context);
     Local<v8::Array> array = self->map_->Get(isolate).As<Map>()->AsArray();
 
     if (self->index_ < array->Length() - 1) {
@@ -161,6 +164,7 @@ using namespace tns;
     HandleScope handle_scope(isolate);
 
     Local<Context> context = wrapper_->GetCache()->GetContext();
+    Context::Scope context_scope(context);
     Local<v8::Array> properties = [self getProperties];
     if (self->index_ < properties->Length()) {
       Local<Value> value;
@@ -199,6 +203,7 @@ using namespace tns;
     HandleScope handle_scope(isolate);
 
     Local<Context> context = wrapper_->GetCache()->GetContext();
+    Context::Scope context_scope(context);
     Local<v8::Array> properties = [self getProperties];
     for (int i = 0; i < properties->Length(); i++) {
       Local<Value> value;
@@ -283,13 +288,14 @@ using namespace tns;
     }
     Isolate::Scope isolate_scope(isolate);
     HandleScope handle_scope(isolate);
+    Local<Context> context = wrapper_->GetCache()->GetContext();
+    Context::Scope context_scope(context);
 
     Local<Object> obj = self->object_->Get(isolate).As<Object>();
 
     if (obj->IsMap()) {
       result = obj.As<Map>()->Size();
     } else {
-      Local<Context> context = wrapper_->GetCache()->GetContext();
       Local<v8::Array> properties;
       TryCatch tc(isolate);
       if (obj->GetOwnPropertyNames(context).ToLocal(&properties)) {
@@ -325,6 +331,7 @@ using namespace tns;
     HandleScope handle_scope(isolate);
 
     Local<Context> context = wrapper_->GetCache()->GetContext();
+    Context::Scope context_scope(context);
     Local<Object> obj = self->object_->Get(isolate).As<Object>();
 
     Local<Value> value;

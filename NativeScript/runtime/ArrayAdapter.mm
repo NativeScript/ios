@@ -38,16 +38,14 @@ using namespace v8;
   return self;
 }
 
-// With the isolate locked and entered. False when JS threw; `pendingThrow`
-// then holds what the boundary reports, if anything.
-static bool ReadCount(IsolateWrapper* wrapper, Local<Object> object, NSUInteger* result,
-                      NSException* __strong* pendingThrow) {
-  Isolate* isolate = wrapper->Isolate();
+// With the isolate locked and `context` entered. False when JS threw;
+// `pendingThrow` then holds what the boundary reports, if anything.
+static bool ReadCount(Isolate* isolate, Local<Context> context, Local<Object> object,
+                      NSUInteger* result, NSException* __strong* pendingThrow) {
   if (object->IsArray()) {
     *result = object.As<v8::Array>()->Length();
     return true;
   }
-  Local<Context> context = wrapper->GetCache()->GetContext();
   Local<v8::Array> propertyNames;
   TryCatch tc(isolate);
   if (object->GetPropertyNames(context).ToLocal(&propertyNames)) {
@@ -80,9 +78,12 @@ static bool ReadCount(IsolateWrapper* wrapper, Local<Object> object, NSUInteger*
     }
     Isolate::Scope isolate_scope(isolate);
     HandleScope handle_scope(isolate);
+    // Threads other than the isolate's own have no context entered.
+    Local<Context> context = wrapper_->GetCache()->GetContext();
+    Context::Scope context_scope(context);
 
     Local<Object> object = self->object_->Get(isolate).As<Object>();
-    if (!ReadCount(wrapper_, object, &result, &pendingThrow)) {
+    if (!ReadCount(isolate, context, object, &result, &pendingThrow)) {
       result = 0;
     }
   }
@@ -107,12 +108,13 @@ static bool ReadCount(IsolateWrapper* wrapper, Local<Object> object, NSUInteger*
     }
     Isolate::Scope isolate_scope(isolate);
     HandleScope handle_scope(isolate);
+    Local<Context> context = wrapper_->GetCache()->GetContext();
+    Context::Scope context_scope(context);
 
     Local<Object> object = self->object_->Get(isolate).As<Object>();
     NSUInteger count = 0;
     // Out of bounds: return the adapter default rather than aborting.
-    if (ReadCount(wrapper_, object, &count, &pendingThrow) && index < count) {
-      Local<Context> context = wrapper_->GetCache()->GetContext();
+    if (ReadCount(isolate, context, object, &count, &pendingThrow) && index < count) {
       Local<Value> item;
       TryCatch tc(isolate);
       if (!object->Get(context, (uint)index).ToLocal(&item)) {

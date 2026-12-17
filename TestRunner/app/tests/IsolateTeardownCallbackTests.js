@@ -48,4 +48,15 @@ describe("Collection adapters read from native threads", function () {
     it("survive the teardown of the worker that made a dictionary adapter", function (done) {
         terminateWhileQueried("dictionary", 0, done);
     });
+
+    it("enumerate a Map's dictionary adapter off its isolate's thread", function (done) {
+        TNSTestNativeCallbacks.queryFromThreadsForMilliseconds(new Map([["a", 1], ["b", 2]]), 2, 50);
+        (function poll() {
+            if (TNSTestNativeCallbacks.queriesInFlight() > 0) {
+                setTimeout(poll, 10);
+                return;
+            }
+            done();
+        })();
+    });
 });
