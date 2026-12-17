@@ -350,7 +350,8 @@ void JsV8InspectorClient::StartDebuggerWait() {
   }
   NSLog(@"NativeScript waiting for debugger.");
 
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC * 30), dispatch_get_main_queue(), ^{
+  uint64_t waitNs = InspectorTimeoutNs("NS_INSPECTOR_DEBUG_BRK_WAIT_MS", 30000);
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, waitNs), dispatch_get_main_queue(), ^{
     std::lock_guard<std::mutex> lock(this->debuggerWaitMutex_);
     this->debuggerWait_.deadlinePassed = true;
     if (this->debuggerWait_.waiting && this->debuggerWait_.holders.empty()) {
@@ -369,7 +370,8 @@ void JsV8InspectorClient::HoldForDebuggerLocked(uint64_t connectionId) {
   this->debuggerWait_.holders.insert(connectionId);
   // For frontends that never send Runtime.runIfWaitingForDebugger: long enough
   // to enable the debugger.
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC * 3), dispatch_get_main_queue(), ^{
+  uint64_t holdNs = InspectorTimeoutNs("NS_INSPECTOR_DEBUG_BRK_HOLD_MS", 3000);
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, holdNs), dispatch_get_main_queue(), ^{
     // One that left is not ready; its queued disconnect stops the hold.
     std::lock_guard<std::mutex> lock(this->debuggerWaitMutex_);
     if (this->debuggerWait_.connected.count(connectionId) != 0) {

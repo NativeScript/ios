@@ -29,6 +29,11 @@ class InspectorServer {
       std::function<void(uint64_t connectionId, const std::string&)> onMessage);
 };
 
+// Returns defaultMs in nanoseconds. Debug builds take an override in
+// milliseconds from the environment variable `name`, so tests need not sit
+// through it.
+uint64_t InspectorTimeoutNs(const char* name, uint64_t defaultMs);
+
 }  // namespace v8_inspector
 
 #endif /* InspectorServer_h */
