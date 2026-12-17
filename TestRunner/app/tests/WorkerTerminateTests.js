@@ -90,6 +90,17 @@ describe("Worker terminate during entry evaluation", function () {
         })(0);
     });
 
+    it("ends a worker terminated inside a nested run of its run loop", function (done) {
+        var worker = new Worker("./workerTerminate/nestedRunLoopWorker.js");
+        failOnError(worker);
+        worker.onmessage = function (event) {
+            expect(event.data).toBe("nesting");
+            var ended = waitForEnd(worker, 5000);
+            setTimeout(function () { worker.terminate(); }, 150);
+            ended.then(settle(done), settle(done));
+        };
+    });
+
     it("resolves a node:worker_threads terminate() for a worker stuck in its entry", function (done) {
         var wt = require("node:worker_threads");
         var worker = new wt.Worker("~/tests/workerTerminate/busyEntryWorker.js");
