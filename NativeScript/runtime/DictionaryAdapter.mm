@@ -66,7 +66,7 @@ using namespace tns;
     Context::Scope context_scope(context);
     Local<v8::Array> array = self->map_->Get(isolate).As<Map>()->AsArray();
 
-    if (self->index_ < array->Length() - 1) {
+    if (self->index_ + 1 < array->Length()) {
       Local<Value> key;
       TryCatch tc(isolate);
       if (array->Get(context, self->index_).ToLocal(&key)) {

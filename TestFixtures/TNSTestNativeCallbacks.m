@@ -465,6 +465,10 @@ static void QueryFromThreads(id collection, int threads, int ms, void (^read)(id
   return atomic_load(&queriesInFlight);
 }
 
++ (id)firstKeyOf:(NSDictionary*)dictionary {
+  return [[dictionary keyEnumerator] nextObject];
+}
+
 + (void)runOnBackgroundQueue:(void (^)(void))work completion:(void (^)(void))completion {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
     work();

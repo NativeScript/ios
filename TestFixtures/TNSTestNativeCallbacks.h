@@ -109,6 +109,9 @@
 // How many collections passed to query:fromThreads:forMilliseconds: or
 // walk:fromThreads:forMilliseconds: are still held.
 + (int)queriesInFlight;
+// The first object `dictionary`'s key enumerator returns, without asking its
+// count first as fast enumeration does.
++ (id)firstKeyOf:(NSDictionary*)dictionary;
 
 - (void (^)())getBlock;
 - (void (^)())getBlockFromNative;

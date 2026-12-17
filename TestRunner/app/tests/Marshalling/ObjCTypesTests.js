@@ -256,6 +256,11 @@ describe(module.id, function () {
         expect(result).toBe(map);
     });
 
+    it("enumerates no keys of an empty Map passed as an NSDictionary", function () {
+        expect(TNSTestNativeCallbacks.firstKeyOf(new Map())).toBeNull();
+        expect(TNSTestNativeCallbacks.firstKeyOf(new Map([["a", 1]]))).toBe("a");
+    });
+
     it("should be possible to wrap an ArrayBuffer in NSData", function () {
         var data = new Uint8Array([49, 50, 51, 52]);
         var buffer = data.buffer;
