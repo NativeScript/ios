@@ -161,8 +161,9 @@ class JsV8InspectorClient : V8InspectorClient {
   std::map<std::string, std::map<uint64_t, JsDomainEnabler>> jsDomainEnablers_;
   uint64_t lastEnablerGeneration_ = 0;
   // An enable was answered: by the handler's return, its throw, or a reply it
-  // sent later.
-  void SettleJsDomainEnable(v8::Local<v8::Context> context,
+  // sent later. False when a disable or re-enable replaced the entry
+  // meanwhile.
+  bool SettleJsDomainEnable(v8::Local<v8::Context> context,
                             const std::string& domain, uint64_t connectionId,
                             uint64_t generation, bool succeeded);
 
