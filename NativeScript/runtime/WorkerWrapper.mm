@@ -308,11 +308,29 @@ void WorkerWrapper::BackgroundLooper(std::function<void()> func) {
 
     this->DrainPendingTasks();
 
+    // Terminate()'s CFRunLoopStop only ends the activation running at that
+    // moment: one that lands before the loop below is entered, or while a
+    // callout runs a nested activation, is lost. So every activation checks
+    // the flag on entry and at the start of every pass. The thread is pooled
+    // and its run loop outlives this worker, so the observer is removed with
+    // the worker.
+    CFRunLoopObserverRef terminationObserver = CFRunLoopObserverCreateWithHandler(
+        kCFAllocatorDefault, kCFRunLoopEntry | kCFRunLoopBeforeSources, true, 0,
+        ^(CFRunLoopObserverRef observer, CFRunLoopActivity activity) {
+          if (this->isTerminating_) {
+            CFRunLoopStop(CFRunLoopGetCurrent());
+          }
+        });
+    CFRunLoopAddObserver(runLoop, terminationObserver, kCFRunLoopCommonModes);
+
     // A terminate() that interrupted the entry, or the entry's own close(),
     // ends the worker here without a loop turn.
     if (!this->isTerminating_) {
       CFRunLoopRun();
     }
+
+    CFRunLoopObserverInvalidate(terminationObserver);
+    CFRelease(terminationObserver);
   }
 
   // The queue borrows this thread's run loop, so it lets go of it before the
