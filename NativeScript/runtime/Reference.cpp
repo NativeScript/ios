@@ -344,6 +344,11 @@ void* Reference::GetWrappedPointer(Local<Context> context,
     ObjCDataWrapper* dataWrapper = static_cast<ObjCDataWrapper*>(wrappedValue);
     WrapperLifetime::Escape(dataWrapper);
     id target = dataWrapper->Data();
+    if (target == nil && dataWrapper->IsAdapterClaim() &&
+        !tns::ReportReleasedObject(isolate, value, tns::ReleasedReason::kNone,
+                                   "Reference pointer access", true)) {
+      return nullptr;
+    }
     void* handle = malloc(sizeof(id));
     *static_cast<id*>(handle) = target;
     refWrapper->SetData(handle, true);

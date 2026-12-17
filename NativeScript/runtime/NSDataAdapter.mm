@@ -102,35 +102,12 @@ using namespace v8;
 }
 
 - (void)dealloc {
-  if (wrapper_->IsValid()) {
-    auto isolate = wrapper_->Isolate();
-    v8::Locker locker(isolate);
-    Isolate::Scope isolate_scope(isolate);
-    HandleScope handle_scope(isolate);
-    wrapper_->GetCache()->Instances.erase(self);
-    // Detach and free only a wrapper that is still the one we attached: a
-    // finalizer or __releaseNativeCounterpart can have retired it already, and
-    // whatever else sits in the field belongs to another owner. Once the
-    // isolate is gone the field can no longer be read, so the claim is dropped
-    // rather than freed blind.
-    if (dataWrapper_ != nullptr) {
-      Local<Value> value = self->object_->Get(isolate);
-      if (tns::GetValue(isolate, value) == dataWrapper_) {
-        tns::DeleteValue(isolate, value);
-        delete dataWrapper_;
-      }
-      dataWrapper_ = nullptr;
-    }
-    self->object_->Reset();
-  } else if (dataWrapper_ != nullptr) {
-    // The isolate is gone, and with it the JS object and every reader of the
-    // claim; no other path deletes one (__releaseNativeCounterpart leaves
-    // adapter claims attached), so the owner frees it here — adapters
-    // released after a worker isolate's teardown otherwise leak one wrapper
-    // each.
-    delete dataWrapper_;
-    dataWrapper_ = nullptr;
+  if (!tns::TearDownAdapter(self, wrapper_, dataWrapper_, object_.get(), {object_.get()})) {
+    return;
   }
+  // No other path frees an adapter claim, attached or not.
+  delete dataWrapper_;
+  dataWrapper_ = nullptr;
 
   delete self->wrapper_;
   self->object_ = nullptr;

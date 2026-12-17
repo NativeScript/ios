@@ -1,5 +1,6 @@
 #import "TNSTestNativeCallbacks.h"
 #import <objc/message.h>
+#import <stdatomic.h>
 
 #if !defined(UNUSED)
 #define UNUSED(variable) (void)variable
@@ -410,6 +411,132 @@
     }
     usleep(arc4random_uniform(3001));
   }
+}
+
+static atomic_int queriesInFlight;
+
+static void QueryFromThreads(id collection, int threads, int ms, void (^read)(id)) {
+  uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)ms * NSEC_PER_MSEC;
+  __block id held = collection;
+  dispatch_group_t group = dispatch_group_create();
+  atomic_fetch_add(&queriesInFlight, 1);
+  for (int i = 0; i < threads; i++) {
+    dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+      id queried = held;
+      while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline) {
+        @autoreleasepool {
+          read(queried);
+        }
+      }
+    });
+  }
+  dispatch_group_notify(group, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+    held = nil;
+    atomic_fetch_sub(&queriesInFlight, 1);
+  });
+}
+
++ (void)query:(id)collection fromThreads:(int)threads forMilliseconds:(int)ms {
+  QueryFromThreads(collection, threads, ms, ^(id queried) {
+    if ([queried isKindOfClass:[NSArray class]]) {
+      NSArray* array = queried;
+      if (array.count > 0) {
+        UNUSED([array objectAtIndex:0]);
+      }
+    } else if ([queried isKindOfClass:[NSDictionary class]]) {
+      NSDictionary* dictionary = queried;
+      UNUSED(dictionary.count);
+      for (id key in dictionary) {
+        UNUSED([dictionary objectForKey:key]);
+      }
+    }
+  });
+}
+
++ (void)walk:(id)collection fromThreads:(int)threads forMilliseconds:(int)ms {
+  QueryFromThreads(collection, threads, ms, ^(id queried) {
+    for (id element in queried) {
+      UNUSED(element);
+    }
+  });
+}
+
++ (void)copyEntries:(id)collection fromThreads:(int)threads forMilliseconds:(int)ms {
+  QueryFromThreads(collection, threads, ms, ^(id queried) {
+    NSUInteger count = [queried count];
+    NSArray* entries = [queried isKindOfClass:[NSArray class]]
+                           ? [self objectsOf:queried from:0 count:(int)count]
+                           : [self entriesOf:queried count:(int)count];
+    for (id entry in entries) {
+      UNUSED([entry hash]);
+    }
+  });
+}
+
++ (int)queriesInFlight {
+  return atomic_load(&queriesInFlight);
+}
+
++ (id)firstKeyOf:(NSDictionary*)dictionary {
+  return [[dictionary keyEnumerator] nextObject];
+}
+
++ (BOOL)array:(NSArray*)array hasNSNullAt:(int)index {
+  return [array objectAtIndex:index] == [NSNull null];
+}
+
++ (BOOL)dictionary:(NSDictionary*)dictionary hasNilFor:(NSString*)key {
+  return [dictionary objectForKey:key] == nil;
+}
+
++ (NSArray<NSString*>*)joinsOf:(NSArray*)array {
+  NSArray* copy = [array copy];
+  return @[ [copy componentsJoinedByString:@","], [array componentsJoinedByString:@","] ];
+}
+
++ (NSArray*)objectsOf:(NSArray*)array from:(int)start count:(int)count {
+  id __unsafe_unretained* objects = (id __unsafe_unretained*)malloc(MAX(count, 1) * sizeof(id));
+  memset((void*)objects, 0xAA, MAX(count, 1) * sizeof(id));
+  NSMutableArray* result = [NSMutableArray array];
+  @try {
+    [array getObjects:objects range:NSMakeRange(start, count)];
+    for (int i = 0; i < count; i++) {
+      [result addObject:objects[i]];
+    }
+  } @finally {
+    free((void*)objects);
+  }
+  return result;
+}
+
++ (NSArray*)entriesOf:(NSDictionary*)dictionary count:(int)count {
+  size_t size = MAX(count, 1) * sizeof(id);
+  id __unsafe_unretained* objects = (id __unsafe_unretained*)malloc(size);
+  id __unsafe_unretained* keys = (id __unsafe_unretained*)malloc(size);
+  memset((void*)objects, 0xAA, size);
+  memset((void*)keys, 0xAA, size);
+  NSMutableArray* result = [NSMutableArray array];
+  @try {
+    [dictionary getObjects:objects andKeys:keys count:count];
+    for (int i = 0; i < count; i++) {
+      [result addObject:keys[i]];
+      [result addObject:objects[i]];
+    }
+  } @finally {
+    free((void*)objects);
+    free((void*)keys);
+  }
+  return result;
+}
+
++ (NSArray*)keysOf:(NSDictionary*)dictionary step:(void (^)(NSString*))step {
+  NSMutableArray* keys = [NSMutableArray array];
+  NSEnumerator* enumerator = [dictionary keyEnumerator];
+  for (NSString* key = [enumerator nextObject]; key != nil; key = [enumerator nextObject]) {
+    [keys addObject:key];
+    step(key);
+  }
+  return keys;
 }
 
 + (void)runOnBackgroundQueue:(void (^)(void))work completion:(void (^)(void))completion {

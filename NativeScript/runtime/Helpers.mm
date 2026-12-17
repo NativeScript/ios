@@ -24,6 +24,7 @@
 #include "Caches.h"
 #include "Checks.h"
 #include "ErrorEvents.h"
+#include "IsolateWrapper.h"
 #include "NativeScriptException.h"
 #include "ObjectManager.h"
 #include "Runtime.h"
@@ -277,6 +278,26 @@ tns::BaseDataWrapper* tns::GetValue(Isolate* isolate, const Local<Value>& val) {
 
   return static_cast<BaseDataWrapper*>(
       metadataProp.As<External>()->Value(v8::kExternalPointerTypeTagDefault));
+}
+
+tns::BaseDataWrapper* tns::GetValueForMarshalling(Isolate* isolate, const Local<Value>& val,
+                                                  id* data) {
+  BaseDataWrapper* wrapper = tns::GetValue(isolate, val);
+  if (wrapper == nullptr || wrapper->Type() != WrapperType::ObjCObject) {
+    return wrapper;
+  }
+  ObjCDataWrapper* objcWrapper = static_cast<ObjCDataWrapper*>(wrapper);
+  id target = objcWrapper->Data();
+  if (target == nil && objcWrapper->IsAdapterClaim()) {
+    // Detached but not freed: the dying adapter owns its claim. With the slot
+    // empty, the replacement attaches its own and is found by later marshals.
+    tns::DeleteValue(isolate, val);
+    return nullptr;
+  }
+  if (data != nullptr) {
+    *data = target;
+  }
+  return wrapper;
 }
 
 namespace {
@@ -559,9 +580,47 @@ std::atomic<int> wrapperLifetimeWarnings_{-1};
 
 }  // namespace
 
+bool tns::TearDownAdapter(id adapter, IsolateWrapper* wrapper, ObjCDataWrapper* claim,
+                          Persistent<Value>* claimHolder,
+                          std::initializer_list<Persistent<Value>*> handles) {
+  if (wrapper->HandOffTeardown([adapter]() { [adapter dealloc]; })) {
+    return false;
+  }
+  IsolatePin pin = wrapper->Pin();
+  if (!pin) {
+    return true;
+  }
+  Isolate* isolate = wrapper->Isolate();
+  v8::Locker locker(isolate);
+  // Validity is not the test: until the teardown closes the gate it can still
+  // reach the claim through the JS object, so it is detached under the Locker
+  // even once the isolate is invalidated.
+  if (wrapper->IsTornDown()) {
+    return true;
+  }
+  Isolate::Scope isolate_scope(isolate);
+  HandleScope handle_scope(isolate);
+  wrapper->GetCache()->Instances.erase(adapter);
+  // Detach only a claim that is still the one the adapter attached: marshalling
+  // the object once the adapter's last release has started detaches it, and
+  // whatever else sits in the field belongs to another owner.
+  if (claim != nullptr) {
+    Local<Value> value = claimHolder->Get(isolate);
+    if (tns::GetValue(isolate, value) == claim) {
+      tns::DeleteValue(isolate, value);
+    }
+  }
+  for (Persistent<Value>* handle : handles) {
+    if (handle != nullptr) {
+      handle->Reset();
+    }
+  }
+  return true;
+}
+
 tns::BaseDataWrapper* tns::GetValueOrReport(Isolate* isolate, const Local<Value>& val,
                                             const char* operation) {
-  BaseDataWrapper* wrapper = tns::GetValue(isolate, val);
+  BaseDataWrapper* wrapper = tns::GetValueForMarshalling(isolate, val);
   if (wrapper != nullptr) {
     return wrapper;
   }

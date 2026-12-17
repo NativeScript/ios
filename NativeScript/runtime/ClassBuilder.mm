@@ -314,7 +314,7 @@ void InitializerHookCallback(ffi_cif* cif, void* retValue, void** argValues, voi
   id result = nil;
   {
     IsolatePin pin = hook->isolateWrapper.Pin();
-    if (!pin || !hook->isolateWrapper.IsValid()) {
+    if (!pin || !hook->isolateWrapper.IsAlive()) {
       CallSuperInitializer(cif, retValue, argValues, hook->hookClass);
       return;
     }
@@ -1002,10 +1002,15 @@ void ClassBuilder::RegisterNativeTypeScriptExtendsFunction(Local<Context> contex
         cache->CtorFuncs.emplace(extendedClassName, poExtendedClassCtorFunc);
 
         IMP newInitialize = imp_implementationWithBlock(^(id self) {
-          if (!isolateWrapper.IsValid()) {
+          // +initialize runs on whichever thread first messages the class.
+          IsolatePin pin = isolateWrapper.Pin();
+          if (!pin || !isolateWrapper.IsAlive()) {
             return;
           }
           v8::Locker locker(isolate);
+          if (!isolateWrapper.IsValid()) {
+            return;
+          }
           Isolate::Scope isolate_scope(isolate);
           HandleScope handle_scope(isolate);
           Local<Context> context = Caches::Get(isolate)->GetContext();
@@ -2495,7 +2500,7 @@ void ClassBuilder::ExposeProperties(Isolate* isolate, Class extendedClass,
           // Validity is checked before and again after taking the Locker, for
           // the reasons given in ArgConverter::MethodCallback.
           IsolatePin pin = context->isolateWrapper_.Pin();
-          if (!pin || !context->isolateWrapper_.IsValid()) {
+          if (!pin || !context->isolateWrapper_.IsAlive()) {
             memset(retValue, 0, cif->rtype->size);
             return;
           }
@@ -2554,7 +2559,7 @@ void ClassBuilder::ExposeProperties(Isolate* isolate, Class extendedClass,
         NSException* __strong pendingThrow = nil;
         {
           IsolatePin pin = context->isolateWrapper_.Pin();
-          if (!pin || !context->isolateWrapper_.IsValid()) {
+          if (!pin || !context->isolateWrapper_.IsAlive()) {
             return;
           }
           v8::Locker locker(isolate);

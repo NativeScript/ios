@@ -176,6 +176,11 @@ Local<Value> ArgConverter::Invoke(Local<Context> context, Class klass, Local<Obj
     } else if (wrapper->Type() == WrapperType::ObjCObject) {
       ObjCDataWrapper* objcWrapper = static_cast<ObjCDataWrapper*>(wrapper);
       target = objcWrapper->Data();
+      if (target == nil && objcWrapper->IsAdapterClaim()) {
+        const char* jsNameStr = meta ? meta->jsName() : "<unknown>";
+        tns::ThrowReleasedObject(isolate, tns::ReleasedReason::kNone,
+                                 std::string("method '") + jsNameStr + "' receiver");
+      }
 
       auto cache = Caches::Get(isolate);
       auto it = cache->ClassPrototypes.find(std::string_view(object_getClassName(target)));
@@ -415,7 +420,7 @@ void ArgConverter::MethodCallback(ffi_cif* cif, void* retValue, void** argValues
     // lock cannot dispose the isolate before the wait is over. Free when this
     // thread has already entered the isolate.
     IsolatePin pin = data->isolateWrapper_.Pin();
-    if (!pin || !data->isolateWrapper_.IsValid()) {
+    if (!pin || !data->isolateWrapper_.IsAlive()) {
       memset(retValue, 0, cif->rtype->size);
       [consumedArgument release];
       return;
@@ -686,11 +691,10 @@ bool ArgConverter::SetValue(Local<Context> context, void* retValue, size_t retur
     if (type == BinaryTypeEncodingType::InterfaceDeclarationReference ||
         type == BinaryTypeEncodingType::InstanceTypeEncoding ||
         type == BinaryTypeEncodingType::IdEncoding) {
-      BaseDataWrapper* baseWrapper = tns::GetValue(isolate, value);
+      id data = nil;
+      BaseDataWrapper* baseWrapper = tns::GetValueForMarshalling(isolate, value, &data);
       if (baseWrapper != nullptr && baseWrapper->Type() == WrapperType::ObjCObject) {
-        ObjCDataWrapper* wrapper = static_cast<ObjCDataWrapper*>(baseWrapper);
-        WrapperLifetime::Escape(wrapper);
-        id data = wrapper->Data();
+        WrapperLifetime::Escape(static_cast<ObjCDataWrapper*>(baseWrapper));
         memset(retValue, 0, sizeof(id));
         *static_cast<id __strong*>(retValue) = data;
         return true;
@@ -1529,13 +1533,12 @@ Intercepted ArgConverter::IndexedPropertySetterCallback(
     return v8::Intercepted::kNo;
   }
 
-  BaseDataWrapper* itemWrapper = tns::GetValue(isolate, value);
+  id item = nil;
+  BaseDataWrapper* itemWrapper = tns::GetValueForMarshalling(isolate, value, &item);
   if (itemWrapper == nullptr || itemWrapper->Type() != WrapperType::ObjCObject) {
     return v8::Intercepted::kNo;
   }
 
-  ObjCDataWrapper* objcItemDataWrapper = static_cast<ObjCDataWrapper*>(itemWrapper);
-  id item = objcItemDataWrapper->Data();
   [target replaceObjectAtIndex:index withObject:item];
   // Not intercepted: the native write is done, but V8 must still perform
   // the ordinary store, which is what the old void-returning callback did

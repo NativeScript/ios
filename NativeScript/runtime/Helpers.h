@@ -310,6 +310,23 @@ v8::Local<v8::Context> GetCreationContextOrCurrent(v8::Isolate* isolate,
 // field instead of the wrapper it read.
 void SetValue(v8::Isolate* isolate, const v8::Local<v8::Object>& obj, BaseDataWrapper* value);
 BaseDataWrapper* GetValue(v8::Isolate* isolate, const v8::Local<v8::Value>& val);
+// Acquires an autoreleased reference for an adapter claim. A claim whose
+// adapter's last release has started is detached and reads as null, so the
+// value gets a fresh adapter that attaches its own claim. For an ObjC object
+// wrapper, `data` receives its object, so callers need not load a claim again.
+BaseDataWrapper* GetValueForMarshalling(v8::Isolate* isolate, const v8::Local<v8::Value>& val,
+                                        id* data = nullptr);
+
+class IsolateWrapper;
+// The isolate side of a collection adapter's -dealloc. False when the teardown
+// was handed off to the adapter's isolate: -dealloc must return at once, and
+// runs again from there. Otherwise, unless the isolate is torn down, the
+// adapter leaves Instances, `claim` is detached from `claimHolder` if it is
+// still attached there, and `handles` (nulls skipped) are reset; -dealloc
+// then frees its own state, `claim` included, attached or not.
+bool TearDownAdapter(id adapter, IsolateWrapper* wrapper, ObjCDataWrapper* claim,
+                     v8::Persistent<v8::Value>* claimHolder,
+                     std::initializer_list<v8::Persistent<v8::Value>*> handles);
 
 // A tagged pointer carries its value in the pointer itself: it is never
 // retained, released or deallocated, and its retain count means nothing. Only
@@ -346,8 +363,8 @@ enum class ReleasedObjectPolicy {
 ReleasedObjectPolicy GetReleasedObjectPolicy();
 void SetReleasedObjectPolicy(ReleasedObjectPolicy policy);
 
-// Like GetValue, but applies ReleasedObjectPolicy when the object carries no
-// wrapper: throws (kThrow) or schedules a `releasednativeaccess` event
+// Like GetValueForMarshalling, but applies ReleasedObjectPolicy when the object
+// carries no wrapper: throws (kThrow) or schedules a `releasednativeaccess` event
 // (kReport, deduplicated per object), returning nullptr either way.
 // `operation` names the API surface for the event payload / error message.
 // Callers must no-op on nullptr; paths that would otherwise read the internal

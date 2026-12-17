@@ -9,6 +9,7 @@
 #ifndef IsolateWrapper_h
 #define IsolateWrapper_h
 
+#include <functional>
 #include <type_traits>
 
 #include "Caches.h"
@@ -53,6 +54,11 @@ class IsolatePin {
   IsolatePin(const IsolatePin&) = delete;
   IsolatePin& operator=(const IsolatePin&) = delete;
   explicit operator bool() const { return usable_; }
+  // Whether this thread has entered the isolate, and so took no pin. Such a
+  // thread need not check IsAlive before taking the Locker: the isolate cannot
+  // be disposed while it is entered here, and LockedCache, read under the
+  // Locker, sees a teardown that has begun on any thread.
+  bool Entered() const { return usable_ && !pinned_; }
 
  private:
   int id_;
@@ -65,6 +71,15 @@ class IsolatePin {
 class IsolateWrapper {
 public:
     bool IsValid() const;
+    // Whether the isolate's teardown has not begun. Unlike IsValid it reads no
+    // isolate data slot, so it is safe to call without the Locker; call it
+    // while pinned, and check IsValid again once the Locker is held.
+    bool IsAlive() const;
+    // For a thread holding the isolate's Locker, which Caches::Remove also
+    // takes: the isolate's Caches, or nullptr once its teardown has begun or
+    // when they belong to a later isolate at this address. Cheaper than
+    // IsValid followed by GetCache.
+    tns::Caches* LockedCache() const;
     inline std::shared_ptr<tns::Caches> GetCache() const {
         return tns::Caches::Get(isolate_);
     }
@@ -90,6 +105,20 @@ public:
     inline bool BelongsTo(v8::Isolate* isolate) const {
       return gateId_ != -1 && tns::Caches::GateIdOf(isolate) == gateId_;
     }
+    // For a teardown that needs this isolate's Locker and can be reached from
+    // any thread. Only this isolate's runtime thread, or a thread already
+    // holding its Locker, may wait for that Locker: any other thread may hold
+    // another isolate's Locker that a thread inside this isolate is waiting
+    // for, or be the main thread. From such a thread `teardown` is queued for
+    // this isolate's loop, which runs the queued teardowns from one entry, and
+    // true is returned; the caller must then return without touching anything
+    // `teardown` frees, this wrapper included. `teardown` runs once: from the
+    // loop, or when the loop drops the entry while shutting down. If the loop
+    // refuses the post, a native queue runs it without holding any isolate
+    // lock. False means the caller runs the teardown itself. The teardown must
+    // call this first, and must pin and check IsTornDown() under the Locker
+    // before touching handles.
+    bool HandOffTeardown(std::function<void()> teardown) const;
 
    private:
     v8::Isolate* isolate_;

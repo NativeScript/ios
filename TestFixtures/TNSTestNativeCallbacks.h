@@ -98,6 +98,35 @@
 // the calling thread. Returns the retain count the background retain started from.
 + (NSUInteger)retainOnBackgroundQueueThenRelease:(__unsafe_unretained id)object;
 
+// Reads `collection` (an NSArray or NSDictionary) in a tight loop from
+// `threads` global-queue threads until `ms` have passed. Those loops hold the
+// last references to it, so its final release lands on a background thread
+// once they end.
++ (void)query:(id)collection fromThreads:(int)threads forMilliseconds:(int)ms;
+// Like query:fromThreads:forMilliseconds:, but walks `collection` with fast
+// enumeration, which reads every element against a -count read earlier.
++ (void)walk:(id)collection fromThreads:(int)threads forMilliseconds:(int)ms;
+// Like query:fromThreads:forMilliseconds:, but reads all of `collection` at
+// once, as copying it does, into a buffer it checks every entry of.
++ (void)copyEntries:(id)collection fromThreads:(int)threads forMilliseconds:(int)ms;
+// How many collections passed to the three methods above are still held.
++ (int)queriesInFlight;
+// The first object `dictionary`'s key enumerator returns, without asking its
+// count first as fast enumeration does.
++ (id)firstKeyOf:(NSDictionary*)dictionary;
++ (BOOL)array:(NSArray*)array hasNSNullAt:(int)index;
++ (BOOL)dictionary:(NSDictionary*)dictionary hasNilFor:(NSString*)key;
+// -componentsJoinedByString: on a copy of `array`, then on `array` itself.
++ (NSArray<NSString*>*)joinsOf:(NSArray*)array;
+// What -getObjects:range: writes for `count` elements from `start`.
++ (NSArray*)objectsOf:(NSArray*)array from:(int)start count:(int)count;
+// What -getObjects:andKeys:count: writes for `count` entries: each key followed
+// by its object.
++ (NSArray*)entriesOf:(NSDictionary*)dictionary count:(int)count;
+// Every key `dictionary`'s key enumerator returns, calling `step` with each one
+// before asking for the next.
++ (NSArray*)keysOf:(NSDictionary*)dictionary step:(void (^)(NSString*))step;
+
 - (void (^)())getBlock;
 - (void (^)())getBlockFromNative;
 
