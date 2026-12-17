@@ -469,6 +469,16 @@ static void QueryFromThreads(id collection, int threads, int ms, void (^read)(id
   return [[dictionary keyEnumerator] nextObject];
 }
 
++ (NSArray*)keysOf:(NSDictionary*)dictionary step:(void (^)(NSString*))step {
+  NSMutableArray* keys = [NSMutableArray array];
+  NSEnumerator* enumerator = [dictionary keyEnumerator];
+  for (NSString* key = [enumerator nextObject]; key != nil; key = [enumerator nextObject]) {
+    [keys addObject:key];
+    step(key);
+  }
+  return keys;
+}
+
 + (void)runOnBackgroundQueue:(void (^)(void))work completion:(void (^)(void))completion {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
     work();

@@ -607,10 +607,9 @@ describe("GC finalizer callbacks", function () {
         expect(survivor.count).toBe(2);
     });
 
-    // A key enumerator reads the persistent its adapter owns, and the adapter
-    // resets that persistent in -dealloc, so an enumeration keeps its adapter
-    // alive for as long as the enumerator itself lives.
-    it("keeps a dictionary adapter alive for its keys enumerator", function () {
+    // A key enumerator holds its own copy of the keys, so it may outlive the
+    // adapter that vended it.
+    it("enumerates a dictionary adapter's keys while adapters come and go", function () {
         var rounds = 8;
 
         for (var r = 0; r < rounds; r++) {
@@ -782,6 +781,8 @@ describe("GC finalizer callbacks", function () {
                 center.removeObserver(observer);
                 expect(values.length).toBe(4);
                 var keys = [values[0].keyEnumerator(), values[1].keyEnumerator()];
+                var halfway = values[0].keyEnumerator();
+                expect(halfway.nextObject()).toBe("answer");
                 worker.terminate();
                 TNSTestNativeCallbacks.repeatPausingAfter(100, function () {
                     values[0].count;
@@ -800,6 +801,7 @@ describe("GC finalizer callbacks", function () {
                     expect(values[2].count).toBe(0);
                     expect(keys[0].nextObject()).toBeNull();
                     expect(keys[1].nextObject()).toBeNull();
+                    expect(halfway.nextObject()).toBeNull();
                     expect(values[3].length).toBe(2);
                     done();
                 })();
