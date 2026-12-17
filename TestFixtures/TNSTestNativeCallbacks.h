@@ -149,6 +149,15 @@
 // DictionaryAdapter's objectForKey boundary).
 + (id)dictionaryValueForKey:(NSDictionary*)dictionary key:(NSString*)key;
 
+// How many of the objects read from `array`, or of `dictionary`'s values, are
+// still alive once the pool they were read in has drained.
++ (int)elementsOutlivingReadOf:(NSArray*)array;
++ (int)valuesOutlivingReadOf:(NSDictionary*)dictionary;
+// Reads `array`'s first element on two threads without retaining it. The first
+// thread drains its pool while the second still uses the element. `shared`:
+// both read the same object; `outlived`: it was still alive for the second.
++ (void)readFirstOf:(NSArray*)array onTwoThreads:(void (^)(BOOL shared, BOOL outlived))completion;
+
 // Reads a key path from an object natively via KVC (exercises a JS property
 // accessor boundary).
 + (id)objectValueForKey:(id)object key:(NSString*)key;

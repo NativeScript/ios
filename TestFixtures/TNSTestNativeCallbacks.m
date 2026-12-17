@@ -614,6 +614,65 @@ static void QueryFromThreads(id collection, int threads, int ms, void (^read)(id
   return [dictionary objectForKey:key];
 }
 
+static int AliveIn(NSPointerArray* weakObjects) {
+  int alive = 0;
+  for (NSUInteger i = 0; i < weakObjects.count; i++) {
+    alive += [weakObjects pointerAtIndex:i] != NULL ? 1 : 0;
+  }
+  return alive;
+}
+
++ (int)elementsOutlivingReadOf:(NSArray*)array {
+  NSPointerArray* read = [NSPointerArray weakObjectsPointerArray];
+  @autoreleasepool {
+    for (NSUInteger i = 0; i < array.count; i++) {
+      [read addPointer:(__bridge void*)[array objectAtIndex:i]];
+    }
+  }
+  return AliveIn(read);
+}
+
++ (int)valuesOutlivingReadOf:(NSDictionary*)dictionary {
+  NSPointerArray* read = [NSPointerArray weakObjectsPointerArray];
+  @autoreleasepool {
+    for (NSString* key in dictionary) {
+      [read addPointer:(__bridge void*)[dictionary objectForKey:key]];
+    }
+  }
+  return AliveIn(read);
+}
+
++ (void)readFirstOf:(NSArray*)array onTwoThreads:(void (^)(BOOL, BOOL))completion {
+  dispatch_semaphore_t firstRead = dispatch_semaphore_create(0);
+  dispatch_semaphore_t secondRead = dispatch_semaphore_create(0);
+  dispatch_semaphore_t firstDrained = dispatch_semaphore_create(0);
+  __block const void* first = NULL;
+  [NSThread detachNewThreadWithBlock:^{
+    @autoreleasepool {
+      first = CFArrayGetValueAtIndex((__bridge CFArrayRef)array, 0);
+      dispatch_semaphore_signal(firstRead);
+      dispatch_semaphore_wait(secondRead, DISPATCH_TIME_FOREVER);
+    }
+    dispatch_semaphore_signal(firstDrained);
+  }];
+  [NSThread detachNewThreadWithBlock:^{
+    BOOL shared;
+    BOOL outlived;
+    dispatch_semaphore_wait(firstRead, DISPATCH_TIME_FOREVER);
+    @autoreleasepool {
+      const void* second = CFArrayGetValueAtIndex((__bridge CFArrayRef)array, 0);
+      __weak id element = (__bridge id)second;
+      shared = second == first;
+      dispatch_semaphore_signal(secondRead);
+      dispatch_semaphore_wait(firstDrained, DISPATCH_TIME_FOREVER);
+      outlived = element != nil;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+      completion(shared, outlived);
+    });
+  }];
+}
+
 + (id)objectValueForKey:(id)object key:(NSString*)key {
   return [object valueForKey:key];
 }

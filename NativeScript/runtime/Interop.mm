@@ -1055,8 +1055,7 @@ id Interop::ToObject(Local<Context> context, v8::Local<v8::Value> arg) {
         return nil;
       }
     }
-    ArrayAdapter* adapter = [[ArrayAdapter alloc] initWithJSObject:array isolate:isolate];
-    return adapter;
+    return [[[ArrayAdapter alloc] initWithJSObject:array isolate:isolate] autorelease];
   } else if (arg->IsObject()) {
     id objcData = nil;
     if (BaseDataWrapper* wrapper = tns::GetValueForMarshalling(isolate, arg, &objcData)) {
@@ -1106,10 +1105,8 @@ id Interop::ToObject(Local<Context> context, v8::Local<v8::Value> arg) {
           return ensured;
         }
       }
-      DictionaryAdapter* adapter = [[DictionaryAdapter alloc] initWithJSObject:source.As<Object>()
-                                                                       isolate:isolate];
-      // CFAutorelease(adapter);
-      return adapter;
+      return [[[DictionaryAdapter alloc] initWithJSObject:source.As<Object>()
+                                                  isolate:isolate] autorelease];
     }
   }
 
