@@ -22,7 +22,7 @@
 namespace tns {
 
 bool IsolateWrapper::IsValid() const {
-  return Runtime::IsAlive(isolate_) && LockedCache() != nullptr;
+  return IsAlive() && LockedCache() != nullptr;
 }
 
 Caches* IsolateWrapper::LockedCache() const {
@@ -33,13 +33,11 @@ Caches* IsolateWrapper::LockedCache() const {
     return nullptr;
   }
   Caches* cache = static_cast<std::shared_ptr<Caches>*>(slot)->get();
-  if (cache->IsTearingDown() || cache->Gate() != gate_) {
+  if (cache->Gate() != gate_ || gate_->IsTearingDown()) {
     return nullptr;
   }
   return cache;
 }
-
-bool IsolateWrapper::IsAlive() const { return Runtime::IsAlive(isolate_); }
 
 namespace {
 

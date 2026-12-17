@@ -56,7 +56,7 @@ public:
     // Whether the isolate's teardown has not begun. Unlike IsValid it reads no
     // isolate data slot, so it is safe to call without the Locker; call it
     // while pinned, and check IsValid again once the Locker is held.
-    bool IsAlive() const;
+    bool IsAlive() const { return !gate_->IsTearingDown(); }
     // For a thread holding the isolate's Locker, which Caches::Remove also
     // takes: the isolate's Caches, or nullptr once its teardown has begun or
     // when they belong to a later isolate at this address. Cheaper than

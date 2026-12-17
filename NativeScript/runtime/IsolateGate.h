@@ -11,6 +11,9 @@ namespace tns {
 // Once the teardown has closed the gate, no wrapper can be reached from JS any
 // more and pins are refused.
 //
+// A gate also tells, without the Locker, whether the teardown has begun, which
+// happens well before the gate closes.
+//
 // The closed flag and the pin count share one atomic word, so a pin and
 // Close() always fall in one order: either the pin sees the flag, or
 // RetireIfUnpinned(), which runs after Close(), sees the pin.
@@ -30,6 +33,7 @@ class alignas(128) IsolateGate {
   static IsolateGate* Closed() {
     static IsolateGate* gate = [] {
       auto* closed = new IsolateGate(-1);
+      closed->BeginTeardown();
       closed->Close();
       return closed;
     }();
@@ -56,6 +60,15 @@ class alignas(128) IsolateGate {
   // everything done under the pin.
   void Unpin() { state_.fetch_sub(kPin, std::memory_order_release); }
 
+  // Pins are still given: wrappers stay reachable until Close().
+  void BeginTeardown() {
+    state_.fetch_or(kTearingDown, std::memory_order_acq_rel);
+  }
+
+  bool IsTearingDown() const {
+    return (state_.load(std::memory_order_acquire) & kTearingDown) != 0;
+  }
+
   // Called by the teardown while it holds the isolate's Locker, after the last
   // walk that reads wrappers through JS objects.
   void Close() { state_.fetch_or(kClosed, std::memory_order_acq_rel); }
@@ -67,12 +80,14 @@ class alignas(128) IsolateGate {
   // Whether the isolate of this closed gate may be disposed. A pin being
   // refused at this moment can make it false; ask again later.
   bool RetireIfUnpinned() const {
-    return state_.load(std::memory_order_acquire) == kClosed;
+    return state_.load(std::memory_order_acquire) < kPin;
   }
 
  private:
-  static constexpr uint32_t kClosed = 1;
-  static constexpr uint32_t kPin = 2;
+  static constexpr uint32_t kTearingDown = 1;
+  static constexpr uint32_t kClosed = 2;
+  // The bits from here up count the pins.
+  static constexpr uint32_t kPin = 4;
 
   std::atomic<uint32_t> state_{0};
   const int id_;
