@@ -254,6 +254,46 @@ describe("Wrapper lifetime leak cycles", function () {
         });
     });
 
+    it("walks JS blocks another isolate replaces meanwhile", function (done) {
+        var key = "TNSLeakForeignBlocks";
+        var holders = NSMutableArray.alloc().init();
+        for (var i = 0; i < 300; i++) {
+            holders.addObject(TNSObjCTypes.alloc().init());
+        }
+        var shared = NSThread.mainThread.threadDictionary;
+        shared.setObjectForKey(holders, key);
+        var worker = new Worker("~/shared/Workers/EvalWorker.js");
+        function finish() {
+            worker.terminate();
+            shared.removeObjectForKey(key);
+            done();
+        }
+        worker.onerror = function (error) {
+            fail(error.message);
+            finish();
+        };
+        worker.onmessage = function () {
+            for (var run = 0; run < 5; run++) {
+                expect(runtime.findLeakCycles().nativeObjects).toBeGreaterThan(300);
+            }
+            finish();
+        };
+        // One round per timer: the pool each round drains holds its blocks too,
+        // so the next round frees them.
+        worker.postMessage({
+            eval:
+                "var holders = NSThread.mainThread.threadDictionary.objectForKey('" + key + "');" +
+                "function replaceBlocks() {" +
+                "  for (var i = 0; i < 300; i++) {" +
+                "    holders.objectAtIndex(i).retainedBlock = function () { };" +
+                "  }" +
+                "  setTimeout(replaceBlocks, 0);" +
+                "}" +
+                "replaceBlocks();" +
+                "postMessage('replaced');",
+        });
+    }, 60000);
+
     describe("in a worker", function () {
         // Calls each diagnostic in a fresh worker isolate and reports how it ended.
         function callInWorker(done, check) {

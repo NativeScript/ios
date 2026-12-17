@@ -550,6 +550,8 @@ class BlockWrapper : public BaseDataWrapper {
   // must be retained while the mutex excludes its dispose helper.
   void* Block() { return this->block_; }
   void* RetainBlock();
+  // The borrowed JS block's address, or null once its disposal has started.
+  const void* LiveBlock();
   void ClearBlock() {
     std::lock_guard<UnfairMutex> lock(blockMutex_);
     block_ = nullptr;

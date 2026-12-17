@@ -318,6 +318,7 @@ Runtime::~Runtime() {
       // worker thread lets go of it once this destructor has returned.
       Caches::Workers->Remove(this->workerId_);
     }
+    Interop::ForgetJSBlocks(this->isolate_);
     Caches::Remove(this->isolate_);
     stateBag_.Close();
 
