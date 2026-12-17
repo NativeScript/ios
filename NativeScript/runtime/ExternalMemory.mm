@@ -24,9 +24,9 @@ ExternalMemoryCharge::~ExternalMemoryCharge() {
   }
   // A closed gate means the isolate is being disposed, which drops its
   // external memory total with it.
-  if (IsolateGates::TryPin(gateId_)) {
+  if (gate_->TryPin()) {
     accounter_.Decrease(isolate_, bytes_);
-    IsolateGates::Unpin(gateId_);
+    gate_->Unpin();
   }
 }
 
@@ -148,8 +148,7 @@ void SetSize(Isolate* isolate, BaseDataWrapper* wrapper, size_t bytes) {
     if (bytes == 0) {
       return;
     }
-    auto created =
-        std::make_unique<ExternalMemoryCharge>(isolate, Caches::Get(isolate)->getGateId());
+    auto created = std::make_unique<ExternalMemoryCharge>(isolate, Caches::GateOf(isolate));
     charge = created.get();
     wrapper->SetExternalCharge(std::move(created));
   } else if (charge->Isolate() != isolate) {

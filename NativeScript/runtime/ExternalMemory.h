@@ -3,6 +3,7 @@
 
 #include <cstddef>
 
+#include "IsolateGate.h"
 #include "v8-external-memory-accounter.h"
 #include "v8.h"
 
@@ -20,8 +21,8 @@ class BaseDataWrapper;
 // is being disposed and the bytes are dropped with it.
 class ExternalMemoryCharge {
  public:
-  ExternalMemoryCharge(v8::Isolate* isolate, int gateId)
-      : isolate_(isolate), gateId_(gateId) {}
+  ExternalMemoryCharge(v8::Isolate* isolate, IsolateGate* gate)
+      : isolate_(isolate), gate_(gate) {}
   ~ExternalMemoryCharge();
   ExternalMemoryCharge(const ExternalMemoryCharge&) = delete;
   ExternalMemoryCharge& operator=(const ExternalMemoryCharge&) = delete;
@@ -34,7 +35,7 @@ class ExternalMemoryCharge {
 
  private:
   v8::Isolate* isolate_;
-  int gateId_;
+  IsolateGate* gate_;
   size_t bytes_ = 0;
   v8::ExternalMemoryAccounter accounter_;
 };

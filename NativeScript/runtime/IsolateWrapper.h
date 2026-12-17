@@ -14,41 +14,23 @@
 
 #include "Caches.h"
 #include "Constants.h"
+#include "IsolateGate.h"
 #include "v8.h"
 
 namespace tns {
-
-// One gate per isolate, keyed by Caches::getGateId() (ids are never reused).
-// A thread that has not entered the isolate pins its gate before waiting for
-// or holding the isolate's Locker. A pin taken before Close() defers
-// Isolate::Dispose until it is released. Once the teardown has closed the
-// gate, no wrapper can be reached from JS any more and pins are refused. A
-// missing entry reads as closed.
-namespace IsolateGates {
-void Open(int id);
-bool TryPin(int id);
-void Unpin(int id);
-// Called by the teardown while it holds the isolate's Locker, after the last
-// walk that reads wrappers through JS objects.
-void Close(int id);
-bool IsClosed(int id);
-// Drops the entry unless a pin is held; the isolate may be disposed only once
-// this returns true.
-bool RetireIfUnpinned(int id);
-}  // namespace IsolateGates
 
 // Owns a pin for its scope. Declare it before the Locker it guards, so the
 // Locker is released first. A thread that has entered the isolate takes no
 // pin: an entered isolate stays in use, which already defers its disposal.
 class IsolatePin {
  public:
-  IsolatePin(int id, bool entered)
-      : id_(id),
-        pinned_(!entered && IsolateGates::TryPin(id)),
+  IsolatePin(IsolateGate* gate, bool entered)
+      : gate_(gate),
+        pinned_(!entered && gate->TryPin()),
         usable_(entered || pinned_) {}
   ~IsolatePin() {
     if (pinned_) {
-      IsolateGates::Unpin(id_);
+      gate_->Unpin();
     }
   }
   IsolatePin(const IsolatePin&) = delete;
@@ -61,7 +43,7 @@ class IsolatePin {
   bool Entered() const { return usable_ && !pinned_; }
 
  private:
-  int id_;
+  IsolateGate* gate_;
   bool pinned_;
   bool usable_;
 };
@@ -86,24 +68,24 @@ public:
     inline v8::Isolate* Isolate() { return isolate_; }
     inline IsolateWrapper(v8::Isolate* isolate) {
         isolate_ = isolate;
-        gateId_ = tns::Caches::Get(isolate_)->getGateId();
+        gate_ = tns::Caches::GateOf(isolate_);
     }
     // Hold the returned pin across any wait for the isolate's Locker from a
     // thread that is not already inside the isolate; an empty pin means the
     // isolate may already be disposed and must not be touched at all. The
-    // isolate this thread has entered counts only when its id matches too: it
+    // isolate this thread has entered counts only when its gate matches too: it
     // may be a later one at this isolate's address.
     inline IsolatePin Pin() const {
       v8::Isolate* current = v8::Isolate::TryGetCurrent();
-      return IsolatePin(gateId_, current == isolate_ && BelongsTo(current));
+      return IsolatePin(gate_, current == isolate_ && BelongsTo(current));
     }
     // True once the teardown has finished with every wrapper reachable from
     // JS. Read it while pinned.
-    inline bool IsTornDown() const { return IsolateGates::IsClosed(gateId_); }
-    // Compares isolate ids, not addresses: a disposed isolate's address can be
+    inline bool IsTornDown() const { return gate_->IsClosed(); }
+    // Compares gates, not addresses: a disposed isolate's address can be
     // reused by a later isolate. `isolate` must be alive.
     inline bool BelongsTo(v8::Isolate* isolate) const {
-      return gateId_ != -1 && tns::Caches::GateIdOf(isolate) == gateId_;
+      return gate_->Id() != -1 && tns::Caches::GateOf(isolate) == gate_;
     }
     // For a teardown that needs this isolate's Locker and can be reached from
     // any thread. Only this isolate's runtime thread, or a thread already
@@ -122,7 +104,7 @@ public:
 
    private:
     v8::Isolate* isolate_;
-    int gateId_;
+    IsolateGate* gate_;
 };
 
 static_assert(std::is_trivially_copyable_v<IsolateWrapper>);

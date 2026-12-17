@@ -94,7 +94,7 @@ bool isErrorDisplayShowing = false;
 // CFNotificationCenterRemoveObserver(CFNotificationCenterGetLocalCenter(), this,
 // kCFTimeZoneSystemTimeZoneDidChangeNotification, NULL);
 
-void DisposeIsolateWhenPossible(Isolate* isolate, int gateId) {
+void DisposeIsolateWhenPossible(Isolate* isolate, IsolateGate* gate) {
   // Disposal is deferred while the isolate is still entered, which happens
   // when the runtime is deleted by code running inside its own isolate: an
   // embedder calling shutdownRuntime from a JS callback. It is also deferred
@@ -102,10 +102,10 @@ void DisposeIsolateWhenPossible(Isolate* isolate, int gateId) {
   // Never block here instead: the pin holder may be waiting for a Locker this
   // thread still holds further up the stack. exit() never deletes a runtime,
   // so a process that is dying leaves its isolates to the OS.
-  if (isolate->IsInUse() || !IsolateGates::RetireIfUnpinned(gateId)) {
+  if (isolate->IsInUse() || !gate->RetireIfUnpinned()) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_MSEC)),
                    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-                     DisposeIsolateWhenPossible(isolate, gateId);
+                     DisposeIsolateWhenPossible(isolate, gate);
                    });
   } else {
     isolate->Dispose();
@@ -260,7 +260,7 @@ Runtime::~Runtime() {
   NativeScriptException::OnIsolateTeardown(isolate_);
 
   auto currentIsolate = this->isolate_;
-  int gateId = Caches::Get(this->isolate_)->getGateId();
+  IsolateGate* gate = Caches::GateOf(this->isolate_);
   {
     // First, so IsAlive turns false: native callbacks arriving from here on
     // bail before taking the Locker. A block's dispose still pins and locks
@@ -326,10 +326,10 @@ Runtime::~Runtime() {
     // Last, and under the Locker: from here on nothing reads a wrapper through
     // a JS object, so threads that never pinned may free theirs without the
     // lock, and threads already pinned see the gate closed once they get it.
-    IsolateGates::Close(gateId);
+    gate->Close();
   }
 
-  DisposeIsolateWhenPossible(this->isolate_, gateId);
+  DisposeIsolateWhenPossible(this->isolate_, gate);
 
   // Matched erase: only removes the registry entry while it still maps to
   // this runtime's loop, so a worker isolate that reuses this pointer after
@@ -372,8 +372,6 @@ void Runtime::Init(std::shared_ptr<const nativescript::common::LoaderConfig> loa
     Runtime::isolates_.emplace_back(isolate);
   }
   initialized_ = true;
-  // Before anything can build an IsolateWrapper for this isolate.
-  IsolateGates::Open(cache->getGateId());
   cache->isWorker = isWorker;
   cache->ObjectCtorInitializer = MetadataBuilder::GetOrCreateConstructorFunctionTemplate;
   cache->StructInstanceFactory = MetadataBuilder::NewStructInstance;
@@ -782,37 +780,37 @@ bool Runtime::IsAlive(const Isolate* isolate) {
 }
 
 void Runtime::NotifyMemoryPressure(MemoryPressureLevel level) {
-  std::vector<std::pair<Isolate*, int>> targets;
+  std::vector<std::pair<Isolate*, IsolateGate*>> targets;
   {
     SpinLock lock(isolatesMutex_);
     targets.reserve(Runtime::isolates_.size());
     for (Isolate* isolate : Runtime::isolates_) {
-      targets.emplace_back(isolate, Caches::Get(isolate)->getGateId());
+      targets.emplace_back(isolate, Caches::GateOf(isolate));
     }
   }
   // Notified outside the registry lock: off its own thread V8 posts a task to
   // the isolate's runner. The pin keeps the isolate from being disposed.
-  for (auto& [isolate, gateId] : targets) {
-    if (IsolateGates::TryPin(gateId)) {
+  for (auto& [isolate, gate] : targets) {
+    if (gate->TryPin()) {
       isolate->MemoryPressureNotification(level);
-      IsolateGates::Unpin(gateId);
+      gate->Unpin();
     }
   }
 }
 
 void Runtime::NotifyAppBackgrounded() {
-  std::vector<std::pair<Isolate*, int>> targets;
+  std::vector<std::pair<Isolate*, IsolateGate*>> targets;
   {
     SpinLock lock(isolatesMutex_);
     targets.reserve(Runtime::isolates_.size());
     for (Isolate* isolate : Runtime::isolates_) {
-      targets.emplace_back(isolate, Caches::Get(isolate)->getGateId());
+      targets.emplace_back(isolate, Caches::GateOf(isolate));
     }
   }
-  for (auto& [isolate, gateId] : targets) {
-    if (IsolateGates::TryPin(gateId)) {
+  for (auto& [isolate, gate] : targets) {
+    if (gate->TryPin()) {
       nativescript::common::loader::NotifyAppBackgrounded(isolate);
-      IsolateGates::Unpin(gateId);
+      gate->Unpin();
     }
   }
 }
