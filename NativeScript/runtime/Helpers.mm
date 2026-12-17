@@ -281,13 +281,14 @@ tns::BaseDataWrapper* tns::GetValue(Isolate* isolate, const Local<Value>& val) {
 }
 
 tns::BaseDataWrapper* tns::GetValueForMarshalling(Isolate* isolate, const Local<Value>& val,
-                                                  id* data) {
+                                                  id* data, bool* retained) {
   BaseDataWrapper* wrapper = tns::GetValue(isolate, val);
   if (wrapper == nullptr || wrapper->Type() != WrapperType::ObjCObject) {
     return wrapper;
   }
   ObjCDataWrapper* objcWrapper = static_cast<ObjCDataWrapper*>(wrapper);
-  id target = objcWrapper->Data();
+  bool retain = retained != nullptr && objcWrapper->IsAdapterClaim();
+  id target = retain ? objcWrapper->RetainClaimed() : objcWrapper->Data();
   if (target == nil && objcWrapper->IsAdapterClaim()) {
     // Detached but not freed: the dying adapter owns its claim. With the slot
     // empty, the replacement attaches its own and is found by later marshals.
@@ -296,6 +297,9 @@ tns::BaseDataWrapper* tns::GetValueForMarshalling(Isolate* isolate, const Local<
   }
   if (data != nullptr) {
     *data = target;
+  }
+  if (retain) {
+    *retained = true;
   }
   return wrapper;
 }

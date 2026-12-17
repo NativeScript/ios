@@ -1,9 +1,20 @@
 #include "FFICall.h"
-#include "ArgConverter.h"
-#include "Helpers.h"
+
+#include <CoreFoundation/CoreFoundation.h>
+
 #include <sstream>
 
+#include "ArgConverter.h"
+#include "Helpers.h"
+
 namespace tns {
+
+void FFICall::ReleaseArguments() {
+  for (uint64_t left = this->argumentsToRelease_; left != 0; left &= left - 1) {
+    CFRelease(
+        *static_cast<CFTypeRef*>(this->ArgumentBuffer(__builtin_ctzll(left))));
+  }
+}
 
 ffi_type* FFICall::GetArgumentType(const TypeEncoding* typeEncoding, bool isStructMember) {
     switch (typeEncoding->type) {

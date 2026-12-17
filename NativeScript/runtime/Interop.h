@@ -177,9 +177,12 @@ class Interop {
   static void WriteTypeValue(v8::Local<v8::Context> context,
                              BaseDataWrapper* typeWrapper, void* dest,
                              v8::Local<v8::Value> arg);
+  // An adapter standing in for `arg` stays alive until the autorelease pool
+  // drains or, when `retained` is given and comes back set, until the caller
+  // releases the object written to `dest`.
   static void WriteValue(v8::Local<v8::Context> context,
                          const TypeEncoding* typeEncoding, void* dest,
-                         v8::Local<v8::Value> arg);
+                         v8::Local<v8::Value> arg, bool* retained = nullptr);
   static id ToObject(v8::Local<v8::Context> context, v8::Local<v8::Value> arg);
   // The JS function `block` calls when CreateBlock built it for this isolate,
   // held strongly until the block is disposed; empty for any other block and
