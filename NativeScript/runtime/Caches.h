@@ -9,6 +9,7 @@
 
 #include "Common.h"
 #include "ConcurrentMap.h"
+#include "IsolateGate.h"
 #include "Metadata.h"
 #include "robin_hood.h"
 
@@ -87,13 +88,13 @@ class Caches {
     // so we return a dummy cache
     return std::make_shared<Caches>(isolate);
   }
-  // The gate id of the Caches `isolate` holds, or -1 once they are removed.
+  // The gate of `isolate`, or the closed one once its Caches are removed.
   // Cheaper than Get(): no shared_ptr copy, and no stand-in Caches.
-  inline static int GateIdOf(v8::Isolate* isolate) {
+  inline static IsolateGate* GateOf(v8::Isolate* isolate) {
     auto cache = isolate->GetData(0);
     return cache != nullptr
-               ? (*reinterpret_cast<std::shared_ptr<Caches>*>(cache))->gateId_
-               : -1;
+               ? (*reinterpret_cast<std::shared_ptr<Caches>*>(cache))->gate_
+               : IsolateGate::Closed();
   }
   static void Remove(v8::Isolate* isolate);
 
@@ -133,10 +134,11 @@ class Caches {
     return static_cast<T*>(cache->stateSlots_[index].get());
   }
 
-  // The id assigned at Init; it names this isolate's gate for its whole life,
-  // teardown included. -1 for the stand-in Get() returns once the isolate's
-  // Caches is gone.
-  inline int getGateId() const { return gateId_; }
+  // This isolate's gate, for its whole life, teardown included. The closed one
+  // for the stand-in Get() returns once the isolate's Caches is gone.
+  inline IsolateGate* Gate() const { return gate_; }
+  // The id assigned at Init, or -1 for that stand-in.
+  inline int getGateId() const { return gate_->Id(); }
 
   // Set at the start of ~Runtime: from then on nothing may start new work for
   // this isolate (post tasks, build or adopt wrappers, register callbacks,
@@ -351,7 +353,7 @@ class Caches {
   v8::Isolate* isolate_;
   std::shared_ptr<v8::Persistent<v8::Context>> context_;
   std::atomic<bool> tearingDown_;
-  const int gateId_;
+  IsolateGate* const gate_;
 };
 
 }  // namespace tns

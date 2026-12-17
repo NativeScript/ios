@@ -13,7 +13,8 @@ Caches::Caches(Isolate* isolate, const int& isolateId)
     : PromiseRejections(std::make_unique<PromiseRejectionTracker>(isolate)),
       isolate_(isolate),
       tearingDown_(isolateId == -1),
-      gateId_(isolateId) {}
+      gate_(isolateId == -1 ? IsolateGate::Closed()
+                            : new IsolateGate(isolateId)) {}
 
 Caches::~Caches() {
   // Subsystem state may hold v8 handles and reference the core caches below;

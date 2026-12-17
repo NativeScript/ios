@@ -45,7 +45,7 @@ Caches* IsolateWrapper::LockedCache() const {
     return nullptr;
   }
   Caches* cache = static_cast<std::shared_ptr<Caches>*>(slot)->get();
-  if (cache->IsTearingDown() || cache->getGateId() != gateId_) {
+  if (cache->IsTearingDown() || cache->Gate() != gate_) {
     return nullptr;
   }
   return cache;
@@ -70,28 +70,30 @@ dispatch_queue_t HandedOffTeardownQueue() {
   return queue;
 }
 
-// Handed-off teardowns by gate id. An entry exists only while the drain that
+// Handed-off teardowns by gate. An entry exists only while the drain that
 // will take it is posted or about to be.
 static UnfairMutex pendingTeardownsMutex;
 
-// Never destroyed, like Gates().
-robin_hood::unordered_map<int, Teardowns>& PendingTeardowns() {
-  static auto* pending = new robin_hood::unordered_map<int, Teardowns>();
+// Never destroyed: exit() runs static destructors while other threads may still
+// be handing teardowns off.
+robin_hood::unordered_map<IsolateGate*, Teardowns>& PendingTeardowns() {
+  static auto* pending =
+      new robin_hood::unordered_map<IsolateGate*, Teardowns>();
   return *pending;
 }
 
 // True when `teardown` starts a batch, whose drain the caller must post.
-bool QueueTeardown(int gateId, std::function<void()> teardown) {
+bool QueueTeardown(IsolateGate* gate, std::function<void()> teardown) {
   std::lock_guard<UnfairMutex> lock(pendingTeardownsMutex);
-  auto entry = PendingTeardowns().try_emplace(gateId);
+  auto entry = PendingTeardowns().try_emplace(gate);
   entry.first->second.push_back(std::move(teardown));
   return entry.second;
 }
 
-Teardowns TakeTeardowns(int gateId) {
+Teardowns TakeTeardowns(IsolateGate* gate) {
   std::lock_guard<UnfairMutex> lock(pendingTeardownsMutex);
   Teardowns teardowns;
-  auto it = PendingTeardowns().find(gateId);
+  auto it = PendingTeardowns().find(gate);
   if (it != PendingTeardowns().end()) {
     teardowns = std::move(it->second);
     PendingTeardowns().erase(it);
@@ -118,21 +120,21 @@ void RunOnTeardownQueue(Teardowns teardowns) {
 // the loop drops it unrun.
 class TeardownDrain {
  public:
-  explicit TeardownDrain(int gateId) : gateId_(gateId) {}
+  explicit TeardownDrain(IsolateGate* gate) : gate_(gate) {}
   ~TeardownDrain() { Run(); }
   void Run() {
     if (done_) {
       return;
     }
     done_ = true;
-    for (std::function<void()>& teardown : TakeTeardowns(gateId_)) {
+    for (std::function<void()>& teardown : TakeTeardowns(gate_)) {
       teardown();
     }
   }
   void Cancel() { done_ = true; }
 
  private:
-  int gateId_;
+  IsolateGate* gate_;
   bool done_ = false;
 };
 
@@ -162,90 +164,18 @@ bool IsolateWrapper::HandOffTeardown(std::function<void()> teardown) const {
   // Once queued, a drain already posted may run the teardown, which frees this
   // wrapper.
   v8::Isolate* isolate = isolate_;
-  int gateId = gateId_;
-  if (!QueueTeardown(gateId, std::move(teardown))) {
+  IsolateGate* gate = gate_;
+  if (!QueueTeardown(gate, std::move(teardown))) {
     return true;
   }
   std::shared_ptr<EventLoop> loop =
       NativeScriptPlatform::Instance()->LookupEventLoop(isolate);
-  auto drain = std::make_shared<TeardownDrain>(gateId);
+  auto drain = std::make_shared<TeardownDrain>(gate);
   if (loop == nullptr || !loop->PostInternal([drain]() { drain->Run(); })) {
     drain->Cancel();
-    RunOnTeardownQueue(TakeTeardowns(gateId));
+    RunOnTeardownQueue(TakeTeardowns(gate));
   }
   return true;
 }
 
-namespace IsolateGates {
-
-namespace {
-
-struct Gate {
-  uint32_t pins = 0;
-  bool closed = false;
-};
-
-// Trivially destructible, so exit() leaves it usable.
-static UnfairMutex gatesMutex;
-
-// Never destroyed: exit() runs static destructors while other threads may
-// still be pinning.
-robin_hood::unordered_map<int, Gate>& Gates() {
-  static auto* gates = new robin_hood::unordered_map<int, Gate>();
-  return *gates;
-}
-
-}  // namespace
-
-void Open(int id) {
-  std::lock_guard<UnfairMutex> lock(gatesMutex);
-  Gates()[id] = Gate();
-}
-
-bool TryPin(int id) {
-  std::lock_guard<UnfairMutex> lock(gatesMutex);
-  auto it = Gates().find(id);
-  if (it == Gates().end() || it->second.closed) {
-    return false;
-  }
-  it->second.pins++;
-  return true;
-}
-
-void Unpin(int id) {
-  std::lock_guard<UnfairMutex> lock(gatesMutex);
-  auto it = Gates().find(id);
-  if (it != Gates().end()) {
-    it->second.pins--;
-  }
-}
-
-void Close(int id) {
-  std::lock_guard<UnfairMutex> lock(gatesMutex);
-  auto it = Gates().find(id);
-  if (it != Gates().end()) {
-    it->second.closed = true;
-  }
-}
-
-bool IsClosed(int id) {
-  std::lock_guard<UnfairMutex> lock(gatesMutex);
-  auto it = Gates().find(id);
-  return it == Gates().end() || it->second.closed;
-}
-
-bool RetireIfUnpinned(int id) {
-  std::lock_guard<UnfairMutex> lock(gatesMutex);
-  auto it = Gates().find(id);
-  if (it == Gates().end()) {
-    return true;
-  }
-  if (it->second.pins > 0) {
-    return false;
-  }
-  Gates().erase(it);
-  return true;
-}
-
-}  // namespace IsolateGates
-}
+}  // namespace tns
