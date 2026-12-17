@@ -13,6 +13,7 @@
 #include "ConcurrentQueue.h"
 #include "ExternalMemory.h"
 #include "Metadata.h"
+#include "UnfairLock.h"
 #include "libffi.h"
 
 namespace v8_inspector {
@@ -550,7 +551,7 @@ class BlockWrapper : public BaseDataWrapper {
   void* Block() { return this->block_; }
   void* RetainBlock();
   void ClearBlock() {
-    std::lock_guard<std::mutex> lock(blockMutex_);
+    std::lock_guard<UnfairMutex> lock(blockMutex_);
     block_ = nullptr;
   }
 
@@ -562,9 +563,9 @@ class BlockWrapper : public BaseDataWrapper {
   bool BornOnRuntimeThread() { return this->bornOnRuntimeThread_; }
 
  private:
-  std::mutex blockMutex_;
   void* block_;
   const TypeEncoding* typeEncoding_;
+  UnfairMutex blockMutex_;
   bool ownsBlock_;
   bool bornOnRuntimeThread_;
 };

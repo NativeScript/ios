@@ -131,7 +131,7 @@ void* BlockWrapper::RetainBlock() {
   if (ownsBlock_) {
     return Block_copy(block_);
   }
-  std::lock_guard<std::mutex> lock(blockMutex_);
+  std::lock_guard<UnfairMutex> lock(blockMutex_);
   if (block_ == nullptr || !Interop::TryRetainJSBlock(static_cast<Interop::JSBlock*>(block_))) {
     return nullptr;
   }
