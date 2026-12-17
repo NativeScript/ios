@@ -10,6 +10,26 @@ describe("GC finalizer callbacks", function () {
         }
     }
 
+    it("releases the nested arrays and objects native code reads from a collection", function () {
+        expect(TNSTestNativeCallbacks.elementsOutlivingReadOf([[1], { a: 1 }, new Map([["a", 1]])])).toBe(0);
+        expect(TNSTestNativeCallbacks.valuesOutlivingReadOf({ a: [1], b: { c: 1 } })).toBe(0);
+        // The values stay readable through adapters made afresh.
+        var nested = { inner: [1, 2, { deep: "value" }] };
+        for (var i = 0; i < 3; i++) {
+            var copy = NSArray.arrayWithArray([nested, nested]);
+            expect(copy.objectAtIndex(0).inner[2].deep).toBe("value");
+            expect(copy.objectAtIndex(1)).toBe(copy.objectAtIndex(0));
+        }
+    });
+
+    it("keeps a nested object alive for a thread that shares it with another reader", function (done) {
+        TNSTestNativeCallbacks.readFirstOfOnTwoThreads([{ a: 1 }], function (shared, outlived) {
+            expect(shared).toBe(true);
+            expect(outlived).toBe(true);
+            done();
+        });
+    });
+
     // A finalizer callback runs from V8's GC epilogue. Since 14.9,
     // Heap::CollectGarbage holds a DisallowJavascriptExecution across the whole
     // collection, so entering JS from one is a GRACEFUL_FATAL that aborts the
