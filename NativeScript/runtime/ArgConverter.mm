@@ -1153,6 +1153,8 @@ Local<Value> ArgConverter::CreateJsWrapper(Local<Context> context, BaseDataWrapp
       if (wrapper->Type() == WrapperType::ObjCObject) {
         WrapperLifetime::Adopt(isolate, static_cast<ObjCDataWrapper*>(wrapper), poValue, target,
                                kind);
+        ExternalMemory::RecordSoleOwnerCandidate(isolate, cache.get(),
+                                                 static_cast<ObjCDataWrapper*>(wrapper), poValue);
       }
     }
   } else {
