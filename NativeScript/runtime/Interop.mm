@@ -867,7 +867,8 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
     }
   } else if (argHelper.isObject()) {
     Local<Object> obj = arg.As<Object>();
-    BaseDataWrapper* wrapper = tns::GetValueForMarshalling(isolate, obj);
+    id objcData = nil;
+    BaseDataWrapper* wrapper = tns::GetValueForMarshalling(isolate, obj, &objcData);
 
     if (wrapper != nullptr) {
       if (wrapper->Type() == WrapperType::Enum) {
@@ -896,10 +897,8 @@ void Interop::WriteValue(Local<Context> context, const TypeEncoding* typeEncodin
         void* data = pointerWrapper->Data();
         Interop::SetValue(dest, data);
       } else if (wrapper->Type() == WrapperType::ObjCObject) {
-        ObjCDataWrapper* objCDataWrapper = static_cast<ObjCDataWrapper*>(wrapper);
-        WrapperLifetime::Escape(objCDataWrapper);
-        id data = objCDataWrapper->Data();
-        Interop::SetValue(dest, data);
+        WrapperLifetime::Escape(static_cast<ObjCDataWrapper*>(wrapper));
+        Interop::SetValue(dest, objcData);
       } else if (wrapper->Type() == WrapperType::ObjCClass) {
         ObjCClassWrapper* classWrapper = static_cast<ObjCClassWrapper*>(wrapper);
         id data = classWrapper->Klass();
@@ -1000,12 +999,12 @@ id Interop::ToObject(Local<Context> context, v8::Local<v8::Value> arg) {
     ArrayAdapter* adapter = [[ArrayAdapter alloc] initWithJSObject:array isolate:isolate];
     return adapter;
   } else if (arg->IsObject()) {
-    if (BaseDataWrapper* wrapper = tns::GetValueForMarshalling(isolate, arg)) {
+    id objcData = nil;
+    if (BaseDataWrapper* wrapper = tns::GetValueForMarshalling(isolate, arg, &objcData)) {
       switch (wrapper->Type()) {
         case WrapperType::ObjCObject: {
-          ObjCDataWrapper* wr = static_cast<ObjCDataWrapper*>(wrapper);
-          WrapperLifetime::Escape(wr);
-          return wr->Data();
+          WrapperLifetime::Escape(static_cast<ObjCDataWrapper*>(wrapper));
+          return objcData;
           break;
         }
         case WrapperType::ObjCClass: {

@@ -686,11 +686,10 @@ bool ArgConverter::SetValue(Local<Context> context, void* retValue, size_t retur
     if (type == BinaryTypeEncodingType::InterfaceDeclarationReference ||
         type == BinaryTypeEncodingType::InstanceTypeEncoding ||
         type == BinaryTypeEncodingType::IdEncoding) {
-      BaseDataWrapper* baseWrapper = tns::GetValueForMarshalling(isolate, value);
+      id data = nil;
+      BaseDataWrapper* baseWrapper = tns::GetValueForMarshalling(isolate, value, &data);
       if (baseWrapper != nullptr && baseWrapper->Type() == WrapperType::ObjCObject) {
-        ObjCDataWrapper* wrapper = static_cast<ObjCDataWrapper*>(baseWrapper);
-        WrapperLifetime::Escape(wrapper);
-        id data = wrapper->Data();
+        WrapperLifetime::Escape(static_cast<ObjCDataWrapper*>(baseWrapper));
         memset(retValue, 0, sizeof(id));
         *static_cast<id __strong*>(retValue) = data;
         return true;
@@ -1529,13 +1528,12 @@ Intercepted ArgConverter::IndexedPropertySetterCallback(
     return v8::Intercepted::kNo;
   }
 
-  BaseDataWrapper* itemWrapper = tns::GetValueForMarshalling(isolate, value);
+  id item = nil;
+  BaseDataWrapper* itemWrapper = tns::GetValueForMarshalling(isolate, value, &item);
   if (itemWrapper == nullptr || itemWrapper->Type() != WrapperType::ObjCObject) {
     return v8::Intercepted::kNo;
   }
 
-  ObjCDataWrapper* objcItemDataWrapper = static_cast<ObjCDataWrapper*>(itemWrapper);
-  id item = objcItemDataWrapper->Data();
   [target replaceObjectAtIndex:index withObject:item];
   // Not intercepted: the native write is done, but V8 must still perform
   // the ordinary store, which is what the old void-returning callback did
