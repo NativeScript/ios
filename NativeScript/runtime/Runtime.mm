@@ -773,7 +773,7 @@ bool Runtime::IsAlive(const Isolate* isolate) {
   // created which could happen under some specific embedding scenarios
   if ((Isolate::TryGetCurrent() == isolate ||
        (currentRuntime_ != nullptr && currentRuntime_->GetIsolate() == isolate)) &&
-      !Caches::Get((Isolate*)isolate)->IsTearingDown()) {
+      !Caches::IsTearingDown((Isolate*)isolate)) {
     return true;
   }
   SpinLock lock(isolatesMutex_);
