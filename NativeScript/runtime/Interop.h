@@ -179,7 +179,8 @@ class Interop {
                              v8::Local<v8::Value> arg);
   static void WriteValue(v8::Local<v8::Context> context,
                          const TypeEncoding* typeEncoding, void* dest,
-                         v8::Local<v8::Value> arg);
+                         v8::Local<v8::Value> arg,
+                         FFICall* callOwner = nullptr);
   static id ToObject(v8::Local<v8::Context> context, v8::Local<v8::Value> arg);
   // Visits every block made for this isolate's JS functions whose disposal has
   // not started, with the function it calls and holds strongly. The caller
