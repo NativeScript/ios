@@ -586,11 +586,17 @@ MaybeLocal<Promise> Runtime::RunModule(const std::string moduleName) {
 }
 
 void Runtime::RunScript(const std::string script) {
-  Isolate* isolate = this->GetIsolate();
-  v8::Locker locker(isolate);
-  Isolate::Scope isolate_scope(isolate);
-  HandleScope handle_scope(isolate);
-  this->moduleInternal_->RunScript(isolate, script);
+  id pendingThrow = nil;
+  {
+    Isolate* isolate = this->GetIsolate();
+    v8::Locker locker(isolate);
+    Isolate::Scope isolate_scope(isolate);
+    HandleScope handle_scope(isolate);
+    pendingThrow = this->moduleInternal_->RunScript(isolate, script);
+  }
+  if (pendingThrow != nil) {
+    @throw pendingThrow;
+  }
 }
 
 Isolate* Runtime::GetIsolate() { return this->isolate_; }

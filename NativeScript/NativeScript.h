@@ -17,6 +17,14 @@ NS_ASSUME_NONNULL_BEGIN
 @interface NativeScript : NSObject
 
 - (instancetype)initWithConfig:(Config*)config;
+/**
+ Runs a script in the app's global context, before or after runMainApplication.
+
+ The script gets its own `require`, which resolves from the app root. Its top-level declarations are
+ local to it, as in a CommonJS module: assign to globalThis to share a value. An uncaught error is
+ reported like any other in the app, and thrown to the caller only when uncaughtErrorPolicy is
+ "throw".
+ */
 - (void)runScriptString: (NSString*) script runLoop: (BOOL) runLoop;
 - (void)restartWithConfig:(Config*)config;
 - (void)shutdownRuntime;
