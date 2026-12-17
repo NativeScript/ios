@@ -86,6 +86,13 @@ describe(module.id, function () {
         expect(TNSWideEnum[-2]).toBe("TNSWideEnumMinusTwoAlias");
     });
 
+    it("a stripped name equal to another member's full name counts once", function () {
+        expect(TNSNestedEnum.TNSNestedEnumA).toBe(1);
+        expect(TNSNestedEnum[1]).toBe("TNSNestedEnumTNSNestedEnumA");
+        expect(Object.keys(TNSNestedEnum)).toEqual(
+            ["1", "2", "TNSNestedEnumA", "B", "A", "TNSNestedEnumTNSNestedEnumA", "TNSNestedEnumB"]);
+    });
+
     // Enums are built on first access, so nothing else may read TNSUntouchedEnum.
     it("enums are built without running Object.prototype setters", function () {
         let ran = false;

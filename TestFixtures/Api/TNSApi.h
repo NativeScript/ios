@@ -24,6 +24,13 @@ typedef NS_ENUM(NSInteger, TNSUntouchedEnum) {
   TNSUntouchedEnumOnly = 7,
 };
 
+// The first member's name without the enum prefix is the last member's full name.
+typedef NS_ENUM(NSInteger, TNSNestedEnum) {
+  TNSNestedEnumTNSNestedEnumA = 1,
+  TNSNestedEnumB = 2,
+  TNSNestedEnumA = 1,
+};
+
 enum { AnonymousEnumField = -1 };
 
 extern NSString* const TNSConstant;

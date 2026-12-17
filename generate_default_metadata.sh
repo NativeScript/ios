@@ -2,6 +2,7 @@
 # Regenerates NativeScriptDefaultMetadata/metadata-arm64.bin, the snapshot hosts without metadata of
 # their own run on: the iOS SDK plus @nativescript/core's native classes.
 set -euo pipefail
+CALLER_DIR="$PWD"
 cd "$(dirname "$0")"
 source "./build_utils.sh"
 
@@ -16,21 +17,22 @@ Usage: $0 [options]
   -h, --help          Show this help
 
 Run it, and commit the result, whenever the metadata format changes. Uses the iOS SDK of the
-selected Xcode, and metadata-generator/dist (built first if missing).
+selected Xcode, and rebuilds metadata-generator/dist.
 USAGE
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --core-version) CORE_VERSION="${2:?--core-version needs a value}"; shift 2 ;;
-    --core-path) CORE_PATH="$(cd "${2:?--core-path needs a value}" && pwd)"; shift 2 ;;
+    --core-path) CORE_PATH="$(cd "$CALLER_DIR" && cd "${2:?--core-path needs a value}" && pwd)"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
   esac
 done
 
 GENERATOR_DIR="$PWD/metadata-generator/dist/$(uname -m)/bin"
-[ -x "$GENERATOR_DIR/objc-metadata-generator" ] || ./build_metadata_generator.sh
+# Always: a generator left over from before a format change writes the old format.
+./build_metadata_generator.sh
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
