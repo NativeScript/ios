@@ -6,6 +6,110 @@ describe("Native walks of a collection adapter", function () {
         return Array.from(TNSTestNativeCallbacks.keysOfStep(value, step || function () { }));
     }
 
+    // The fixtures put NSNull where native code read nil.
+    function nilAsNull(objects) {
+        return Array.from(objects, function (object) {
+            return object instanceof NSNull ? null : object;
+        });
+    }
+
+    function objectsOf(value, start, count) {
+        return nilAsNull(TNSTestNativeCallbacks.objectsOfFromCount(value, start, count));
+    }
+
+    function range(count) {
+        return Array.from({ length: count }, function (_, i) { return i; });
+    }
+
+    // Runs body() and returns how many uncaught errors mentioning `text` were
+    // reported by the next turn.
+    function reportsOf(text, body, done) {
+        var reports = 0;
+        function onError(event) {
+            if (String(event.message).indexOf(text) !== -1) {
+                reports++;
+            }
+        }
+        globalThis.addEventListener("error", onError);
+        body();
+        setTimeout(function () {
+            globalThis.removeEventListener("error", onError);
+            done(reports);
+        });
+    }
+
+    describe("over an array's elements", function () {
+        it("read every element of an array longer than one Locker section", function () {
+            var values = range(2000);
+            expect(objectsOf(values, 0, 2000)).toEqual(values);
+            expect(objectsOf(values, 700, 900)).toEqual(values.slice(700, 1600));
+            expect(Array.from(NSArray.arrayWithArray(values))).toEqual(values);
+        });
+
+        it("read indexes past the end, holes and null as nil", function () {
+            expect(objectsOf([1, , null, undefined, 2], 0, 8))
+                .toEqual([1, null, null, null, 2, null, null, null]);
+            expect(objectsOf([1], 5, 2)).toEqual([null, null]);
+            expect(objectsOf([1], 0, 0)).toEqual([]);
+        });
+
+        it("see an element's getter change the array", function () {
+            var shrinking = [1, 2, 3, 4];
+            Object.defineProperty(shrinking, 1, {
+                get: function () {
+                    shrinking.length = 3;
+                    return "shrunk";
+                }
+            });
+            expect(objectsOf(shrinking, 0, 4)).toEqual([1, "shrunk", 3, null]);
+        });
+
+        it("keep every fresh object alive until the caller is done", function () {
+            var count = 600;
+            var values = range(count).map(function (i) { return "element " + i; });
+            Object.defineProperty(values, count - 1, {
+                get: function () {
+                    __collect();
+                    return { last: true };
+                }
+            });
+            var objects = objectsOf(values, 0, count);
+            expect(objects.slice(0, -1)).toEqual(values.slice(0, -1));
+            expect(objects[count - 1].last).toBe(true);
+        });
+
+        it("report a throwing getter and read on", raisesGlobalErrors(function (done) {
+            var values = [1, 2, 3];
+            Object.defineProperty(values, 1, {
+                get: function () { throw new Error("adapter-walk-getter"); }
+            });
+            reportsOf("adapter-walk-getter", function () {
+                expect(objectsOf(values, 0, 3)).toEqual([1, null, 3]);
+            }, function (reports) {
+                expect(reports).toBe(1);
+                done();
+            });
+        }));
+
+        it("stop at a getter that escapes its exception", function () {
+            var read = [];
+            var values = range(4);
+            [1, 2].forEach(function (index) {
+                Object.defineProperty(values, index, {
+                    get: function () {
+                        read.push(index);
+                        throw interop.escapeException(new Error("adapter-walk-escape"));
+                    }
+                });
+            });
+            expect(function () {
+                objectsOf(values, 0, 4);
+            }).toThrowError(/adapter-walk-escape/);
+            expect(read).toEqual([1]);
+            expect(objectsOf([7, 8], 0, 2)).toEqual([7, 8]);
+        });
+    });
+
     describe("over a dictionary's keys", function () {
         it("return every key of an object and of a Map", function () {
             expect(keysOf({ a: 1, b: 2, 3: 3 })).toEqual(["3", "a", "b"]);
@@ -49,16 +153,9 @@ describe("Native walks of a collection adapter", function () {
             var proxy = new Proxy({ a: 1 }, {
                 ownKeys: function () { throw new Error("adapter-walk-own-keys"); }
             });
-            var reports = 0;
-            function onError(event) {
-                if (String(event.message).indexOf("adapter-walk-own-keys") !== -1) {
-                    reports++;
-                }
-            }
-            globalThis.addEventListener("error", onError);
-            expect(keysOf(proxy)).toEqual([]);
-            setTimeout(function () {
-                globalThis.removeEventListener("error", onError);
+            reportsOf("adapter-walk-own-keys", function () {
+                expect(keysOf(proxy)).toEqual([]);
+            }, function (reports) {
                 expect(reports).toBe(1);
                 done();
             });
