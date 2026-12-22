@@ -1,3 +1,103 @@
+# [9.2.0](https://github.com/NativeScript/ios/compare/v9.1.1...v9.2.0) (2026-12-22)
+
+
+### Bug Fixes
+
+* **build:** make the framework's runtime headers resolve runtime-common ([#629](https://github.com/NativeScript/ios/issues/629)) ([1b3c204](https://github.com/NativeScript/ios/commit/1b3c2044978004a2ac074eb740376e35a96dbb8a)), closes [#625](https://github.com/NativeScript/ios/issues/625)
+* **build:** raise RuntimeCommon's iOS deployment target to 15.0 ([#630](https://github.com/NativeScript/ios/issues/630)) ([b4cf391](https://github.com/NativeScript/ios/commit/b4cf391fb992b09a109da5218b298005c32ad662)), closes [#582](https://github.com/NativeScript/ios/issues/582) [#625](https://github.com/NativeScript/ios/issues/625)
+* **build:** set the visionOS deployment target to 2.0 ([#639](https://github.com/NativeScript/ios/issues/639)) ([fde918a](https://github.com/NativeScript/ios/commit/fde918a75ca4ef3dcbe02012416ba509c283fadc))
+* **build:** tag the visionOS V8 archives as visionOS ([#637](https://github.com/NativeScript/ios/issues/637)) ([ce452fe](https://github.com/NativeScript/ios/commit/ce452fe2e8712d3482166cfbc129108837902061))
+* **inspector:** console timestamps, handler errors, and promise callbacks while paused ([#617](https://github.com/NativeScript/ios/issues/617)) ([fed7867](https://github.com/NativeScript/ios/commit/fed78677941061fcf1b465f26f5af891107955e5))
+* **inspector:** don't crash when an inspector message pauses ([#612](https://github.com/NativeScript/ios/issues/612)) ([879c982](https://github.com/NativeScript/ios/commit/879c9827ceb15262a6b796402d6811fdfe704fe5))
+* **inspector:** pause, legacy-domain and ns:inspector fixes from the Android port ([#649](https://github.com/NativeScript/ios/issues/649)) ([8f00f9b](https://github.com/NativeScript/ios/commit/8f00f9bf36a6201bf2020ba3286b388f960574f4))
+* **ios:** bypass metadata generation when linking framework stubs ([#631](https://github.com/NativeScript/ios/issues/631)) ([72d1e03](https://github.com/NativeScript/ios/commit/72d1e0348eaaff800bd286d6fb828c2463ed371c))
+* **metadata-generator:** typings for hidden properties and property-shadowing methods ([#646](https://github.com/NativeScript/ios/issues/646)) ([82af382](https://github.com/NativeScript/ios/commit/82af38221381747d83043ea1e1604bdcd15cc5f7))
+* **metadata-generator:** use the build's platform in the clang target triple ([#638](https://github.com/NativeScript/ios/issues/638)) ([0fa3891](https://github.com/NativeScript/ios/commit/0fa38910445fe8a9ae63e4748597d10e911bc532))
+* raise the iOS deployment target to 15.0 for Xcode 27.2 ([#582](https://github.com/NativeScript/ios/issues/582)) ([dc541db](https://github.com/NativeScript/ios/commit/dc541dbcbf40507165f19340dc7ffe36b49a1f00)), closes [#577](https://github.com/NativeScript/ios/issues/577)
+* **runtime:** avoid cross-isolate adapter and block teardown deadlocks ([#514](https://github.com/NativeScript/ios/issues/514)) ([b8dc2e5](https://github.com/NativeScript/ios/commit/b8dc2e589d747f5ebe2cb446ebf99e9642b1d23e)), closes [#506](https://github.com/NativeScript/ios/issues/506)
+* **runtime:** cache bindings of protocol-qualified objects instead of rebuilding the class ([#565](https://github.com/NativeScript/ios/issues/565)) ([2925956](https://github.com/NativeScript/ios/commit/2925956aefacde8005403d121492297736cd462e))
+* **runtime:** canary weak collections: hardening, fast path, and keys after a release ([#592](https://github.com/NativeScript/ios/issues/592)) ([c2282c0](https://github.com/NativeScript/ios/commit/c2282c0cb5d6f28924d050cf3065e04a9c5c159b))
+* **runtime:** drain autoreleased objects from a worker's boot ([#451](https://github.com/NativeScript/ios/issues/451)) ([73c87fb](https://github.com/NativeScript/ios/commit/73c87fbb8b977ad439205899c0fbfbe060e33510))
+* **runtime:** enter the context in the +initialize hook of TypeScript-extended classes ([#642](https://github.com/NativeScript/ios/issues/642)) ([0f0487f](https://github.com/NativeScript/ios/commit/0f0487fdf13b4c84c134741f64f5c073e722c044)), closes [#635](https://github.com/NativeScript/ios/issues/635) [#635](https://github.com/NativeScript/ios/issues/635)
+* **runtime:** expose the effective native member guard state to JS ([#604](https://github.com/NativeScript/ios/issues/604)) ([77e9a79](https://github.com/NativeScript/ios/commit/77e9a793c348600002365f470f88ef168cc7c2f8))
+* **runtime:** free struct buffers marshalled from object literals when the call completes ([#449](https://github.com/NativeScript/ios/issues/449)) ([ff62bce](https://github.com/NativeScript/ios/commit/ff62bceb2b44a097a3dceec01f4ffbca27d54f44))
+* **runtime:** give debug HTTP module fetches a 30s request budget ([#552](https://github.com/NativeScript/ios/issues/552)) ([43e5c3a](https://github.com/NativeScript/ios/commit/43e5c3a5dbe368a73dd413c3689d286907b205bc))
+* **runtime:** keep per-isolate state live until teardown ends ([#627](https://github.com/NativeScript/ios/issues/627)) ([01935f4](https://github.com/NativeScript/ios/commit/01935f4aa3487fef8c376aba67eb3d31cef270f7))
+* **runtime:** leak probe review fixes ([#591](https://github.com/NativeScript/ios/issues/591)) ([ba67586](https://github.com/NativeScript/ios/commit/ba6758645c50e963b71c1cb8e00db017e7b41b77))
+* **runtime:** list JS blocks for the leak probe instead of reading them ([#652](https://github.com/NativeScript/ios/issues/652)) ([7f7a154](https://github.com/NativeScript/ios/commit/7f7a154e7d8360734248082436fc445de540be01))
+* **runtime:** make runScriptString run scripts, with their own require ([#654](https://github.com/NativeScript/ios/issues/654)) ([2ee89ce](https://github.com/NativeScript/ios/commit/2ee89ce030b97b3643dac21fd4c2430172c28146))
+* **runtime:** make this.super aliases resolve their receiver's wrapper at use ([#570](https://github.com/NativeScript/ios/issues/570)) ([84e49f0](https://github.com/NativeScript/ios/commit/84e49f0d14d4f6a6d0edb4e9fd8dee05acc1e683)), closes [#568](https://github.com/NativeScript/ios/issues/568)
+* **runtime:** quiesce in-flight http module loads when a worker terminates ([#584](https://github.com/NativeScript/ios/issues/584)) ([cb0e0f0](https://github.com/NativeScript/ios/commit/cb0e0f0448dbe1d0f7715d9b008326423a6119dd))
+* **runtime:** read only the native retainCount when checking who owns a wrapped object ([#579](https://github.com/NativeScript/ios/issues/579)) ([1b39251](https://github.com/NativeScript/ios/commit/1b3925154bd9217d13cd33a68b08b990804cdda7))
+* **runtime:** read the whole CommonJS module file in ReadModule ([#626](https://github.com/NativeScript/ios/issues/626)) ([c08bba7](https://github.com/NativeScript/ios/commit/c08bba791037b9508619aad5b2123f3bbad629e6))
+* **runtime:** register JS property accessors with their real type encoding ([#574](https://github.com/NativeScript/ios/issues/574)) ([f289414](https://github.com/NativeScript/ios/commit/f289414e547e6a11decafdd28195a94c31cc80fd))
+* **runtime:** release async module-graph loads without V8 state off the isolate thread ([#619](https://github.com/NativeScript/ios/issues/619)) ([cc57927](https://github.com/NativeScript/ios/commit/cc579278e5e746b1e5a315ef41504e055483de56))
+* **runtime:** release native objects on the runtime's thread ([#560](https://github.com/NativeScript/ios/issues/560)) ([4a8c3f8](https://github.com/NativeScript/ios/commit/4a8c3f8a46ef11e7bae81cfe94315b14256e0c15))
+* **runtime:** release owned instance-method returns that hit a cached wrapper ([#569](https://github.com/NativeScript/ios/issues/569)) ([dcaf058](https://github.com/NativeScript/ios/commit/dcaf058b526ed22cd050a04541f33adbbbd3050a)), closes [#566](https://github.com/NativeScript/ios/issues/566)
+* **runtime:** release the adapters native code reads from a collection ([#651](https://github.com/NativeScript/ios/issues/651)) ([e12dfd1](https://github.com/NativeScript/ios/commit/e12dfd1312bcc7051b2e0e4a15c6c6c498a04662)), closes [#514](https://github.com/NativeScript/ios/issues/514)
+* **runtime:** release wrappers made for JS methods called from native code ([#564](https://github.com/NativeScript/ios/issues/564)) ([b1fc316](https://github.com/NativeScript/ios/commit/b1fc316a172aad3206427c9f64b4356068b95374)), closes [#566](https://github.com/NativeScript/ios/issues/566)
+* **runtime:** resolve specifiers from HTTP modules against the importer URL ([#586](https://github.com/NativeScript/ios/issues/586)) ([ac51c11](https://github.com/NativeScript/ios/commit/ac51c11312c9ecab138de440aed5372454d4ee18))
+* **runtime:** run JS property accessors on the instance native code called ([#575](https://github.com/NativeScript/ios/issues/575)) ([e093b92](https://github.com/NativeScript/ios/commit/e093b922e4176fa0b474213f9465a09dc5035a29))
+* **runtime:** same error handling in Debug and Release ([#605](https://github.com/NativeScript/ios/issues/605)) ([d888aad](https://github.com/NativeScript/ios/commit/d888aad5f9081d74a7ac3429c93e28eb8c6ee77e))
+* **runtime:** stop a worker's run loop whenever terminate() lands ([#650](https://github.com/NativeScript/ios/issues/650)) ([d3b29dc](https://github.com/NativeScript/ios/commit/d3b29dc89fe0ed30fc443f96b798a11616f296e3))
+* **runtime:** stop needless re-arms reordering JS timers behind NSTimers, report rejections per task, opt-in exact timer ordering ([#581](https://github.com/NativeScript/ios/issues/581)) ([1614d12](https://github.com/NativeScript/ios/commit/1614d12b6e40c9d198b5efbad0a036f9332ad421))
+* **runtime:** U+0000 in specifiers, HTTP-relative worker paths, file-only import.meta.dirname ([#614](https://github.com/NativeScript/ios/issues/614)) ([b659f7b](https://github.com/NativeScript/ios/commit/b659f7b1592aa7744eeebf5624b6d12752180246))
+* **runtime:** wrap a JS block made by another isolate as a native block ([#573](https://github.com/NativeScript/ios/issues/573)) ([df07fcb](https://github.com/NativeScript/ios/commit/df07fcb202ce12c968e3559c5ac9eba6c3ccf6bb))
+
+
+### Features
+
+* Ada 4.1.1 ([#589](https://github.com/NativeScript/ios/issues/589)) ([0604254](https://github.com/NativeScript/ios/commit/06042542cd5c3ce835ee8cfad6dba27ace9e90ee))
+* **console:** split long messages for os_log and report errors as errors ([#530](https://github.com/NativeScript/ios/issues/530)) ([bfedc79](https://github.com/NativeScript/ios/commit/bfedc798c47e3969a49b663a7947060d4314b076))
+* **inspector:** a console-only require, like Node's ([#653](https://github.com/NativeScript/ios/issues/653)) ([403b11c](https://github.com/NativeScript/ios/commit/403b11cecd45361ebbbd8303568ca6ada039d8bc))
+* **inspector:** ns:inspector, inspector domains in JavaScript ([#618](https://github.com/NativeScript/ios/issues/618)) ([2591382](https://github.com/NativeScript/ios/commit/2591382d1ade32e3b316c9d3b999b07bb7368cae))
+* **inspector:** replace registerDomain with provide, handle, on and emit; add node subtypes ([#648](https://github.com/NativeScript/ios/issues/648)) ([7239137](https://github.com/NativeScript/ios/commit/72391373b58d2fdc7812e93d3dbb260c6dea20ee))
+* **inspector:** serve multiple DevTools clients at once ([#526](https://github.com/NativeScript/ios/issues/526)) ([a8612b0](https://github.com/NativeScript/ios/commit/a8612b0912eed5de3bf104e8a3db6fa1b6ff45dd)), closes [#534](https://github.com/NativeScript/ios/issues/534)
+* leave debug-only frameworks out of release builds ([#567](https://github.com/NativeScript/ios/issues/567)) ([82146c5](https://github.com/NativeScript/ios/commit/82146c52683c5ce473aa33ea9f5b9e89f8f03fec))
+* **runtime:** add prepareHeapSnapshot to ns:runtime ([#644](https://github.com/NativeScript/ios/issues/644)) ([a0d0093](https://github.com/NativeScript/ios/commit/a0d00934b95c0b8490673fb4a14ab5d53063a155))
+* **runtime:** allow indexed access for non-NSArray collections ([#391](https://github.com/NativeScript/ios/issues/391)) ([f280b14](https://github.com/NativeScript/ios/commit/f280b1423c3540058d000e2363bdb4e16f002aed))
+* **runtime:** canary weak collections key plain objects by lifetime and skip needless native calls ([#599](https://github.com/NativeScript/ios/issues/599)) ([9dea0c2](https://github.com/NativeScript/ios/commit/9dea0c26cda1752525036747de6a2f7d68c8819a))
+* **runtime:** canary wrapper lifetime mode ([#561](https://github.com/NativeScript/ios/issues/561)) ([fe49325](https://github.com/NativeScript/ios/commit/fe49325077a6a234da21a0e2ac24549ca36aa6b1)), closes [#533](https://github.com/NativeScript/ios/issues/533) [v8-buildscripts#13](https://github.com/v8-buildscripts/issues/13) [v8-buildscripts#13](https://github.com/v8-buildscripts/issues/13)
+* **runtime:** controls for the HTTP module cache ([#620](https://github.com/NativeScript/ios/issues/620)) ([9eb64e5](https://github.com/NativeScript/ios/commit/9eb64e5f5231855fea8aaceb3384266a2e507169))
+* **runtime:** find the JS/native cycles that wrapper lifetime modes keep alive ([#576](https://github.com/NativeScript/ios/issues/576)) ([7f33c33](https://github.com/NativeScript/ios/commit/7f33c335b375364a4380f81496c41812a1c231e7))
+* **runtime:** forward stdout and stderr to os_log for the CLI ([#532](https://github.com/NativeScript/ios/issues/532)) ([93de8cc](https://github.com/NativeScript/ios/commit/93de8cc5db68a7cda4a8ecd566f2246bb8fab64c))
+* **runtime:** grow the main isolate's heap limit with the device's memory ([#640](https://github.com/NativeScript/ios/issues/640)) ([bfe0ee8](https://github.com/NativeScript/ios/commit/bfe0ee8e66b024738f5f96bb86e95f6331b76c08))
+* **runtime:** guard native methods against instance shadowing in debug builds (rooted/canary) ([#593](https://github.com/NativeScript/ios/issues/593)) ([ed1981b](https://github.com/NativeScript/ios/commit/ed1981b6f109477b8fec6c584640fd384e7f6bf2))
+* **runtime:** load HTTP modules through an HTTP cache over persistent connections ([#585](https://github.com/NativeScript/ios/issues/585)) ([8e013af](https://github.com/NativeScript/ios/commit/8e013af502212f5766982f4e04795aa62134486d))
+* **runtime:** load modules through the shared runtime-common core ([#625](https://github.com/NativeScript/ios/issues/625)) ([b2f29be](https://github.com/NativeScript/ios/commit/b2f29be3961a3b7631f6d2155eaa406888a71c6a))
+* **runtime:** native ES classes, NativeClass and initializer in ns:interop ([#635](https://github.com/NativeScript/ios/issues/635)) ([5359197](https://github.com/NativeScript/ios/commit/53591974a22ee28d5988baf7b6a85357e28f5413)), closes [NativeScript/rfcs#56](https://github.com/NativeScript/rfcs/issues/56) [#403](https://github.com/NativeScript/ios/issues/403)
+* **runtime:** ns:native and ns:native/<platform>/<namespace> namespaces ([#633](https://github.com/NativeScript/ios/issues/633)) ([05975b4](https://github.com/NativeScript/ios/commit/05975b4505fecd05c8c1fcff963c7a7cec522824)), closes [rfcs#58](https://github.com/rfcs/issues/58)
+* **runtime:** plain canaries keep their JS properties in the state only ([#595](https://github.com/NativeScript/ios/issues/595)) ([3b84816](https://github.com/NativeScript/ios/commit/3b8481685e18750774970ebce194c0a9a4c4b597))
+* **runtime:** resolve import() like a static import, and key file modules by path and query ([#621](https://github.com/NativeScript/ios/issues/621)) ([73c99f9](https://github.com/NativeScript/ios/commit/73c99f9fc1a5cc7481643d0501b69a1d5512c0e3))
+* **runtime:** rooted wrapper lifetime mode ([#559](https://github.com/NativeScript/ios/issues/559)) ([c55f059](https://github.com/NativeScript/ios/commit/c55f0595e35679b03f01ad866d54617da41a9c73)), closes [#579](https://github.com/NativeScript/ios/issues/579)
+* **runtime:** V8 JIT on Mac Catalyst, with a Catalyst CI lane ([#533](https://github.com/NativeScript/ios/issues/533)) ([07fa349](https://github.com/NativeScript/ios/commit/07fa349d316e8226ba954ad5f4f777f63f938ab7)), closes [NativeScript/v8-buildscripts#10](https://github.com/NativeScript/v8-buildscripts/issues/10)
+* **runtime:** warn in debug when an ES module passes a relative specifier to the global require ([#610](https://github.com/NativeScript/ios/issues/610)) ([85e60b2](https://github.com/NativeScript/ios/commit/85e60b228cc61d5be13e2e888f234632d82e7c93)), closes [#3](https://github.com/NativeScript/ios/issues/3)
+* **runtime:** weak collections key native objects by lifetime in canary mode ([#563](https://github.com/NativeScript/ios/issues/563)) ([7a94e20](https://github.com/NativeScript/ios/commit/7a94e204a043be20bb19e20aa0f2633a36517793))
+* **runtime:** wrapper lifetime diagnostics and released-object arguments ([#558](https://github.com/NativeScript/ios/issues/558)) ([0adee25](https://github.com/NativeScript/ios/commit/0adee251f4e1b704c46a2a2b906b3fe317f4c589))
+* **tvos:** add the @nativescript/tvos runtime ([#476](https://github.com/NativeScript/ios/issues/476)) ([4197d1a](https://github.com/NativeScript/ios/commit/4197d1aa17effd95b94400422c74db854168f455))
+* **typings:** choose the build typings' form ([#647](https://github.com/NativeScript/ios/issues/647)) ([9fb85ac](https://github.com/NativeScript/ios/commit/9fb85aca71e8186c2e00132a807bfa4c58bd2616))
+
+
+### Performance Improvements
+
+* **metadata:** index class names, share encodings and store enums as tables ([#436](https://github.com/NativeScript/ios/issues/436)) ([bd25272](https://github.com/NativeScript/ios/commit/bd25272cdcfb8313e4c175a87e060558003cbba1)), closes [#434](https://github.com/NativeScript/ios/issues/434)
+* **runtime:** cache where a masking canary's native property writes land ([#600](https://github.com/NativeScript/ios/issues/600)) ([ff36f6e](https://github.com/NativeScript/ios/commit/ff36f6efacfcd92b0a4411a7d3c9f8216ff1952a))
+* **runtime:** compile large HTTP modules off the JS thread ([#587](https://github.com/NativeScript/ios/issues/587)) ([6add145](https://github.com/NativeScript/ios/commit/6add145b70d186ca2f10d74830ff7a0a7b0a43b6))
+* **runtime:** drop per-call struct, size and swizzle lookups around ffi_call ([#511](https://github.com/NativeScript/ios/issues/511)) ([3fc4336](https://github.com/NativeScript/ios/commit/3fc4336a9ab2c8b829b59a654248780ec1792f3d))
+* **runtime:** keep native enum objects in fast mode and freeze them ([#643](https://github.com/NativeScript/ios/issues/643)) ([dec1070](https://github.com/NativeScript/ios/commit/dec10705aeb55b5f1689d68c5ce90a8e935e8f17))
+* **runtime:** load large file modules off the JS thread ([#622](https://github.com/NativeScript/ios/issues/622)) ([052675a](https://github.com/NativeScript/ios/commit/052675a164ad8a676229c32a48292107a975f1e7))
+* **runtime:** run native property setters from the canary write handler ([#578](https://github.com/NativeScript/ios/issues/578)) ([5965d5d](https://github.com/NativeScript/ios/commit/5965d5da611355a25756b4ad5cae762744804fc6))
+* **runtime:** settle Promises through the event loop; check threads, not run loops ([#608](https://github.com/NativeScript/ios/issues/608)) ([382df51](https://github.com/NativeScript/ios/commit/382df515c76f6a44929d680ad1f80306db398dfe))
+* **runtime:** shrink ada and URL/console code; optional system ICU for IDNA ([#606](https://github.com/NativeScript/ios/issues/606)) ([1947334](https://github.com/NativeScript/ios/commit/1947334ef7400d05eba37982ac21c50cda5e1688)), closes [#46](https://github.com/NativeScript/ios/issues/46)
+* strip local symbols from the release framework, log decodable native backtraces ([#556](https://github.com/NativeScript/ios/issues/556)) ([cc1c96c](https://github.com/NativeScript/ios/commit/cc1c96caf7d5405da610e39c57077ce45ef9f112))
+
+
+### BREAKING CHANGES
+
+* **runtime:** modules load through the shared runtime-common core, which changes module resolution, evaluation and worker entry names. The full list is in [#625](https://github.com/NativeScript/ios/issues/625) ([b2f29be](https://github.com/NativeScript/ios/commit/b2f29be3961a3b7631f6d2155eaa406888a71c6a)).
+
+
+
 ## [9.1.1](https://github.com/NativeScript/ios/compare/v9.1.0...v9.1.1) (2026-11-11)
 
 
