@@ -537,6 +537,11 @@ Local<Value> MetadataBuilder::ResolveMetaValue(Local<Context> context, const Met
       return it->second->Get(isolate);
     }
 
+    Local<v8::Function> inlineFunction = InlineFunctions::GetCFunction(isolate, meta->name());
+    if (!inlineFunction.IsEmpty()) {
+      return inlineFunction;
+    }
+
     const FunctionMeta* funcMeta = static_cast<const FunctionMeta*>(meta);
     void* functionPointer =
         SymbolLoader::instance().loadFunctionSymbol(meta->topLevelModule(), meta->name());

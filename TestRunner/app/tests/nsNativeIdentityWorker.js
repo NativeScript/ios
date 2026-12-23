@@ -25,4 +25,9 @@ check("require", require("ns:native/ios/TestFixtures"), ns);
 
 check("UIKit re-export", nsNative.namespace("ns:native/ios/UIKit").NSString, NSString);
 
+// Like every other member, unaffected by a write to the global.
+var makeRect = CGRectMake;
+globalThis.CGRectMake = function () {};
+check("CGRectMake", nsNative.namespace("ns:native/ios/CoreGraphics").CGRectMake, makeRect);
+
 self.postMessage({ mismatches: mismatches, missIsUndefined: ns.TNSNoSuchSymbol === undefined });

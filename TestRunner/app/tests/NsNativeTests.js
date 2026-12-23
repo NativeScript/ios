@@ -51,6 +51,25 @@ describe("ns:native", function () {
         expect(nsNative.namespace(FIXTURES).UIView).toBe(UIView);
     });
 
+    it("exports CGPointMake, CGRectMake and CGSizeMake", function () {
+        var coreGraphics = nsNative.namespace("ns:native/ios/CoreGraphics");
+        expect(coreGraphics.CGPointMake).toBe(CGPointMake);
+        expect(coreGraphics.CGRectMake).toBe(CGRectMake);
+        expect(coreGraphics.CGSizeMake).toBe(CGSizeMake);
+        expect(nsNative.namespace("ns:native/ios/UIKit").CGRectMake).toBe(CGRectMake);
+        expect(nsNative.resolve("ns:native/ios/CoreGraphics/CGRectMake")).toBe(CGRectMake);
+        expect("CGSizeMake" in coreGraphics).toBe(true);
+
+        var rect = coreGraphics.CGRectMake(1, 2, 3, 4);
+        expect(CGRect.equals(rect, { origin: { x: 1, y: 2 }, size: { width: 3, height: 4 } })).toBe(true);
+    });
+
+    it("exports an inline function only where its module does", function () {
+        expect(nsNative.namespace(FIXTURES + "NoSuchModule").CGRectMake).toBeUndefined();
+        expect(nsNative.namespace("ns:native/ios/ObjectiveC").CGRectMake).toBeUndefined();
+        expect(nsNative.namespace("ns:native/ios/UIKit").__decorate).toBeUndefined();
+    });
+
     it("reads undefined for a name its module neither declares nor re-exports", function () {
         var foundation = nsNative.namespace("ns:native/ios/Foundation");
         expect(foundation.UIView).toBeUndefined();

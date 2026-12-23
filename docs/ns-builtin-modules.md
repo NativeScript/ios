@@ -1140,7 +1140,10 @@ A namespace object is a lazy, read-only view over the runtime's binding cache:
   functions, structs and enums are bound on first read and kept as
   non-enumerable, read-only, non-configurable own properties; a native
   variable (`extern` constant) is read again on every access, as the global
-  is.
+  is. `CGPointMake`, `CGRectMake` and `CGSizeMake` are C inline functions,
+  which have no symbol: their members are the runtime's implementations.
+  `NSMakeRange` and `UIEdgeInsetsMake` have no metadata entry, so they are
+  globals only.
 - A namespace exports what its module declares plus everything the modules
   it re-exports declare, transitively, as clang and Swift see it:
   `ns:native/ios/UIKit` exports `NSString` (UIKit re-exports Foundation) and
