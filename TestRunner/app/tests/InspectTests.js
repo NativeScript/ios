@@ -133,6 +133,14 @@ describe("inspect", function () {
         expect(Date.now() - start).toBeLessThan(1000);
     });
 
+    it("console.debug logs any arguments", function () {
+        expect(typeof console.debug).toBe("function");
+        expect(function () {
+            console.debug();
+            console.debug("%s is %d", "answer", 42, { num: 123 });
+        }).not.toThrow();
+    });
+
     it("honors custom toString overrides (NativeScript core convention)", function () {
         function ViewLike() { this.id = 42; }
         ViewLike.prototype.toString = function () { return "Button(42)"; };
