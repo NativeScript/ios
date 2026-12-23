@@ -287,10 +287,11 @@ public:
     }
     std::vector<Type*> signature;
 
-    // For a static inline function: the C definition of the wrapper the
-    // runtime calls in its place (see InlineFunctionWrappers.h). Empty for a
-    // function with a symbol.
-    std::string inlineWrapper;
+    // A static inline function has no symbol; the runtime finds it in the
+    // table InlineFunctionTable.h writes instead.
+    bool isStaticInline = false;
+    // The preprocessor condition the function's table entry needs, or empty.
+    std::string inlineGuard;
 
     virtual void visit(MetaVisitor* visitor) override;
 };

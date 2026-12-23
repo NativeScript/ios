@@ -3,7 +3,7 @@
 #include <sstream>
 
 #include "CreationException.h"
-#include "InlineFunctionWrappers.h"
+#include "InlineFunctionTable.h"
 #include "Utils.h"
 #include "Utils/StringUtils.h"
 #include "Utils/pstream.h"
@@ -243,10 +243,12 @@ void MetaFactory::createFromFunction(const clang::FunctionDecl& function,
   bool isStaticInline =
       definition != nullptr && !function.isExternallyVisible();
   if (isStaticInline) {
-    if (!InlineFunctionWrappers::isWrappedModule(functionMeta.module)) {
+    if (!InlineFunctionTable::coversModule(functionMeta.module)) {
       throw MetaCreationException(
           &functionMeta,
-          "The function is static inline in a module without wrappers.", false);
+          "The function is static inline in a module the inline function "
+          "table doesn't cover.",
+          false);
     }
     // The prototype and the definition are separate declarations; one entry is
     // enough.
@@ -313,8 +315,8 @@ void MetaFactory::createFromFunction(const clang::FunctionDecl& function,
                         returnsRetained);  // set OwnsReturnedCocoaObjects
 
   if (isStaticInline) {
-    functionMeta.inlineWrapper =
-        InlineFunctionWrappers::wrapperDefinition(function);
+    functionMeta.isStaticInline = true;
+    functionMeta.inlineGuard = InlineFunctionTable::unavailableGuard(function);
   }
 }
 

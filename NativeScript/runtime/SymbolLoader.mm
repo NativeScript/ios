@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <cstring>
 #include <mutex>
-#include "InlineFunctionWrappers.h"
+#include "InlineFunctionTable.h"
 #include "UnfairLock.h"
 
 namespace tns {

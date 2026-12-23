@@ -300,7 +300,7 @@
 		C2DDEB9B229EAC8300345BFE /* DataWrapper.h in Headers */ = {isa = PBXBuildFile; fileRef = C2DDEB72229EAC8200345BFE /* DataWrapper.h */; };
 		C2DDEB9C229EAC8300345BFE /* ClassBuilder.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C2DDEB73229EAC8200345BFE /* ClassBuilder.cpp */; };
 		C2DDEB9E229EAC8300345BFE /* SymbolLoader.mm in Sources */ = {isa = PBXBuildFile; fileRef = C2DDEB75229EAC8200345BFE /* SymbolLoader.mm */; };
-		F9033858EF9FA1B7F73478CF /* InlineFunctionWrappers.m in Sources */ = {isa = PBXBuildFile; fileRef = EFC112E68BA2DB0A7757505D /* InlineFunctionWrappers.m */; };
+		F9033858EF9FA1B7F73478CF /* InlineFunctionTable.m in Sources */ = {isa = PBXBuildFile; fileRef = EFC112E68BA2DB0A7757505D /* InlineFunctionTable.m */; };
 		C2DDEB9F229EAC8300345BFE /* Tasks.h in Headers */ = {isa = PBXBuildFile; fileRef = C2DDEB76229EAC8200345BFE /* Tasks.h */; };
 		C2DDEBA0229EAC8300345BFE /* Interop.mm in Sources */ = {isa = PBXBuildFile; fileRef = C2DDEB77229EAC8200345BFE /* Interop.mm */; };
 		C2DDEBA1229EAC8300345BFE /* FFICall.h in Headers */ = {isa = PBXBuildFile; fileRef = C2DDEB78229EAC8200345BFE /* FFICall.h */; };
@@ -311,7 +311,7 @@
 		C2DDEBA6229EAC8300345BFE /* Helpers.mm in Sources */ = {isa = PBXBuildFile; fileRef = C2DDEB7D229EAC8200345BFE /* Helpers.mm */; };
 		C2DDEBA7229EAC8300345BFE /* ClassBuilder.h in Headers */ = {isa = PBXBuildFile; fileRef = C2DDEB7E229EAC8200345BFE /* ClassBuilder.h */; };
 		C2DDEBA8229EAC8300345BFE /* SymbolLoader.h in Headers */ = {isa = PBXBuildFile; fileRef = C2DDEB7F229EAC8200345BFE /* SymbolLoader.h */; };
-		A7D207864AECE43BE84D4AB2 /* InlineFunctionWrappers.h in Headers */ = {isa = PBXBuildFile; fileRef = 5D7C1D7745143F903600C397 /* InlineFunctionWrappers.h */; };
+		A7D207864AECE43BE84D4AB2 /* InlineFunctionTable.h in Headers */ = {isa = PBXBuildFile; fileRef = 5D7C1D7745143F903600C397 /* InlineFunctionTable.h */; };
 		C2DDEBAA229EAC8300345BFE /* ModuleInternal.mm in Sources */ = {isa = PBXBuildFile; fileRef = C2DDEB81229EAC8200345BFE /* ModuleInternal.mm */; };
 		C2DDEBAB229EAC8300345BFE /* WeakRef.h in Headers */ = {isa = PBXBuildFile; fileRef = C2DDEB82229EAC8200345BFE /* WeakRef.h */; };
 		C2DDEBAC229EAC8300345BFE /* ObjectManager.h in Headers */ = {isa = PBXBuildFile; fileRef = C2DDEB83229EAC8300345BFE /* ObjectManager.h */; };
@@ -929,8 +929,8 @@
 		C2DDEB7D229EAC8200345BFE /* Helpers.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = Helpers.mm; sourceTree = "<group>"; };
 		C2DDEB7E229EAC8200345BFE /* ClassBuilder.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = ClassBuilder.h; sourceTree = "<group>"; };
 		C2DDEB7F229EAC8200345BFE /* SymbolLoader.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = SymbolLoader.h; sourceTree = "<group>"; };
-		EFC112E68BA2DB0A7757505D /* InlineFunctionWrappers.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = InlineFunctionWrappers.m; sourceTree = "<group>"; };
-		5D7C1D7745143F903600C397 /* InlineFunctionWrappers.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = InlineFunctionWrappers.h; sourceTree = "<group>"; };
+		EFC112E68BA2DB0A7757505D /* InlineFunctionTable.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = InlineFunctionTable.m; sourceTree = "<group>"; };
+		5D7C1D7745143F903600C397 /* InlineFunctionTable.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = InlineFunctionTable.h; sourceTree = "<group>"; };
 		C2DDEB81229EAC8200345BFE /* ModuleInternal.mm */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.objcpp; path = ModuleInternal.mm; sourceTree = "<group>"; };
 		C2DDEB82229EAC8200345BFE /* WeakRef.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = WeakRef.h; sourceTree = "<group>"; };
 		C2DDEB83229EAC8300345BFE /* ObjectManager.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = ObjectManager.h; sourceTree = "<group>"; };
@@ -1744,8 +1744,8 @@
 				C2F4D0AB232F85E20008A2EB /* SymbolIterator.mm */,
 				C2DDEB7F229EAC8200345BFE /* SymbolLoader.h */,
 				C2DDEB75229EAC8200345BFE /* SymbolLoader.mm */,
-				5D7C1D7745143F903600C397 /* InlineFunctionWrappers.h */,
-				EFC112E68BA2DB0A7757505D /* InlineFunctionWrappers.m */,
+				5D7C1D7745143F903600C397 /* InlineFunctionTable.h */,
+				EFC112E68BA2DB0A7757505D /* InlineFunctionTable.m */,
 				C2DDEB76229EAC8200345BFE /* Tasks.h */,
 				C2DDEB8C229EAC8300345BFE /* Tasks.cpp */,
 				C2003F9E23FA78CD0043B815 /* TNSDerivedClass.h */,
@@ -2006,7 +2006,7 @@
 				C2DDEBAB229EAC8300345BFE /* WeakRef.h in Headers */,
 				3C78BA5D2A0D600100C20A88 /* ModuleBinding.hpp in Headers */,
 				C2DDEBA8229EAC8300345BFE /* SymbolLoader.h in Headers */,
-				A7D207864AECE43BE84D4AB2 /* InlineFunctionWrappers.h in Headers */,
+				A7D207864AECE43BE84D4AB2 /* InlineFunctionTable.h in Headers */,
 				C247C17322F82842001D2CA2 /* v8-internal.h in Headers */,
 				C266569822AFFFB000EE15CC /* Reference.h in Headers */,
 				C2D71D7623E18C41000CD5F0 /* robin_hood.h in Headers */,
@@ -2726,7 +2726,7 @@
 				C2DDEB94229EAC8300345BFE /* Console.cpp in Sources */,
 				C2D21600248AAAD900EDC646 /* Constants.cpp in Sources */,
 				C2DDEB9E229EAC8300345BFE /* SymbolLoader.mm in Sources */,
-				F9033858EF9FA1B7F73478CF /* InlineFunctionWrappers.m in Sources */,
+				F9033858EF9FA1B7F73478CF /* InlineFunctionTable.m in Sources */,
 				C2CC8EEA22BBA01E00B78928 /* FastEnumerationAdapter.mm in Sources */,
 				C2DDEB99229EAC8300345BFE /* Metadata.mm in Sources */,
 				6573B9D4291FE29F00B0ED7C /* V8RuntimeFactory.cpp in Sources */,

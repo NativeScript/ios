@@ -1142,9 +1142,9 @@ A namespace object is a lazy, read-only view over the runtime's binding cache:
   variable (`extern` constant) is read again on every access, as the global
   is.
 - Static inline C functions (`CGRectMake`, `NSMakeRange`, `UIEdgeInsetsMake`,
-  ...) have no symbol, so the runtime calls them through wrappers it is
-  built with. Only CoreFoundation, CoreGraphics, Foundation and UIKit get
-  wrappers; static inline functions of other modules are left out of the
+  ...) have no symbol, so the runtime is built with a compiled copy of each.
+  Only those of CoreFoundation, CoreGraphics, Foundation and UIKit are
+  included; static inline functions of other modules are left out of the
   metadata.
 - A C function always gets the arguments it declares: a missing one is passed
   as `undefined` (zero, `nil` or a zeroed struct), and extra ones are
