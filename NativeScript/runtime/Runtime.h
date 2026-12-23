@@ -197,6 +197,10 @@ class Runtime {
   // Drains unhandled promise rejections once per runloop turn
   // (kCFRunLoopBeforeWaiting). Torn down before isolate disposal in ~Runtime.
   CFRunLoopObserverRef rejectionObserver_ = nullptr;
+  // Charges +0 objects JS ended up owning
+  // (ExternalMemory::CreateSoleOwnerObserver). Torn down with
+  // rejectionObserver_, before Caches::Remove destroys what it reads.
+  CFRunLoopObserverRef soleOwnerObserver_ = nullptr;
   double timeOriginMonotonic_;
   double timeOriginRealtimeMs_;
   // Keeps Caches::Workers alive for as long as this runtime exists: ~Runtime
