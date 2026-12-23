@@ -185,8 +185,12 @@ static void* loadInlineFunction(const char* name) {
 }
 
 void* SymbolLoader::loadFunctionSymbol(const ModuleMeta* module, const char* symbolName) {
-  if (void* inlineFunction = loadInlineFunction(symbolName)) {
-    return inlineFunction;
+  // The table holds SDK functions only; a non-system module's function of the
+  // same name is its own.
+  if (module != nullptr && module->isSystem()) {
+    if (void* inlineFunction = loadInlineFunction(symbolName)) {
+      return inlineFunction;
+    }
   }
 
   if (auto resolver = this->resolveModule(module)) {
