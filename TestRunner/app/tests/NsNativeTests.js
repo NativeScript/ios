@@ -61,6 +61,64 @@ describe("ns:native", function () {
         expect("TNSFunctionMissingAtRuntime" in nsNative.namespace(FIXTURES)).toBe(false);
     });
 
+    describe("static inline C functions", function () {
+        var coreGraphics = nsNative.namespace("ns:native/ios/CoreGraphics");
+        var foundation = nsNative.namespace("ns:native/ios/Foundation");
+        var uiKit = nsNative.namespace("ns:native/ios/UIKit");
+
+        it("are exported where their module declares or re-exports them", function () {
+            ["CGPointMake", "CGRectMake", "CGSizeMake", "CGVectorMake"].forEach(function (name) {
+                expect(typeof coreGraphics[name]).toBe("function");
+                expect(name in coreGraphics).toBe(true);
+            });
+            expect(typeof foundation.NSMakeRange).toBe("function");
+            expect(typeof uiKit.UIEdgeInsetsMake).toBe("function");
+            expect(uiKit.CGRectMake).toBe(coreGraphics.CGRectMake);
+            expect(nsNative.resolve("ns:native/ios/CoreGraphics/CGVectorMake")).toBe(coreGraphics.CGVectorMake);
+            expect(nsNative.namespace("ns:native/ios/ObjectiveC").CGRectMake).toBeUndefined();
+        });
+
+        it("call the native implementation", function () {
+            var rect = coreGraphics.CGRectMake(1, 2, 3, 4);
+            expect(CGRect.equals(rect, { origin: { x: 1, y: 2 }, size: { width: 3, height: 4 } })).toBe(true);
+
+            var vector = coreGraphics.CGVectorMake(5, 6);
+            expect([vector.dx, vector.dy]).toEqual([5, 6]);
+
+            var range = foundation.NSMakeRange(2, 3);
+            expect(foundation.NSMaxRange(range)).toBe(5);
+            expect(foundation.NSLocationInRange(4, range)).toBe(true);
+            expect(foundation.NSLocationInRange(5, range)).toBe(false);
+
+            var inset = uiKit.UIEdgeInsetsInsetRect(coreGraphics.CGRectMake(0, 0, 10, 10), uiKit.UIEdgeInsetsMake(1, 2, 3, 4));
+            expect(CGRect.equals(inset, { origin: { x: 2, y: 1 }, size: { width: 4, height: 6 } })).toBe(true);
+        });
+
+        it("pass a missing argument as zero and drop extra ones", function () {
+            var zero = { origin: { x: 1, y: 0 }, size: { width: 0, height: 0 } };
+            expect(CGRect.equals(coreGraphics.CGRectMake(1), zero)).toBe(true);
+            var rect = coreGraphics.CGRectMake(1, 2, 3, 4, 5);
+            expect(CGRect.equals(rect, { origin: { x: 1, y: 2 }, size: { width: 3, height: 4 } })).toBe(true);
+        });
+
+        it("are the globals of the same name", function () {
+            expect(CGPointMake).toBe(coreGraphics.CGPointMake);
+            expect(CGRectMake).toBe(coreGraphics.CGRectMake);
+            expect(CGSizeMake).toBe(coreGraphics.CGSizeMake);
+            expect(CGVectorMake).toBe(coreGraphics.CGVectorMake);
+            expect(NSMakeRange).toBe(foundation.NSMakeRange);
+            expect(UIEdgeInsetsMake).toBe(uiKit.UIEdgeInsetsMake);
+            expect(NSMaxRange(NSMakeRange(1, 1))).toBe(2);
+        });
+
+        it("are left out of the metadata in a module without wrappers", function () {
+            expect(function () {
+                nsNative.resolve(FIXTURES + "/TNSStaticInlineAdd");
+            }).toThrowError(/TNSStaticInlineAdd.*not in this app's metadata/);
+            expect(typeof TNSStaticInlineAdd).toBe("undefined");
+        });
+    });
+
     it("resolves nothing in a namespace the metadata lacks", function () {
         var ns = nsNative.namespace("ns:native/ios/NoSuchFramework");
         expect(nsNative.namespace("ns:native/visionos/NoSuchFramework")).toBe(ns);

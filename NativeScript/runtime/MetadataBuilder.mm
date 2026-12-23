@@ -1949,9 +1949,14 @@ void MetadataBuilder::CFunctionCallback(const FunctionCallbackInfo<Value>& info)
     CacheItem<FunctionMeta>* item = static_cast<CacheItem<FunctionMeta>*>(
         info.Data().As<External>()->Value(v8::kExternalPointerTypeTagDefault));
 
+    // Always the declared count: libffi has no type for an extra argument, and
+    // the callee would read a missing one from whatever its register or stack
+    // slot holds. A missing argument is undefined, which is passed as zero.
+    int argumentCount = item->meta_->encodings()->count - 1;
+
     if (strcmp(item->meta_->jsName(), "UIApplicationMain") == 0) {
       std::vector<std::shared_ptr<Persistent<Value>>> args;
-      for (int i = 0; i < info.Length(); i++) {
+      for (int i = 0; i < argumentCount; i++) {
         args.push_back(std::make_shared<Persistent<Value>>(isolate, info[i]));
       }
 
@@ -1977,7 +1982,7 @@ void MetadataBuilder::CFunctionCallback(const FunctionCallbackInfo<Value>& info)
       return;
     }
 
-    V8FunctionCallbackArgs args(info);
+    V8FunctionCallbackArgs args(info, argumentCount);
     const TypeEncoding* typeEncoding = item->meta_->encodings()->first();
     Local<Context> context = isolate->GetCurrentContext();
     const FunctionMeta* funcMeta = item->meta_;

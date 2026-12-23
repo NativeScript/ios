@@ -1141,6 +1141,14 @@ A namespace object is a lazy, read-only view over the runtime's binding cache:
   non-enumerable, read-only, non-configurable own properties; a native
   variable (`extern` constant) is read again on every access, as the global
   is.
+- Static inline C functions (`CGRectMake`, `NSMakeRange`, `UIEdgeInsetsMake`,
+  ...) have no symbol, so the runtime calls them through wrappers it is
+  built with. Only CoreFoundation, CoreGraphics, Foundation and UIKit get
+  wrappers; static inline functions of other modules are left out of the
+  metadata.
+- A C function always gets the arguments it declares: a missing one is passed
+  as `undefined` (zero, `nil` or a zeroed struct), and extra ones are
+  dropped.
 - A namespace exports what its module declares plus everything the modules
   it re-exports declare, transitively, as clang and Swift see it:
   `ns:native/ios/UIKit` exports `NSString` (UIKit re-exports Foundation) and

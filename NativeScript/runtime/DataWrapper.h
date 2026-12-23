@@ -64,16 +64,23 @@ struct V8Args {
 struct V8FunctionCallbackArgs : public V8Args {
  public:
   V8FunctionCallbackArgs(const v8::FunctionCallbackInfo<v8::Value>& info)
-      : info_(info) {}
+      : info_(info), length_(info.Length()) {}
+
+  // Exactly `length` arguments: the ones past info.Length() read as
+  // undefined, and the ones past `length` are dropped.
+  V8FunctionCallbackArgs(const v8::FunctionCallbackInfo<v8::Value>& info,
+                         size_t length)
+      : info_(info), length_(length) {}
 
   v8::Local<v8::Value> operator[](int i) const override {
     return this->info_[i];
   }
 
-  size_t Length() const override { return this->info_.Length(); }
+  size_t Length() const override { return this->length_; }
 
  private:
   const v8::FunctionCallbackInfo<v8::Value>& info_;
+  size_t length_;
 };
 
 struct V8VectorArgs : public V8Args {

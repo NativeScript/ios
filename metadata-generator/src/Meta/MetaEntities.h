@@ -287,6 +287,11 @@ public:
     }
     std::vector<Type*> signature;
 
+    // For a static inline function: the C definition of the wrapper the
+    // runtime calls in its place (see InlineFunctionWrappers.h). Empty for a
+    // function with a symbol.
+    std::string inlineWrapper;
+
     virtual void visit(MetaVisitor* visitor) override;
 };
 
