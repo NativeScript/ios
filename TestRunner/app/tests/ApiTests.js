@@ -19,6 +19,14 @@ describe(module.id, function () {
         expect(function () { TNSFunctionMissingAtRuntime(); }).toThrowError(ReferenceError);
     });
 
+    it("passes a missing C function argument as zero and drops extra ones", function () {
+        TNSClearOutput();
+        expect(functionWithInt()).toBe(0);
+        expect(functionWithInt(3, 4)).toBe(3);
+        expect(functionWithDouble()).toBe(0);
+        TNSClearOutput();
+    });
+
     it("preserves a lone high surrogate when bridging a JS string to NSString", function () {
         // A lone high surrogate (U+D834, range U+D800-U+DBFF) is a valid JS string
         // code unit but has no UTF-8 encoding. The old UTF-8 round-trip replaced it

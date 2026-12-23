@@ -2,7 +2,10 @@
 #include <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <os/log.h>
+#include <algorithm>
+#include <cstring>
 #include <mutex>
+#include "InlineFunctionTable.h"
 #include "UnfairLock.h"
 
 namespace tns {
@@ -172,7 +175,24 @@ SymbolResolver* SymbolLoader::resolveModule(const ModuleMeta* module) {
   return this->_cache.emplace(module, std::move(resolver)).first->second.get();
 }
 
+static void* loadInlineFunction(const char* name) {
+  const TNSInlineFunction* end = TNSInlineFunctions + TNSInlineFunctionCount;
+  const TNSInlineFunction* it = std::lower_bound(
+      TNSInlineFunctions, end, name, [](const TNSInlineFunction& entry, const char* name) {
+        return strcmp(entry.name, name) < 0;
+      });
+  return it != end && strcmp(it->name, name) == 0 ? it->function : nullptr;
+}
+
 void* SymbolLoader::loadFunctionSymbol(const ModuleMeta* module, const char* symbolName) {
+  // The table holds SDK functions only; a non-system module's function of the
+  // same name is its own.
+  if (module != nullptr && module->isSystem()) {
+    if (void* inlineFunction = loadInlineFunction(symbolName)) {
+      return inlineFunction;
+    }
+  }
+
   if (auto resolver = this->resolveModule(module)) {
     return resolver->loadFunctionSymbol(symbolName);
   }

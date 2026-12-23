@@ -16,6 +16,7 @@
 #include "Meta/Filters/ModulesBlacklist.h"
 #include "Meta/Filters/RemoveDuplicateMembersFilter.h"
 #include "Meta/Filters/ResolveGlobalNamesCollisionsFilter.h"
+#include "Meta/InlineFunctionTable.h"
 #include "Meta/Utils.h"
 #include "TypeScript/DefinitionWriter.h"
 #include "TypeScript/DocSetManager.h"
@@ -30,6 +31,11 @@ llvm::cl::opt<string> cla_outputYamlFolder("output-yaml", llvm::cl::desc("Specif
 llvm::cl::opt<string> cla_outputModuleMapsFolder("output-modulemaps", llvm::cl::desc("Specify the fodler where modulemap files of all parsed modules will be dumped"), llvm::cl::value_desc("<dir_path>"));
 llvm::cl::opt<string> cla_outputBinFile("output-bin", llvm::cl::desc("Specify the output binary metadata file"), llvm::cl::value_desc("<file_path>"));
 llvm::cl::opt<string> cla_outputDtsFolder("output-typescript", llvm::cl::desc("Specify the output .d.ts folder"), llvm::cl::value_desc("<dir_path>"));
+llvm::cl::opt<string> cla_outputInlineFunctionTableFile(
+    "output-inline-function-table",
+    llvm::cl::desc("Specify the output source file of the table the runtime "
+                   "finds static inline functions in"),
+    llvm::cl::value_desc("<file_path>"));
 llvm::cl::opt<string> cla_outputDtsModulesFolder(
     "output-typescript-modules",
     llvm::cl::desc("Specify the output folder for the .d.ts files of the "
@@ -142,6 +148,18 @@ public:
      serializer.serializeContainer(metasByModules);
      serializer.serializeModules(reexportOnly);
      file.save(cla_outputBinFile);
+   }
+
+   if (!cla_outputInlineFunctionTableFile.empty()) {
+     std::error_code error;
+     llvm::raw_fd_ostream file(cla_outputInlineFunctionTableFile, error,
+                               llvm::sys::fs::OF_Text);
+     if (error) {
+       throw std::runtime_error("Unable to open file " +
+                                cla_outputInlineFunctionTableFile + ": " +
+                                error.message());
+     }
+     file << Meta::InlineFunctionTable::writeSource(metasByModules);
    }
 
    // Generate TypeScript definitions

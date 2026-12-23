@@ -287,6 +287,12 @@ public:
     }
     std::vector<Type*> signature;
 
+    // A static inline function has no symbol; the runtime finds it in the
+    // table InlineFunctionTable.h writes instead.
+    bool isStaticInline = false;
+    // The preprocessor condition the function's table entry needs, or empty.
+    std::string inlineGuard;
+
     virtual void visit(MetaVisitor* visitor) override;
 };
 

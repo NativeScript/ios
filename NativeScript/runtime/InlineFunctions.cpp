@@ -18,11 +18,9 @@ void InlineFunctions::Init(Local<Context> context) {
 }
 
 bool InlineFunctions::IsGlobalFunction(const std::string& name) {
-  return name == "CGPointMake" || name == "CGRectMake" ||
-         name == "CGSizeMake" || name == "UIEdgeInsetsMake" ||
-         name == "NSMakeRange" || name == "__decorate" || name == "__param" ||
-         name == "ObjCClass" || name == "ObjCMethod" || name == "ObjC" ||
-         name == "ObjCParam" || name == "__tsEnum";
+  return name == "__decorate" || name == "__param" || name == "ObjCClass" ||
+         name == "ObjCMethod" || name == "ObjC" || name == "ObjCParam" ||
+         name == "__tsEnum";
 }
 
 }  // namespace tns

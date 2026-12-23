@@ -15,22 +15,6 @@ function voidType() {
 }
 
 ObjectAssign(global, {
-    CGPointMake(x, y) {
-        return new CGPoint({ x, y });
-    },
-    CGRectMake(x, y, width, height) {
-        return new CGRect({ origin: { x, y }, size: { width, height } });
-    },
-    CGSizeMake(width, height) {
-        return new CGSize({ width, height });
-    },
-    UIEdgeInsetsMake(top, left, bottom, right) {
-        return new UIEdgeInsets({ top, left, bottom, right });
-    },
-    NSMakeRange(location, length) {
-        return new NSRange({ location, length });
-    },
-
     __decorate(decorators, target, key, desc) {
         var c = arguments.length, r = c < 3 ? target : desc === null ? desc = ObjectGetOwnPropertyDescriptor(target, key) : desc, d;
         if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);

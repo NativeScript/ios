@@ -16,6 +16,7 @@ set(GENERATOR_HEADERS
     Meta/Filters/MergeCategoriesFilter.h
     Meta/Filters/RemoveDuplicateMembersFilter.h
     Meta/Filters/ResolveGlobalNamesCollisionsFilter.h
+    Meta/InlineFunctionTable.h
     Meta/MetaEntities.h
     Meta/MetaFactory.h
     Meta/MetaVisitor.h
@@ -53,6 +54,7 @@ set(GENERATOR_SOURCES
     Meta/Filters/MergeCategoriesFilter.cpp
     Meta/Filters/RemoveDuplicateMembersFilter.cpp
     Meta/Filters/ResolveGlobalNamesCollisionsFilter.cpp
+    Meta/InlineFunctionTable.cpp
     Meta/MetaEntities.cpp
     Meta/MetaFactory.cpp
     Meta/NameRetrieverVisitor.cpp

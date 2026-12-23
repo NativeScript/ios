@@ -3,6 +3,7 @@
 #include <sstream>
 
 #include "CreationException.h"
+#include "InlineFunctionTable.h"
 #include "Utils.h"
 #include "Utils/StringUtils.h"
 #include "Utils/pstream.h"
@@ -235,7 +236,36 @@ bool MetaFactory::tryCreate(const clang::Decl& decl, Meta** meta) {
 
 void MetaFactory::createFromFunction(const clang::FunctionDecl& function,
                                      FunctionMeta& functionMeta) {
-  if (function.isThisDeclarationADefinition()) {
+  // A static function defined in a header has no symbol anywhere; a C99
+  // inline one may have one in a library, but its header definition is
+  // never the declaration to bind.
+  const clang::FunctionDecl* definition = function.getDefinition();
+  bool isStaticInline =
+      definition != nullptr && !function.isExternallyVisible();
+  if (isStaticInline) {
+    if (!InlineFunctionTable::coversModule(functionMeta.module)) {
+      throw MetaCreationException(
+          &functionMeta,
+          "The function is static inline in a module the inline function "
+          "table doesn't cover.",
+          false);
+    }
+    // The prototype and the definition are separate declarations; one entry is
+    // enough.
+    if (&function != definition) {
+      throw MetaCreationException(
+          &functionMeta,
+          "The declaration is a prototype of a static inline function.", false);
+    }
+    for (const clang::ParmVarDecl* param : function.parameters()) {
+      if (param->hasAttr<clang::NSConsumedAttr>() ||
+          param->hasAttr<clang::CFConsumedAttr>()) {
+        throw MetaCreationException(
+            &functionMeta, "The static inline function consumes an argument.",
+            false);
+      }
+    }
+  } else if (function.isThisDeclarationADefinition()) {
     throw MetaCreationException(&functionMeta,
                                 "The function is defined in headers.", false);
   }
@@ -283,6 +313,11 @@ void MetaFactory::createFromFunction(const clang::FunctionDecl& function,
 
   functionMeta.setFlags(MetaFlags::FunctionOwnsReturnedCocoaObject,
                         returnsRetained);  // set OwnsReturnedCocoaObjects
+
+  if (isStaticInline) {
+    functionMeta.isStaticInline = true;
+    functionMeta.inlineGuard = InlineFunctionTable::unavailableGuard(function);
+  }
 }
 
 void MetaFactory::createFromStruct(const clang::RecordDecl& record,
