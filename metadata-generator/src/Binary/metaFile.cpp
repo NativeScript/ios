@@ -10,12 +10,26 @@ void binary::MetaFile::registerInGlobalTables(const ::Meta::Meta& meta, binary::
 {
     this->_globalTableSymbolsJs->add(meta.jsName, offset);
 
-    auto& nativeTable = (meta.type == ::Meta::MetaType::Protocol) ? this->_globalTableSymbolsNativeProtocols : this->_globalTableSymbolsNativeInterfaces;
+    if (meta.type == ::Meta::MetaType::Protocol) {
+      this->_globalTableSymbolsNativeProtocols->add(meta.name, offset);
+      if (!meta.demangledName.empty()) {
+        this->_globalTableSymbolsNativeProtocols->add(meta.demangledName,
+                                                      offset);
+      }
+      return;
+    }
 
-    nativeTable->add(meta.name, offset);
-
+    // The runtime searches this table only for names the JS table does not
+    // have, so a row under the declaration's own JS name is never read.
+    // Interfaces keep theirs: this is the table of native class names.
+    auto addNativeName = [&](const std::string& name) {
+      if (meta.type == ::Meta::MetaType::Interface || name != meta.jsName) {
+        this->_globalTableSymbolsNativeInterfaces->add(name, offset);
+      }
+    };
+    addNativeName(meta.name);
     if (!meta.demangledName.empty()) {
-        nativeTable->add(meta.demangledName, offset);
+      addNativeName(meta.demangledName);
     }
 }
 
