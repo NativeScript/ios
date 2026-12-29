@@ -15,29 +15,17 @@ binary::MetaFileOffset binary::BinaryWriter::push_number(long number, int bytesC
     return offset;
 }
 
-binary::MetaFileOffset binary::BinaryWriter::push_string(const std::string& str, bool shouldIntern)
-{
-    if (shouldIntern && this->uniqueStrings.count(str)) {
-        return this->uniqueStrings[str];
-    }
-
-    binary::MetaFileOffset offset = this->_stream->position();
-
-    for (char c : str) {
-        this->_stream->push_byte((uint8_t)c); // ASCII
-    }
-    this->_stream->push_byte('\0'); // Null terminated
-
-    if (shouldIntern) {
-        this->uniqueStrings.emplace(str, offset);
-    }
-
-    return offset;
+binary::MetaFileOffset binary::BinaryWriter::push_string(
+    const std::string& str) {
+  return this->strings->add(str);
 }
 
 binary::MetaFileOffset binary::BinaryWriter::push_pointer(MetaFileOffset offset)
 {
-    return this->push_number(offset, sizeof(MetaFileOffset));
+  if (this->strings && BinaryStringTable::isPlaceholder(offset)) {
+    this->strings->addReference(this->currentPosition());
+  }
+  return this->push_number(offset, sizeof(MetaFileOffset));
 }
 
 binary::MetaFileOffset binary::BinaryWriter::push_arrayCount(MetaArrayCount count)

@@ -86,7 +86,7 @@ void binary::MetaFile::recordEncodingList(const std::string& bytes,
 
 binary::BinaryWriter binary::MetaFile::heap_writer()
 {
-    return binary::BinaryWriter(this->_heap);
+  return binary::BinaryWriter(this->_heap, this->_strings);
 }
 
 binary::BinaryReader binary::MetaFile::heap_reader()
@@ -125,7 +125,12 @@ void binary::MetaFile::save(std::shared_ptr<utils::Stream> stream)
 
     // Must stay the last table before the heap: the runtime locates the heap by
     // walking these tables in order (MetaFile::heap in Metadata.h).
-    globalTableStreamWriter.push_binaryArray(this->_classNames,
+    this->_strings->write(*this->_heap);
+    std::vector<MetaFileOffset> classNames;
+    for (MetaFileOffset name : this->_classNames) {
+      classNames.push_back(this->_strings->resolve(name));
+    }
+    globalTableStreamWriter.push_binaryArray(classNames,
                                              /*shouldIntern*/ false);
 
     // dump heap

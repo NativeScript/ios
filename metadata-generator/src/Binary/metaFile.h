@@ -1,13 +1,14 @@
 #pragma once
 
-#include "Utils/memoryStream.h"
-#include "binaryHashtable.h"
-#include "binaryReader.h"
-#include "binaryWriter.h"
 #include <memory>
 #include <vector>
 
 #include "Meta/MetaEntities.h"
+#include "Utils/memoryStream.h"
+#include "binaryHashtable.h"
+#include "binaryReader.h"
+#include "binaryStringTable.h"
+#include "binaryWriter.h"
 
 using namespace std;
 
@@ -38,8 +39,9 @@ private:
     // lands, so identical lists are interchangeable.
     std::map<std::string, MetaFileOffset> _encodingLists;
     std::shared_ptr<utils::MemoryStream> _heap;
+    std::shared_ptr<BinaryStringTable> _strings;
 
-public:
+   public:
     /*
          * \brief Constructs a \c MetaFile with the given size
          * \param size The number of meta objects this file will contain
@@ -52,6 +54,7 @@ public:
         this->_globalTableSymbolsNativeInterfaces = std::unique_ptr<BinaryHashtable>(new BinaryHashtable(size/10));
         this->_heap = std::shared_ptr<utils::MemoryStream>(new utils::MemoryStream());
         this->_heap->push_byte(0); // mark heap
+        this->_strings = std::make_shared<BinaryStringTable>();
     }
     MetaFile()
         : MetaFile(10)

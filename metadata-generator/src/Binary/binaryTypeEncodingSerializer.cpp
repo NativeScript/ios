@@ -29,14 +29,19 @@ binary::MetaFileOffset binary::BinaryTypeEncodingSerializer::visit(
     binaryEncodings.push_back(std::move(binaryEncoding));
   }
 
+  auto writeList = [&](binary::BinaryWriter& writer) {
+    binary::MetaFileOffset listOffset = writer.push_arrayCount(types.size());
+    for (unique_ptr<binary::TypeEncoding>& binaryEncoding : binaryEncodings) {
+      binaryEncoding->save(writer);
+    }
+    return listOffset;
+  };
+
   // Serialize to scratch first so identical lists can share one copy. Nothing
   // in the bytes depends on where the list lands, so they are interchangeable.
   auto scratch = std::make_shared<utils::MemoryStream>();
   binary::BinaryWriter scratchWriter(scratch);
-  scratchWriter.push_arrayCount(types.size());
-  for (unique_ptr<binary::TypeEncoding>& binaryEncoding : binaryEncodings) {
-    binaryEncoding->save(scratchWriter);
-  }
+  writeList(scratchWriter);
   std::string bytes(scratch->begin(), scratch->end());
 
   binary::MetaFileOffset offset = 0;
@@ -45,10 +50,9 @@ binary::MetaFileOffset binary::BinaryTypeEncodingSerializer::visit(
     return offset;
   }
 
-  offset = this->_heapWriter.currentPosition();
-  for (char byte : bytes) {
-    this->_heapWriter.push_byte((uint8_t)byte);
-  }
+  // Written again rather than copied, so the heap's string table sees every
+  // string reference.
+  offset = writeList(this->_heapWriter);
   if (this->_file != nullptr) {
     this->_file->recordEncodingList(bytes, offset);
   }
