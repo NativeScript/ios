@@ -53,23 +53,61 @@ bool MetaHeader::isAvailable() const {
 }
 
 // MethodMeta class
-bool MethodMeta::isImplementedInClass(Class klass, bool isStatic,
-                                      const BaseClassMeta& owner) const {
+SEL MethodMeta::resolveSelector() const {
+  SelectorCache& cache = selectorCache();
+  const ModuleMeta* module = nullptr;
+  {
+    SpinLock lock(cache.mutex);
+    auto it = cache.unloadedModules.find(this);
+    if (it != cache.unloadedModules.end()) {
+      module = it->second;
+    }
+  }
+  if (module != nullptr) {
+    // Not under the lock: loading runs image initializers.
+    SymbolLoader::instance().ensureModule(module);
+  }
+  SEL selector = this->registerSelector();
+  SpinLock lock(cache.mutex);
+  cache.unloadedModules.erase(this);
+  cache.selectors.emplace(this, selector);
+  return selector;
+}
+
+void MethodMeta::loadBeforeUse(const ModuleMeta* module) const {
+  SelectorCache& cache = selectorCache();
+  SpinLock lock(cache.mutex);
+  // Cached if a class that implements the method itself has used it.
+  cache.selectors.erase(this);
+  cache.unloadedModules[this] = module;
+}
+
+bool MethodMeta::isImplementedInClass(Class klass, bool isStatic, const BaseClassMeta& owner,
+                                      UnloadedModules unloaded) const {
+  SEL selector = this->registerSelector();
+  if (klass != nullptr && (isStatic ? [klass respondsToSelector:selector]
+                                    : [klass instancesRespondToSelector:selector])) {
+    return true;
+  }
+
+  // A category on the class can live in another framework than the class.
+  const ModuleMeta* module = this->topLevelModule(owner);
+  if (unloaded == UnloadedModules::AssumeImplemented &&
+      SymbolLoader::instance().isUnloadedSystemFramework(module)) {
+    this->loadBeforeUse(module);
+    return true;
+  }
+
   // class can be null for Protocol prototypes, treat all members in a protocol as implemented
   if (klass == nullptr) {
     return true;
   }
-
-  // Some members are implemented by extension of classes defined in a different
-  // module than the class, ensure they've been initialized
-  SymbolLoader::instance().ensureModule(this->topLevelModule(owner));
+  SymbolLoader::instance().ensureModule(module);
 
   if (isStatic) {
-    return [klass respondsToSelector:this->selector()] ||
-           ([klass resolveClassMethod:this->selector()]);
+    return [klass respondsToSelector:selector] || [klass resolveClassMethod:selector];
   } else {
-    if ([klass instancesRespondToSelector:this->selector()] ||
-        [klass resolveInstanceMethod:this->selector()]) {
+    if ([klass instancesRespondToSelector:selector] || [klass resolveInstanceMethod:selector]) {
       return true;
     }
 
@@ -108,7 +146,7 @@ bool MethodMeta::isImplementedInClass(Class klass, bool isStatic,
         return false;
       }
     }
-    return [sampleInstance respondsToSelector:this->selector()];
+    return [sampleInstance respondsToSelector:selector];
   }
 }
 

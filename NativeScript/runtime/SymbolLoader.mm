@@ -1,8 +1,10 @@
 #include "SymbolLoader.h"
 #include <Foundation/Foundation.h>
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
 #include <os/log.h>
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <mutex>
 #include "InlineFunctionTable.h"
@@ -17,11 +19,25 @@ static os_log_t ns_symbolloader_log() {
     return log;
 }
 
+// Changes whenever dyld loads an image.
+static uint64_t loadedImagesGeneration() {
+  static std::atomic<uint64_t> generation{0};
+  static const bool registered = [] {
+    _dyld_register_func_for_add_image([](const struct mach_header*, intptr_t) {
+      generation.fetch_add(1, std::memory_order_release);
+    });
+    return true;
+  }();
+  (void)registered;
+  return generation.load(std::memory_order_acquire);
+}
+
 class SymbolResolver {
  public:
   virtual void* loadFunctionSymbol(const char* symbolName) = 0;
   virtual void* loadDataSymbol(const char* symbolName) = 0;
   virtual bool load() = 0;
+  virtual bool isLoaded() = 0;
   virtual ~SymbolResolver() {}
 };
 
@@ -46,17 +62,58 @@ class CFBundleSymbolResolver : public SymbolResolver {
   }
 
   virtual bool load() override {
+    if (_loaded.load(std::memory_order_acquire)) {
+      return true;
+    }
     CFErrorRef error = nullptr;
     bool loaded = CFBundleLoadExecutableAndReturnError(this->_bundle, &error);
     if (error) {
       os_log_error(ns_symbolloader_log(), "%{public}s", [[(NSError*)error localizedDescription] UTF8String]);
     }
 
+    if (loaded) {
+      _loaded.store(true, std::memory_order_release);
+    }
     return loaded;
   }
 
+  virtual bool isLoaded() override {
+    if (_loaded.load(std::memory_order_acquire)) {
+      return true;
+    }
+    // A miss makes dyld search the file system, and a binding can ask about
+    // every member of the framework.
+    uint64_t generation = loadedImagesGeneration();
+    if (_unloadedGeneration.load(std::memory_order_relaxed) == generation) {
+      return false;
+    }
+    // CFBundleIsExecutableLoaded misses a framework that was loaded as another
+    // one's dependency.
+    void* handle = dlopen(this->executablePath().UTF8String, RTLD_LAZY | RTLD_NOLOAD);
+    if (handle == nullptr) {
+      _unloadedGeneration.store(generation, std::memory_order_relaxed);
+      return false;
+    }
+    dlclose(handle);
+    _loaded.store(true, std::memory_order_release);
+    return true;
+  }
+
  private:
+  // Not CFBundleCopyExecutableURL, which needs the file: in the dyld shared
+  // cache there is none.
+  NSString* executablePath() const {
+    CFURLRef url = CFBundleCopyBundleURL(this->_bundle);
+    NSString* path = [(NSURL*)url path];
+    CFRelease(url);
+    return
+        [path stringByAppendingPathComponent:path.lastPathComponent.stringByDeletingPathExtension];
+  }
+
   CFBundleRef _bundle;
+  std::atomic<bool> _loaded{false};
+  // The loadedImagesGeneration() at which the framework was last not loaded.
+  std::atomic<uint64_t> _unloadedGeneration{UINT64_MAX};
 };
 
 class DlSymbolResolver : public SymbolResolver {
@@ -72,6 +129,8 @@ class DlSymbolResolver : public SymbolResolver {
   }
 
   virtual bool load() override { return !!this->_libraryHandle; }
+
+  virtual bool isLoaded() override { return !!this->_libraryHandle; }
 
  private:
   void* _libraryHandle;
@@ -216,4 +275,12 @@ bool SymbolLoader::ensureModule(const ModuleMeta* module) {
   return false;
 }
 
+bool SymbolLoader::isUnloadedSystemFramework(const ModuleMeta* module) {
+  // Resolving a library module, unlike a framework, loads it.
+  if (!module || !module->isFramework() || !module->isSystem()) {
+    return false;
+  }
+  SymbolResolver* resolver = this->resolveModule(module);
+  return resolver != nullptr && !resolver->isLoaded();
+}
 }

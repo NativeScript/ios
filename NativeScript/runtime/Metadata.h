@@ -960,6 +960,16 @@ struct MemberMeta : MetaHeader {
   }
 };
 
+// What the availability checks answer for a member the class does not respond
+// to while the system framework declaring it is not loaded.
+enum class UnloadedModules {
+  // Load the framework and ask the class again.
+  Load,
+  // Trust the SDK's declaration; MethodMeta::selector() loads the framework
+  // when the member is first used.
+  AssumeImplemented,
+};
+
 struct PropertyMeta;
 
 /// Either a record of its own or, where a property fully implies its accessor,
@@ -1005,29 +1015,24 @@ public:
         return this->flag(MetaFlags::MethodOwnsReturnedCocoaObject);
     }
 
+    // Every message sent to, or implementation installed for, this method goes
+    // through here, so its first use loads the framework that implements it:
+    // see UnloadedModules::AssumeImplemented.
     inline SEL selector() const {
-        static robin_hood::unordered_map<const MethodMeta*, SEL> methodMetaSelectorCache;
-        // this method takes a few ns to run and is almost never called by another thread
-        // this means that locking a mutex is almost always unecessary so we use a spinlock
-        // that will most likely never spin
-        static SpinMutex p;
-        SpinLock lock(p);
-        SEL ret = nullptr;
-        auto it = methodMetaSelectorCache.find(this);
-        if(it != methodMetaSelectorCache.end()) {
-            return it->second;
+      {
+        SelectorCache& cache = selectorCache();
+        SpinLock lock(cache.mutex);
+        auto it = cache.selectors.find(this);
+        if (it != cache.selectors.end()) {
+          return it->second;
         }
-        ret = this->isImpliedSetter() ? this->registerImpliedSetter()
-                                      : sel_registerName(MetaHeader::name());
-        // save to cache
-        methodMetaSelectorCache.emplace(this, ret);
-        
-        return ret;
+      }
+      return this->resolveSelector();
     }
 
     // just a more convenient way to get the selector of method
     inline const char* selectorAsString() const {
-      return this->isImpliedSetter() ? sel_getName(this->selector())
+      return this->isImpliedSetter() ? sel_getName(this->registerSelector())
                                      : MetaHeader::name();
     }
 
@@ -1069,22 +1074,50 @@ public:
     }
 
     /// `owner` is the class or protocol that lists this method.
-    bool isImplementedInClass(Class klass, bool isStatic,
-                              const BaseClassMeta& owner) const;
-    inline bool isAvailableInClass(Class klass, bool isStatic,
-                                   const BaseClassMeta& owner) const {
+    bool isImplementedInClass(
+        Class klass, bool isStatic, const BaseClassMeta& owner,
+        UnloadedModules unloaded = UnloadedModules::Load) const;
+    inline bool isAvailableInClass(
+        Class klass, bool isStatic, const BaseClassMeta& owner,
+        UnloadedModules unloaded = UnloadedModules::Load) const {
       return this->isAvailable() &&
-             this->isImplementedInClass(klass, isStatic, owner);
+             this->isImplementedInClass(klass, isStatic, owner, unloaded);
     }
-    inline bool isAvailableInClasses(KnownUnknownClassPair klasses,
-                                     bool isStatic,
-                                     const BaseClassMeta& owner) const {
-      return this->isAvailableInClass(klasses.known, isStatic, owner) ||
+    inline bool isAvailableInClasses(
+        KnownUnknownClassPair klasses, bool isStatic,
+        const BaseClassMeta& owner,
+        UnloadedModules unloaded = UnloadedModules::Load) const {
+      return this->isAvailableInClass(klasses.known, isStatic, owner,
+                                      unloaded) ||
              (klasses.unknown != nullptr &&
-              this->isAvailableInClass(klasses.unknown, isStatic, owner));
+              this->isAvailableInClass(klasses.unknown, isStatic, owner,
+                                       unloaded));
     }
 
    private:
+    struct SelectorCache {
+      // Held for a few ns and almost never contended.
+      SpinMutex mutex;
+      robin_hood::unordered_map<const MethodMeta*, SEL> selectors;
+      // Frameworks to load before the method is used. Only a method that is
+      // not in `selectors` can have one.
+      robin_hood::unordered_map<const MethodMeta*, const ModuleMeta*>
+          unloadedModules;
+    };
+
+    static inline SelectorCache& selectorCache() {
+      static SelectorCache cache;
+      return cache;
+    }
+    SEL resolveSelector() const;
+    void loadBeforeUse(const ModuleMeta* module) const;
+
+    /// The selector alone: unlike selector(), does not load the framework.
+    inline SEL registerSelector() const {
+      return this->isImpliedSetter() ? this->registerImpliedSetter()
+                                     : sel_registerName(MetaHeader::name());
+    }
+
     inline bool isImpliedSetter() const {
       return this->flag(MetaFlags::MethodIsImpliedSetter);
     }
@@ -1144,28 +1177,32 @@ struct PropertyMeta : MemberMeta {
   }
 
   /// `owner` is the class or protocol that lists this property.
-  inline bool isImplementedInClass(Class klass, bool isStatic,
-                                   const BaseClassMeta& owner) const {
+  inline bool isImplementedInClass(
+      Class klass, bool isStatic, const BaseClassMeta& owner,
+      UnloadedModules unloaded = UnloadedModules::Load) const {
     bool getterAvailable =
         this->hasGetter() &&
-        this->getter()->isImplementedInClass(klass, isStatic, owner);
+        this->getter()->isImplementedInClass(klass, isStatic, owner, unloaded);
     bool setterAvailable =
         this->hasSetter() &&
-        this->setter()->isImplementedInClass(klass, isStatic, owner);
+        this->setter()->isImplementedInClass(klass, isStatic, owner, unloaded);
     return getterAvailable || setterAvailable;
   }
 
-  inline bool isAvailableInClass(Class klass, bool isStatic,
-                                 const BaseClassMeta& owner) const {
+  inline bool isAvailableInClass(
+      Class klass, bool isStatic, const BaseClassMeta& owner,
+      UnloadedModules unloaded = UnloadedModules::Load) const {
     return this->isAvailable() &&
-           this->isImplementedInClass(klass, isStatic, owner);
+           this->isImplementedInClass(klass, isStatic, owner, unloaded);
   }
 
-  inline bool isAvailableInClasses(KnownUnknownClassPair klasses, bool isStatic,
-                                   const BaseClassMeta& owner) const {
-    return this->isAvailableInClass(klasses.known, isStatic, owner) ||
+  inline bool isAvailableInClasses(
+      KnownUnknownClassPair klasses, bool isStatic, const BaseClassMeta& owner,
+      UnloadedModules unloaded = UnloadedModules::Load) const {
+    return this->isAvailableInClass(klasses.known, isStatic, owner, unloaded) ||
            (klasses.unknown != nullptr &&
-            this->isAvailableInClass(klasses.unknown, isStatic, owner));
+            this->isAvailableInClass(klasses.unknown, isStatic, owner,
+                                     unloaded));
   }
 
  private:
