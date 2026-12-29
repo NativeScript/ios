@@ -53,7 +53,7 @@ void binary::BinarySerializer::serializeBase(::Meta::Meta* meta, binary::Meta& b
 
     // module
     binaryMetaStruct._topLevelModule =
-        this->topLevelModuleRecord(meta->module->getTopLevelModule());
+        this->topLevelModuleIndex(meta->module->getTopLevelModule());
 
     // introduced in
     binaryMetaStruct._introduced = convertVersion(meta->introducedIn);
@@ -69,7 +69,7 @@ void binary::BinarySerializer::serializeBaseClass(::Meta::BaseClassMeta* meta, b
     std::sort(meta->instanceMethods.begin(), meta->instanceMethods.end(), compareMetasByJsName< ::Meta::MethodMeta>);
     for (::Meta::MethodMeta* methodMeta : meta->instanceMethods) {
         binary::MethodMeta binaryMeta;
-        this->serializeMethod(methodMeta, binaryMeta);
+        this->serializeMethod(methodMeta, meta, binaryMeta);
         offsets.push_back(binaryMeta.save(this->heapWriter));
     }
     binaryMetaStruct._instanceMethods = this->heapWriter.push_binaryArray(offsets);
@@ -79,7 +79,7 @@ void binary::BinarySerializer::serializeBaseClass(::Meta::BaseClassMeta* meta, b
     std::sort(meta->staticMethods.begin(), meta->staticMethods.end(), compareMetasByJsName< ::Meta::MethodMeta>);
     for (::Meta::MethodMeta* methodMeta : meta->staticMethods) {
         binary::MethodMeta binaryMeta;
-        this->serializeMethod(methodMeta, binaryMeta);
+        this->serializeMethod(methodMeta, meta, binaryMeta);
         offsets.push_back(binaryMeta.save(this->heapWriter));
     }
     binaryMetaStruct._staticMethods = this->heapWriter.push_binaryArray(offsets);
@@ -89,7 +89,7 @@ void binary::BinarySerializer::serializeBaseClass(::Meta::BaseClassMeta* meta, b
     std::sort(meta->instanceProperties.begin(), meta->instanceProperties.end(), compareMetasByJsName< ::Meta::PropertyMeta>);
     for (::Meta::PropertyMeta* propertyMeta : meta->instanceProperties) {
         binary::PropertyMeta binaryMeta;
-        this->serializeProperty(propertyMeta, binaryMeta);
+        this->serializeProperty(propertyMeta, meta, binaryMeta);
         offsets.push_back(binaryMeta.save(this->heapWriter));
     }
     binaryMetaStruct._instanceProperties = this->heapWriter.push_binaryArray(offsets);
@@ -99,7 +99,7 @@ void binary::BinarySerializer::serializeBaseClass(::Meta::BaseClassMeta* meta, b
     std::sort(meta->staticProperties.begin(), meta->staticProperties.end(), compareMetasByJsName< ::Meta::PropertyMeta>);
     for (::Meta::PropertyMeta* propertyMeta : meta->staticProperties) {
         binary::PropertyMeta binaryMeta;
-        this->serializeProperty(propertyMeta, binaryMeta);
+        this->serializeProperty(propertyMeta, meta, binaryMeta);
         offsets.push_back(binaryMeta.save(this->heapWriter));
     }
     binaryMetaStruct._staticProperties = this->heapWriter.push_binaryArray(offsets);
@@ -124,58 +124,63 @@ void binary::BinarySerializer::serializeBaseClass(::Meta::BaseClassMeta* meta, b
     binaryMetaStruct._initializersStartIndex = firstInitializerIndex;
 }
 
-void binary::BinarySerializer::serializeMember(::Meta::Meta* meta, binary::MemberMeta& binaryMetaStruct)
-{
-    this->serializeBase(meta, binaryMetaStruct);
-    // Clear only the type information in the lower 3 bits. The old mask also
-    // dropped bits 8 and up, which would silently discard any member flag
-    // stored there.
-    binaryMetaStruct._flags &= ~0b111;
+void binary::BinarySerializer::serializeMember(
+    ::Meta::Meta* meta, const ::Meta::BaseClassMeta* owner,
+    binary::MemberMeta& binaryMetaStruct) {
+  this->serializeBase(meta, binaryMetaStruct);
+  // Members have no declaration type. The bits above it hold member flags.
+  binaryMetaStruct._flags &= ~0b111;
 
-    if (meta->getFlags(::Meta::MetaFlags::MemberIsOptional))
-        binaryMetaStruct._flags |= BinaryFlags::MemberIsOptional;
+  if (meta->getFlags(::Meta::MetaFlags::MemberIsOptional))
+    binaryMetaStruct._flags |= BinaryFlags::MemberIsOptional;
 
+  if (meta->module->getTopLevelModule() != owner->module->getTopLevelModule()) {
+    binaryMetaStruct._flags |= BinaryFlags::MemberHasModule;
+  }
 }
 
-void binary::BinarySerializer::serializeMethod(::Meta::MethodMeta* meta, binary::MethodMeta& binaryMetaStruct)
-{
-    this->serializeMember(meta, binaryMetaStruct);
+void binary::BinarySerializer::serializeMethod(
+    ::Meta::MethodMeta* meta, const ::Meta::BaseClassMeta* owner,
+    binary::MethodMeta& binaryMetaStruct) {
+  this->serializeMember(meta, owner, binaryMetaStruct);
 
-    if (meta->getFlags(::Meta::MetaFlags::MethodIsVariadic))
-        binaryMetaStruct._flags |= BinaryFlags::MethodIsVariadic;
-    if (meta->getFlags(::Meta::MetaFlags::MethodIsNullTerminatedVariadic))
-        binaryMetaStruct._flags |= BinaryFlags::MethodIsNullTerminatedVariadic;
-    if (meta->getFlags(::Meta::MetaFlags::MethodOwnsReturnedCocoaObject))
-        binaryMetaStruct._flags |= BinaryFlags::MethodOwnsReturnedCocoaObject;
-    if (meta->getFlags(::Meta::MetaFlags::MethodHasErrorOutParameter))
-        binaryMetaStruct._flags |= BinaryFlags::MethodHasErrorOutParameter;
-    if (meta->getFlags(::Meta::MetaFlags::MethodIsInitializer))
-        binaryMetaStruct._flags |= BinaryFlags::MethodIsInitializer;
+  if (meta->getFlags(::Meta::MetaFlags::MethodIsVariadic))
+    binaryMetaStruct._flags |= BinaryFlags::MethodIsVariadic;
+  if (meta->getFlags(::Meta::MetaFlags::MethodIsNullTerminatedVariadic))
+    binaryMetaStruct._flags |= BinaryFlags::MethodIsNullTerminatedVariadic;
+  if (meta->getFlags(::Meta::MetaFlags::MethodOwnsReturnedCocoaObject))
+    binaryMetaStruct._flags |= BinaryFlags::MethodOwnsReturnedCocoaObject;
+  if (meta->getFlags(::Meta::MetaFlags::MethodHasErrorOutParameter))
+    binaryMetaStruct._flags |= BinaryFlags::MethodHasErrorOutParameter;
+  if (meta->getFlags(::Meta::MetaFlags::MethodIsInitializer))
+    binaryMetaStruct._flags |= BinaryFlags::MethodIsInitializer;
 
-    binaryMetaStruct._encoding = this->typeEncodingSerializer.visit(meta->signature);
-    if (!meta->constructorTokens.empty()) {
-      binaryMetaStruct._flags |= BinaryFlags::MethodHasConstructorTokens;
-      binaryMetaStruct._constructorTokens =
-          this->heapWriter.push_string(meta->constructorTokens);
-    }
+  binaryMetaStruct._encoding =
+      this->typeEncodingSerializer.visit(meta->signature);
+  if (!meta->constructorTokens.empty()) {
+    binaryMetaStruct._flags |= BinaryFlags::MethodHasConstructorTokens;
+    binaryMetaStruct._constructorTokens =
+        this->heapWriter.push_string(meta->constructorTokens);
+  }
 }
 
-void binary::BinarySerializer::serializeProperty(::Meta::PropertyMeta* meta, binary::PropertyMeta& binaryMetaStruct)
-{
-    this->serializeMember(meta, binaryMetaStruct);
+void binary::BinarySerializer::serializeProperty(
+    ::Meta::PropertyMeta* meta, const ::Meta::BaseClassMeta* owner,
+    binary::PropertyMeta& binaryMetaStruct) {
+  this->serializeMember(meta, owner, binaryMetaStruct);
 
-    if (meta->getter) {
-        binaryMetaStruct._flags |= BinaryFlags::PropertyHasGetter;
-        binary::MethodMeta binaryMeta;
-        this->serializeMethod(meta->getter, binaryMeta);
-        binaryMetaStruct._getter = binaryMeta.save(this->heapWriter);
-    }
-    if (meta->setter) {
-        binaryMetaStruct._flags |= BinaryFlags::PropertyHasSetter;
-        binary::MethodMeta binaryMeta;
-        this->serializeMethod(meta->setter, binaryMeta);
-        binaryMetaStruct._setter = binaryMeta.save(this->heapWriter);
-    }
+  if (meta->getter) {
+    binaryMetaStruct._flags |= BinaryFlags::PropertyHasGetter;
+    binary::MethodMeta binaryMeta;
+    this->serializeMethod(meta->getter, owner, binaryMeta);
+    binaryMetaStruct._getter = binaryMeta.save(this->heapWriter);
+  }
+  if (meta->setter) {
+    binaryMetaStruct._flags |= BinaryFlags::PropertyHasSetter;
+    binary::MethodMeta binaryMeta;
+    this->serializeMethod(meta->setter, owner, binaryMeta);
+    binaryMetaStruct._setter = binaryMeta.save(this->heapWriter);
+  }
 }
 
 void binary::BinarySerializer::serializeRecord(::Meta::RecordMeta* meta, binary::RecordMeta& binaryMetaStruct)
@@ -208,23 +213,21 @@ void binary::BinarySerializer::serializeContainer(std::vector<std::pair<clang::M
 void binary::BinarySerializer::serializeModules(
     const std::vector<clang::Module*>& topLevelModules) {
   for (clang::Module* module : topLevelModules) {
-    this->topLevelModuleRecord(module);
+    this->topLevelModuleIndex(module);
   }
 }
 
-binary::MetaFileOffset binary::BinarySerializer::topLevelModuleRecord(
+uint16_t binary::BinarySerializer::topLevelModuleIndex(
     clang::Module* topLevelModule) {
   std::string topLevelModuleName = topLevelModule->getFullModuleName();
-  MetaFileOffset moduleOffset =
-      this->file->getFromTopLevelModulesTable(topLevelModuleName);
-  if (moduleOffset != 0) {
-    return moduleOffset;
+  uint16_t index = 0;
+  if (this->file->tryGetTopLevelModuleIndex(topLevelModuleName, index)) {
+    return index;
   }
   binary::ModuleMeta moduleMeta{};
   serializeModule(topLevelModule, moduleMeta);
-  moduleOffset = moduleMeta.save(this->heapWriter);
-  this->file->registerInTopLevelModulesTable(topLevelModuleName, moduleOffset);
-  return moduleOffset;
+  return this->file->registerInTopLevelModulesTable(
+      topLevelModuleName, moduleMeta.save(this->heapWriter));
 }
 
 static llvm::ErrorOr<llvm::SmallString<128>> getFrameworkLib(clang::Module* framework, const std::string& library) {

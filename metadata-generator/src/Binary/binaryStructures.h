@@ -91,6 +91,9 @@ enum BinaryFlags : uint16_t {
   // JsCode
   // Marks _jsCode as a binary name/value table rather than a JS source string.
   JsCodeIsEnumTable = 1 << 10,
+  // Member
+  // The member belongs to another module than its class, and carries its index.
+  MemberHasModule = 1 << 11,
   // Property
   PropertyHasGetter = 1 << 2,
   PropertyHasSetter = 1 << 3
@@ -104,12 +107,16 @@ public:
     {
     }
 
-    MetaFileOffset _names = 0;
-    MetaFileOffset _topLevelModule = 0;
     uint16_t _flags = 0;
     uint8_t _introduced = 0;
+    MetaFileOffset _names = 0;
+    // Index in the module table
+    uint16_t _topLevelModule = 0;
 
     virtual MetaFileOffset save(BinaryWriter& writer);
+
+   protected:
+    MetaFileOffset saveHeader(BinaryWriter& writer);
 };
 
 struct RecordMeta : Meta {
@@ -183,6 +190,8 @@ public:
         : Meta(BinaryMetaType::Undefined)
     {
     }
+
+    virtual MetaFileOffset save(BinaryWriter& writer) override;
 };
 
 struct MethodMeta : MemberMeta {

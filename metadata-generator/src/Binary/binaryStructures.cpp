@@ -1,13 +1,26 @@
 #include "binaryStructures.h"
 #include "metaFile.h"
 
+binary::MetaFileOffset binary::Meta::saveHeader(BinaryWriter& writer) {
+  binary::MetaFileOffset offset = writer.push_short(this->_flags);
+  writer.push_byte(this->_introduced);
+  writer.push_pointer(this->_names);
+  return offset;
+}
+
 binary::MetaFileOffset binary::Meta::save(BinaryWriter& writer)
 {
-    binary::MetaFileOffset offset = writer.push_pointer(this->_names);
-    writer.push_pointer(this->_topLevelModule);
-    writer.push_short(this->_flags);
-    writer.push_byte(this->_introduced);
-    return offset;
+  binary::MetaFileOffset offset = this->saveHeader(writer);
+  writer.push_short(this->_topLevelModule);
+  return offset;
+}
+
+binary::MetaFileOffset binary::MemberMeta::save(BinaryWriter& writer) {
+  binary::MetaFileOffset offset = this->saveHeader(writer);
+  if (this->_flags & BinaryFlags::MemberHasModule) {
+    writer.push_short(this->_topLevelModule);
+  }
+  return offset;
 }
 
 binary::MetaFileOffset binary::JsCodeMeta::save(BinaryWriter& writer)
@@ -54,10 +67,10 @@ binary::MetaFileOffset binary::MethodMeta::save(BinaryWriter& writer)
 
 binary::MetaFileOffset binary::PropertyMeta::save(binary::BinaryWriter& writer)
 {
-    binary::MetaFileOffset offset = Meta::save(writer);
-    if (this->_getter) {
-        writer.push_pointer(this->_getter);
-    }
+  binary::MetaFileOffset offset = MemberMeta::save(writer);
+  if (this->_getter) {
+    writer.push_pointer(this->_getter);
+  }
     if (this->_setter) {
         writer.push_pointer(this->_setter);
     }

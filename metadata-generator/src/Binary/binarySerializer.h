@@ -20,11 +20,16 @@ private:
 
     void serializeBaseClass(::Meta::BaseClassMeta* Meta, binary::BaseClassMeta& binaryMetaStruct);
 
-    void serializeMember(::Meta::Meta* meta, binary::MemberMeta& binaryMetaStruct);
+    void serializeMember(::Meta::Meta* meta, const ::Meta::BaseClassMeta* owner,
+                         binary::MemberMeta& binaryMetaStruct);
 
-    void serializeMethod(::Meta::MethodMeta* Meta, binary::MethodMeta& binaryMetaStruct);
+    void serializeMethod(::Meta::MethodMeta* Meta,
+                         const ::Meta::BaseClassMeta* owner,
+                         binary::MethodMeta& binaryMetaStruct);
 
-    void serializeProperty(::Meta::PropertyMeta* Meta, binary::PropertyMeta& binaryMetaStruct);
+    void serializeProperty(::Meta::PropertyMeta* Meta,
+                           const ::Meta::BaseClassMeta* owner,
+                           binary::PropertyMeta& binaryMetaStruct);
 
     void serializeRecord(::Meta::RecordMeta* Meta, binary::RecordMeta& binaryMetaStruct);
 
@@ -32,7 +37,7 @@ private:
 
     void serializeLibrary(clang::Module::LinkLibrary* library, binary::LibraryMeta& binaryLib);
 
-    MetaFileOffset topLevelModuleRecord(clang::Module* topLevelModule);
+    uint16_t topLevelModuleIndex(clang::Module* topLevelModule);
 
    public:
     BinarySerializer(MetaFile* file)

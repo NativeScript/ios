@@ -214,8 +214,8 @@ class MetadataBuilder {
     CacheItem(const T* meta, const std::string className,
               void* userData = nullptr)
         : meta_(meta), className_(className), userData_(userData) {
-      static_assert(std::is_base_of<Meta, T>::value,
-                    "Derived not derived from Meta");
+      static_assert(std::is_base_of<MetaHeader, T>::value,
+                    "Derived not derived from MetaHeader");
     }
     const T* meta_;
     const std::string className_;

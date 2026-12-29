@@ -1126,13 +1126,13 @@ void CollectInstanceMemberNames(const BaseClassMeta* meta, Class klass, bool own
   if (ownMembers) {
     for (auto it = meta->instanceMethods->begin(); it != meta->instanceMethods->end(); it++) {
       const MethodMeta* methodMeta = (*it).valuePtr();
-      if (methodMeta->isAvailableInClasses(pair, false)) {
+      if (methodMeta->isAvailableInClasses(pair, false, *meta)) {
         names.emplace(methodMeta->name(), 0);
       }
     }
     for (auto it = meta->instanceProps->begin(); it != meta->instanceProps->end(); it++) {
       const PropertyMeta* propMeta = (*it).valuePtr();
-      if (!propMeta->isAvailableInClasses(pair, false)) {
+      if (!propMeta->isAvailableInClasses(pair, false, *meta)) {
         continue;
       }
       uint8_t accessors = (propMeta->hasGetter() ? 1 : 0) + (propMeta->hasSetter() ? 1 : 0);
@@ -1298,7 +1298,7 @@ void MetadataBuilder::RegisterInstanceMethods(
 
   for (auto it = meta->instanceMethods->begin(); it != meta->instanceMethods->end(); it++) {
     const MethodMeta* methodMeta = (*it).valuePtr();
-    if (!methodMeta->isAvailableInClasses(pair, false)) {
+    if (!methodMeta->isAvailableInClasses(pair, false, *meta)) {
       continue;
     }
 
@@ -1328,7 +1328,7 @@ void MetadataBuilder::RegisterInstanceProperties(
 
   for (auto it = meta->instanceProps->begin(); it != meta->instanceProps->end(); it++) {
     const PropertyMeta* propMeta = (*it).valuePtr();
-    if (!propMeta->isAvailableInClasses(pair, false)) {
+    if (!propMeta->isAvailableInClasses(pair, false, *meta)) {
       continue;
     }
 
@@ -1411,7 +1411,7 @@ void MetadataBuilder::RegisterStaticMethods(
   Isolate* isolate = v8::Isolate::GetCurrent();
   for (auto it = meta->staticMethods->begin(); it != meta->staticMethods->end(); it++) {
     const MethodMeta* methodMeta = (*it).valuePtr();
-    if (!methodMeta->isAvailableInClasses(pair, true)) {
+    if (!methodMeta->isAvailableInClasses(pair, true, *meta)) {
       continue;
     }
 
@@ -1450,7 +1450,7 @@ void MetadataBuilder::RegisterStaticProperties(
 
   for (auto it = meta->staticProps->begin(); it != meta->staticProps->end(); it++) {
     const PropertyMeta* propMeta = (*it).valuePtr();
-    if (!propMeta->isAvailableInClasses(pair, true)) {
+    if (!propMeta->isAvailableInClasses(pair, true, *meta)) {
       continue;
     }
 
