@@ -337,3 +337,50 @@ static TNSLinkedNode sharedLinkedNodes[2] = {{1, &sharedLinkedNodes[1]}, {2, NUL
 }
 
 @end
+
+@implementation TNSMemberNames
+- (NSString*)fooBar {
+  return @"fooBar";
+}
+- (NSString*)fooBar:(int)value {
+  return [NSString stringWithFormat:@"fooBar:%d", value];
+}
+- (NSString*)foo:(int)value bar:(int)other {
+  return [NSString stringWithFormat:@"foo:%d bar:%d", value, other];
+}
+- (NSString*)foo:(int)value Bar:(int)other {
+  return [NSString stringWithFormat:@"foo:%d Bar:%d", value, other];
+}
+@end
+
+static int sharedAccessorForm = 0;
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wproperty-attribute-mismatch"
+@implementation TNSAccessorForms
++ (int)shared {
+  return sharedAccessorForm;
+}
++ (void)setShared:(int)value {
+  sharedAccessorForm = value;
+}
+- (int)readonlyValue {
+  return 42;
+}
+- (void)setLooseSetter:(id)value {
+  _looseSetter = [[value description] copy];
+}
+@end
+#pragma clang diagnostic pop
+
+@implementation NSDateComponents (TNSOtherModule)
+- (int)tnsCategoryProperty {
+  return 7;
+}
+- (int)tnsCategoryMethod:(int)value {
+  return value + 1;
+}
++ (int)tnsCategoryStaticMethod {
+  return 9;
+}
+@end
