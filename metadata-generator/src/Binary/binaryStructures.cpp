@@ -30,6 +30,16 @@ binary::MetaFileOffset binary::JsCodeMeta::save(BinaryWriter& writer)
     return offset;
 }
 
+binary::MetaFileOffset binary::EnumMeta::save(BinaryWriter& writer) {
+  binary::MetaFileOffset offset = Meta::save(writer);
+  writer.push_varint(this->_fields.size());
+  for (const std::pair<MetaFileOffset, int64_t>& field : this->_fields) {
+    writer.push_pointer(field.first);
+    writer.push_signedVarint(field.second);
+  }
+  return offset;
+}
+
 binary::MetaFileOffset binary::RecordMeta::save(BinaryWriter& writer)
 {
     binary::MetaFileOffset offset = Meta::save(writer);

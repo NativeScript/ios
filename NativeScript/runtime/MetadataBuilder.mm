@@ -595,18 +595,16 @@ Local<Value> MetadataBuilder::ResolveMetaValue(Local<Context> context, const Met
       // gets the reverse entry. Members are defined, not Set, so the object
       // stays in fast mode and Object.prototype setters never run.
       Local<Object> enumObject = Object::New(isolate);
-      const Array<EnumField>* fields = jsCodeMeta->enumFields();
-      for (int i = 0; i < fields->count; i++) {
-        const EnumField& field = (*fields)[i];
-        Local<v8::String> name = tns::ToV8String(isolate, field.name.valuePtr());
-        Local<Value> value = Number::New(isolate, static_cast<double>(field.value));
+      jsCodeMeta->forEachEnumField([&](const char* fieldName, int64_t fieldValue) {
+        Local<v8::String> name = tns::ToV8String(isolate, fieldName);
+        Local<Value> value = Number::New(isolate, static_cast<double>(fieldValue));
         Local<v8::String> valueKey;
         if (!value->ToString(context).ToLocal(&valueKey) ||
             !enumObject->CreateDataProperty(context, name, value).FromMaybe(false) ||
             !enumObject->CreateDataProperty(context, valueKey, name).FromMaybe(false)) {
           tns::Assert(false, isolate);
         }
-      }
+      });
       if (!enumObject->SetIntegrityLevel(context, IntegrityLevel::kFrozen).FromMaybe(false)) {
         tns::Assert(false, isolate);
       }

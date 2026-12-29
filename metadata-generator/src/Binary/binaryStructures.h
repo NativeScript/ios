@@ -89,7 +89,7 @@ enum BinaryFlags : uint16_t {
   MethodHasErrorOutParameter = 1 << 5,
   MethodHasConstructorTokens = 1 << 9,
   // JsCode
-  // Marks _jsCode as a binary name/value table rather than a JS source string.
+  // The record holds the members of an enum instead of a JS source string.
   JsCodeIsEnumTable = 1 << 10,
   // Member
   // The member belongs to another module than its class, and carries its index.
@@ -174,6 +174,18 @@ public:
     MetaFileOffset _jsCode = 0;
 
     virtual MetaFileOffset save(BinaryWriter& writer) override;
+};
+
+struct EnumMeta : Meta {
+ public:
+  EnumMeta() : Meta(BinaryMetaType::JsCode) {
+    this->_flags |= BinaryFlags::JsCodeIsEnumTable;
+  }
+
+  // Names and values
+  std::vector<std::pair<MetaFileOffset, int64_t>> _fields;
+
+  virtual MetaFileOffset save(BinaryWriter& writer) override;
 };
 
 struct VarMeta : Meta {

@@ -836,30 +836,65 @@ public:
     }
 };
 
-struct EnumField {
-  String name;
-  int64_t value;
+/// Reads LEB128 numbers: seven bits per byte, lowest first, until a byte whose
+/// top bit is clear.
+class VarintReader {
+ public:
+  explicit VarintReader(const void* position)
+      : position_(static_cast<const uint8_t*>(position)) {}
+
+  uint64_t readUnsigned() {
+    uint64_t value = 0;
+    int shift = 0;
+    uint8_t byte;
+    do {
+      byte = *this->position_++;
+      value |= (uint64_t)(byte & 0x7f) << shift;
+      shift += 7;
+    } while (byte & 0x80);
+    return value;
+  }
+
+  /// Zigzag-encoded: 0, -1, 1, -2… are stored as 0, 1, 2, 3…
+  int64_t readSigned() {
+    uint64_t value = this->readUnsigned();
+    return (int64_t)((value >> 1) ^ (~(value & 1) + 1));
+  }
+
+  template <typename T>
+  const T* read() {
+    const T* value = reinterpret_cast<const T*>(this->position_);
+    this->position_ += sizeof(T);
+    return value;
+  }
+
+ private:
+  const uint8_t* position_;
 };
 
+/// Followed by the members of an enum, or by a pointer to JS source.
 struct JsCodeMeta : Meta {
+ public:
+  /// The two are mutually exclusive, so check this before reading either.
+  inline bool isEnumTable() const {
+    return this->flag(MetaFlags::JsCodeIsEnumTable);
+  }
 
-private:
-    String _jsCode;
+  inline const char* jsCode() const {
+    return reinterpret_cast<const String*>(this + 1)->valuePtr();
+  }
 
-public:
- /// Enums carry a name/value table here instead of JS source; the two are
- /// mutually exclusive, so check this before reading either.
- inline bool isEnumTable() const {
-   return this->flag(MetaFlags::JsCodeIsEnumTable);
- }
-
-    inline const char* jsCode() const {
-        return _jsCode.valuePtr();
+  /// Calls `body` with the name and the value of each member, in the order the
+  /// enum object defines them.
+  template <typename Body>
+  void forEachEnumField(const Body& body) const {
+    VarintReader reader(this + 1);
+    uint64_t count = reader.readUnsigned();
+    for (uint64_t i = 0; i < count; i++) {
+      const char* name = reader.read<String>()->valuePtr();
+      body(name, reader.readSigned());
     }
-
-    inline const Array<EnumField>* enumFields() const {
-      return reinterpret_cast<const Array<EnumField>*>(_jsCode.valuePtr());
-    }
+  }
 };
 
 struct VarMeta : Meta {

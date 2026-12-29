@@ -71,8 +71,18 @@ binary::MetaFileOffset binary::BinaryWriter::push_int(int32_t value)
     return this->push_number(value, 4);
 }
 
-binary::MetaFileOffset binary::BinaryWriter::push_long(int64_t value) {
-  return this->push_number(value, 8);
+binary::MetaFileOffset binary::BinaryWriter::push_varint(uint64_t value) {
+  binary::MetaFileOffset offset = this->currentPosition();
+  while (value > 0x7f) {
+    this->push_byte((uint8_t)(value & 0x7f) | 0x80);
+    value >>= 7;
+  }
+  this->push_byte((uint8_t)value);
+  return offset;
+}
+
+binary::MetaFileOffset binary::BinaryWriter::push_signedVarint(int64_t value) {
+  return this->push_varint(((uint64_t)value << 1) ^ (uint64_t)(value >> 63));
 }
 
 binary::MetaFileOffset binary::BinaryWriter::push_short(int16_t value)

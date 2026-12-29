@@ -80,10 +80,18 @@ public:
  MetaFileOffset push_int(int32_t value);
 
  /*
-  * \brief Writes an 8 byte integer.
+  * \brief Writes an unsigned number in as many bytes as it needs: seven bits
+  * each, lowest first, all but the last with the top bit set (LEB128).
   * \param value
   */
- MetaFileOffset push_long(int64_t value);
+ MetaFileOffset push_varint(uint64_t value);
+
+ /*
+  * \brief Writes a signed number the same way, zigzag-encoded so that small
+  * negative ones stay short.
+  * \param value
+  */
+ MetaFileOffset push_signedVarint(int64_t value);
 
  /*
   * \brief Writes a 2 byte short.
