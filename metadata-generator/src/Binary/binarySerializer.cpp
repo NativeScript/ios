@@ -28,20 +28,15 @@ void binary::BinarySerializer::serializeBase(::Meta::Meta* meta, binary::Meta& b
     bool hasName = meta->name != meta->jsName;
     bool hasDemangledName = !meta->demangledName.empty();
     if (hasName || hasDemangledName) {
-        MetaFileOffset offsets[3] = { 0 };
-        int nOffsets = 0;
-        if (hasName) {
-            offsets[nOffsets++] = this->heapWriter.push_string(meta->jsName);
-        }
-        offsets[nOffsets++] = this->heapWriter.push_string(meta->name);
-        if (hasDemangledName) {
-            offsets[nOffsets++] = this->heapWriter.push_string(meta->demangledName);
-        }
-        binaryMetaStruct._names = this->heapWriter.currentPosition();
-
-        for (int i = 0; i < nOffsets; i++) {
-            this->heapWriter.push_pointer(offsets[i]);
-        }
+      std::vector<MetaFileOffset> names;
+      if (hasName) {
+        names.push_back(this->heapWriter.push_string(meta->jsName));
+      }
+      names.push_back(this->heapWriter.push_string(meta->name));
+      if (hasDemangledName) {
+        names.push_back(this->heapWriter.push_string(meta->demangledName));
+      }
+      binaryMetaStruct._names = this->heapWriter.push_nameList(names);
     }
     else {
         binaryMetaStruct._names = this->heapWriter.push_string(meta->jsName);

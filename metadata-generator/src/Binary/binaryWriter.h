@@ -16,7 +16,8 @@ namespace binary {
 class BinaryWriter : public BinaryOperation {
 private:
  std::shared_ptr<BinaryStringTable> strings;
- MetaFileOffset emptyArrayOffset = 0;
+ std::map<std::vector<MetaFileOffset>, MetaFileOffset> uniqueArrays;
+ std::map<std::vector<MetaFileOffset>, MetaFileOffset> uniqueNameLists;
 
  MetaFileOffset push_number(long number, int bytesCount);
 
@@ -59,12 +60,18 @@ public:
   * \brief Writes a binary array
   * A binary array is a collection of offsets
   * \param binaryArray
-  * \param shouldIntern Whether an empty array may reuse a previously
-  *        written one. Only safe where the array is reached by offset;
-  *        pass \c false when writing a table that is located positionally.
+  * \param shouldIntern Whether the array may reuse an identical one written
+  *        before. Only safe where the array is reached by offset; pass
+  *        \c false when writing a table that is located positionally.
   */
- MetaFileOffset push_binaryArray(std::vector<MetaFileOffset>& binaryArray,
+ MetaFileOffset push_binaryArray(const std::vector<MetaFileOffset>& binaryArray,
                                  bool shouldIntern = true);
+
+ /*
+  * \brief Writes the names of a declaration, without a count: its flags tell
+  * how many there are. Identical lists are written once.
+  */
+ MetaFileOffset push_nameList(const std::vector<MetaFileOffset>& names);
 
  /*
   * \brief Writes a 4 byte integer.

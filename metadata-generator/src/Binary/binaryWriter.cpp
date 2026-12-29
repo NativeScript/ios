@@ -34,25 +34,36 @@ binary::MetaFileOffset binary::BinaryWriter::push_arrayCount(MetaArrayCount coun
 }
 
 binary::MetaFileOffset binary::BinaryWriter::push_binaryArray(
-    std::vector<binary::MetaFileOffset>& binaryArray, bool shouldIntern) {
-  // Empty arrays carry no payload, so every one of them can share a single
-  // count-of-zero in the heap. Offset 0 is the null sentinel and the heap
-  // reserves a marker byte there, so a real array never lands on it.
-  if (shouldIntern && binaryArray.empty() && this->emptyArrayOffset != 0) {
-    return this->emptyArrayOffset;
+    const std::vector<binary::MetaFileOffset>& binaryArray, bool shouldIntern) {
+  if (shouldIntern) {
+    auto it = this->uniqueArrays.find(binaryArray);
+    if (it != this->uniqueArrays.end()) {
+      return it->second;
+    }
   }
 
-    binary::MetaFileOffset offset = this->_stream->position();
-    this->push_arrayCount((binary::MetaArrayCount)binaryArray.size());
-    for (binary::MetaFileOffset element : binaryArray) {
-        this->push_pointer(element);
-    }
+  binary::MetaFileOffset offset =
+      this->push_arrayCount((binary::MetaArrayCount)binaryArray.size());
+  for (binary::MetaFileOffset element : binaryArray) {
+    this->push_pointer(element);
+  }
 
-    if (shouldIntern && binaryArray.empty()) {
-      this->emptyArrayOffset = offset;
-    }
+  if (shouldIntern) {
+    this->uniqueArrays.emplace(binaryArray, offset);
+  }
+  return offset;
+}
 
-    return offset;
+binary::MetaFileOffset binary::BinaryWriter::push_nameList(
+    const std::vector<binary::MetaFileOffset>& names) {
+  auto [it, inserted] =
+      this->uniqueNameLists.try_emplace(names, this->currentPosition());
+  if (inserted) {
+    for (binary::MetaFileOffset name : names) {
+      this->push_pointer(name);
+    }
+  }
+  return it->second;
 }
 
 binary::MetaFileOffset binary::BinaryWriter::push_int(int32_t value)
