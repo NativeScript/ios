@@ -219,29 +219,31 @@ struct Array {
         return sizeof(Array<T>) + sizeof(T) * count;
     }
 
-    int binarySearch(std::function<int(const T&)> comparer) const {
-        int left = 0, right = count - 1, mid;
-        while (left <= right) {
-            mid = (right + left) / 2;
-            const T& current = (*this)[mid];
-            int comparisonResult = comparer(current);
-            if (comparisonResult < 0) {
-                left = mid + 1;
-            } else if (comparisonResult > 0) {
-                right = mid - 1;
-            } else {
-                return mid;
-            }
+    template <typename Comparer>
+    int binarySearch(const Comparer& comparer) const {
+      int left = 0, right = count - 1, mid;
+      while (left <= right) {
+        mid = (right + left) / 2;
+        const T& current = (*this)[mid];
+        int comparisonResult = comparer(current);
+        if (comparisonResult < 0) {
+          left = mid + 1;
+        } else if (comparisonResult > 0) {
+          right = mid - 1;
+        } else {
+          return mid;
         }
-        return -(left + 1);
+      }
+      return -(left + 1);
     }
 
-    int binarySearchLeftmost(std::function<int(const T&)> comparer) const {
-        int mid = binarySearch(comparer);
-        while (mid > 0 && comparer((*this)[mid - 1]) == 0) {
-            mid -= 1;
-        }
-        return mid;
+    template <typename Comparer>
+    int binarySearchLeftmost(const Comparer& comparer) const {
+      int mid = binarySearch(comparer);
+      while (mid > 0 && comparer((*this)[mid - 1]) == 0) {
+        mid -= 1;
+      }
+      return mid;
     }
 };
 
@@ -349,15 +351,25 @@ struct MetaFile {
 private:
     GlobalTable<GlobalTableType::ByJsName> _globalTableJs;
 
-public:
-    static MetaFile* instance();
+    // Set once by setInstance. Locating a table means walking every preceding
+    // one, which is too much work to repeat per pointer.
+    static inline MetaFile* _instance = nullptr;
+    static inline const ClassNameTable* _classNames = nullptr;
+    static inline const void* _heap = nullptr;
 
-    static MetaFile* setInstance(void* metadataPtr);
+   public:
+    static MetaFile* instance() { return _instance; }
 
-    /// Resolved once by setInstance. Locating the table means walking every
-    /// preceding table, which is too much work to repeat per marshalled
-    /// argument.
-    static const ClassNameTable* classNames();
+    static MetaFile* setInstance(void* metadataPtr) {
+      _instance = reinterpret_cast<MetaFile*>(metadataPtr);
+      _classNames = _instance->classNamesTable();
+      _heap = offset(_classNames, _classNames->sizeInBytes());
+      return _instance;
+    }
+
+    static const ClassNameTable* classNames() { return _classNames; }
+
+    static const void* heap() { return _heap; }
 
     const GlobalTable<GlobalTableType::ByJsName>* globalTableJs() const {
         return &this->_globalTableJs;
@@ -382,11 +394,6 @@ public:
       const ModuleTable* mt = this->topLevelModulesTable();
       return reinterpret_cast<const ClassNameTable*>(
           offset(mt, mt->sizeInBytes()));
-    }
-
-    const void* heap() const {
-      const ClassNameTable* ct = this->classNamesTable();
-      return offset(ct, ct->sizeInBytes());
     }
 };
 
@@ -414,7 +421,9 @@ struct PtrTo {
         return reinterpret_cast<PtrTo<V>>(this);
     }
     inline const T* valuePtr() const {
-        return isNull() ? nullptr : reinterpret_cast<const T*>(tns::offset(MetaFile::instance()->heap(), this->offset));
+      return isNull() ? nullptr
+                      : reinterpret_cast<const T*>(
+                            tns::offset(MetaFile::heap(), this->offset));
     }
     inline const T& value() const {
         return *valuePtr();
