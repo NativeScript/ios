@@ -65,16 +65,28 @@ binary::MetaFileOffset binary::MethodMeta::save(BinaryWriter& writer)
     return offset;
 }
 
-binary::MetaFileOffset binary::PropertyMeta::save(binary::BinaryWriter& writer)
-{
+binary::MetaFileOffset binary::PropertyMeta::save(
+    binary::BinaryWriter& writer) {
+  if (this->_flags & BinaryFlags::PropertySetterIsImplied) {
+    // Read as a method record that ends after the version, right in front of
+    // the property.
+    writer.push_short(
+        BinaryFlags::MethodIsImpliedSetter |
+        (this->_flags & (BinaryFlags::MemberIsOptional |
+                         BinaryFlags::IsIosAppExtensionAvailable)));
+    writer.push_byte(this->_introduced);
+  }
   binary::MetaFileOffset offset = MemberMeta::save(writer);
+  if (this->_encoding) {
+    writer.push_pointer(this->_encoding);
+  }
   if (this->_getter) {
     writer.push_pointer(this->_getter);
   }
-    if (this->_setter) {
-        writer.push_pointer(this->_setter);
-    }
-    return offset;
+  if (this->_setter) {
+    writer.push_pointer(this->_setter);
+  }
+  return offset;
 }
 
 binary::MetaFileOffset binary::BaseClassMeta::save(BinaryWriter& writer)

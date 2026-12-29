@@ -31,6 +31,15 @@ private:
                          const ::Meta::BaseClassMeta* owner,
                          binary::MethodMeta& binaryMetaStruct);
 
+    // Whether \c accessor differs from the property in nothing but its selector
+    // and signature.
+    static bool hasAttributesOf(const ::Meta::PropertyMeta& property,
+                                const ::Meta::MethodMeta& accessor);
+
+    bool impliesGetter(::Meta::PropertyMeta& property);
+
+    bool impliesSetter(::Meta::PropertyMeta& property);
+
     void serializeProperty(::Meta::PropertyMeta* Meta,
                            const ::Meta::BaseClassMeta* owner,
                            binary::PropertyMeta& binaryMetaStruct);

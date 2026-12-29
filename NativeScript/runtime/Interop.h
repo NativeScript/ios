@@ -86,10 +86,10 @@ struct ObjCMethodCall : public MethodCall {
                  bool receiverAllocatedForCall = false)
       : MethodCall(context, false,
                    callSuper ? (void*)objc_msgSendSuper : (void*)objc_msgSend,
-                   meta->encodings()->first(), args, target, clazz,
+                   meta->encodings().first(), args, target, clazz,
                    meta->selector(), callSuper, meta->type(),
                    meta->hasErrorOutParameter() &&
-                       args.Length() < meta->encodings()->count - 1,
+                       args.Length() < meta->encodings().count - 1,
                    meta->ownsReturnedCocoaObject(), false,
                    meta->isInitializer()) {
     receiverAllocatedForCall_ = receiverAllocatedForCall;

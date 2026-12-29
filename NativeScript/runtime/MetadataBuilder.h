@@ -186,10 +186,9 @@ class MetadataBuilder {
       const BaseClassMeta* meta, const std::string className,
       KnownUnknownClassPair pair,
       robin_hood::unordered_map<std::string, uint8_t>& names);
-  static void DefineFunctionLengthProperty(
-      v8::Local<v8::Context> context,
-      const TypeEncodingsList<ArrayCount>* encodings,
-      v8::Local<v8::Function> func);
+  static void DefineFunctionLengthProperty(v8::Local<v8::Context> context,
+                                           const SignatureEncodings& encodings,
+                                           v8::Local<v8::Function> func);
 
   static v8::Intercepted SwizzledInstanceMethodCallback(
       v8::Local<v8::Name> property, v8::Local<v8::Value> value,

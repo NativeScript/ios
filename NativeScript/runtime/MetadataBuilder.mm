@@ -1916,12 +1916,12 @@ void MetadataBuilder::StructFieldSetterCallback(Local<v8::Name> property, Local<
 }
 
 void MetadataBuilder::DefineFunctionLengthProperty(Local<Context> context,
-                                                   const TypeEncodingsList<ArrayCount>* encodings,
+                                                   const SignatureEncodings& encodings,
                                                    Local<v8::Function> func) {
   Isolate* isolate = v8::Isolate::GetCurrent();
   const PropertyAttribute readOnlyFlags = static_cast<PropertyAttribute>(
       PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
-  int paramsCount = std::max(0, encodings->count - 1);
+  int paramsCount = std::max(0, encodings.count - 1);
   bool success = func->DefineOwnProperty(context, tns::ToV8String(isolate, "length"),
                                          Number::New(isolate, paramsCount), readOnlyFlags)
                      .FromMaybe(false);
@@ -1952,7 +1952,7 @@ void MetadataBuilder::CFunctionCallback(const FunctionCallbackInfo<Value>& info)
     // Always the declared count: libffi has no type for an extra argument, and
     // the callee would read a missing one from whatever its register or stack
     // slot holds. A missing argument is undefined, which is passed as zero.
-    int argumentCount = item->meta_->encodings()->count - 1;
+    int argumentCount = item->meta_->encodings().count - 1;
 
     if (strcmp(item->meta_->jsName(), "UIApplicationMain") == 0) {
       std::vector<std::shared_ptr<Persistent<Value>>> args;
@@ -1970,7 +1970,7 @@ void MetadataBuilder::CFunctionCallback(const FunctionCallbackInfo<Value>& info)
           Local<Value> arg = args[i]->Get(isolate);
           localArgs.push_back(arg);
         }
-        const TypeEncoding* typeEncoding = item->meta_->encodings()->first();
+        const TypeEncoding* typeEncoding = item->meta_->encodings().first();
         V8VectorArgs vectorArgs(localArgs);
         Local<Context> context = Caches::Get(isolate)->GetContext();
         v8::Unlocker unlocker(isolate);
@@ -1983,7 +1983,7 @@ void MetadataBuilder::CFunctionCallback(const FunctionCallbackInfo<Value>& info)
     }
 
     V8FunctionCallbackArgs args(info, argumentCount);
-    const TypeEncoding* typeEncoding = item->meta_->encodings()->first();
+    const TypeEncoding* typeEncoding = item->meta_->encodings().first();
     Local<Context> context = isolate->GetCurrentContext();
     const FunctionMeta* funcMeta = item->meta_;
     CMethodCall methodCall(context, item->userData_, typeEncoding, args,
@@ -2049,8 +2049,8 @@ v8::Intercepted MetadataBuilder::SwizzledInstanceMethodCallback(
 
   const MethodMeta* methodMeta = meta->instanceMethods->operator[](index).valuePtr();
 
-  const TypeEncoding* typeEncoding = methodMeta->encodings()->first();
-  int argsCount = methodMeta->encodings()->count - 1;
+  const TypeEncoding* typeEncoding = methodMeta->encodings().first();
+  int argsCount = methodMeta->encodings().count - 1;
   std::string compilerEncoding = ClassBuilder::GetTypeEncoding(typeEncoding, argsCount);
   std::shared_ptr<Persistent<Value>> poCallback =
       std::make_shared<Persistent<Value>>(isolate, value);
@@ -2135,7 +2135,7 @@ v8::Intercepted MetadataBuilder::SwizzledPropertyCallback(
           memset(retValue, 0, cif->rtype->size);
         } else {
           const MethodMeta* getterMeta = context->meta_->getter();
-          const TypeEncoding* typeEncoding = getterMeta->encodings()->first();
+          const TypeEncoding* typeEncoding = getterMeta->encodings().first();
           bool writtenUnowned =
               ArgConverter::SetValue(v8Context, retValue, cif->rtype->size, res, typeEncoding);
           ArgConverter::RetainOwnedResult(
@@ -2148,7 +2148,7 @@ v8::Intercepted MetadataBuilder::SwizzledPropertyCallback(
       }
     };
 
-    const TypeEncoding* typeEncoding = propertyMeta->getter()->encodings()->first();
+    const TypeEncoding* typeEncoding = propertyMeta->getter()->encodings().first();
     std::string compilerEncoding = ClassBuilder::GetAccessorTypeEncoding(typeEncoding, 0, "@@:");
 
     Local<Value> getter = desc.get();
@@ -2187,7 +2187,7 @@ v8::Intercepted MetadataBuilder::SwizzledPropertyCallback(
         Local<Object> self_ = ArgConverter::WrapCallbackSelf(v8Context, thiz);
 
         uint8_t* argBuffer = (uint8_t*)argValues[2];
-        const TypeEncoding* typeEncoding = context->meta_->setter()->encodings()->first()->next();
+        const TypeEncoding* typeEncoding = context->meta_->setter()->encodings().first()->next();
         BaseCall call(argBuffer);
         Local<Value> jsWrapper = Interop::GetResult(v8Context, typeEncoding, &call, true);
         Local<Value> params[1] = {jsWrapper};
@@ -2206,7 +2206,7 @@ v8::Intercepted MetadataBuilder::SwizzledPropertyCallback(
       }
     };
 
-    const TypeEncoding* typeEncoding = propertyMeta->setter()->encodings()->first();
+    const TypeEncoding* typeEncoding = propertyMeta->setter()->encodings().first();
     Local<Value> setter = desc.set();
     std::shared_ptr<Persistent<v8::Function>> poSetterFunc =
         std::make_shared<Persistent<v8::Function>>(isolate, setter.As<v8::Function>());

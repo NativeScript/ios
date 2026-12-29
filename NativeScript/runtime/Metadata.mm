@@ -223,7 +223,7 @@ const MembersCollection BaseClassMeta::members(const char* identifier, size_t le
     collectInheritanceChainMembers(
         identifier, length, type, onlyIfAvailable, this, [&](const MemberMeta* member) {
           const MethodMeta* method = static_cast<const MethodMeta*>(member);
-          ArrayCount count = method->encodings()->count;
+          ArrayCount count = method->encodings().count;
           membersMap.emplace(count, member);
         });
     for (std::map<int, const MemberMeta*>::iterator it = membersMap.begin(); it != membersMap.end();

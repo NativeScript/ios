@@ -184,19 +184,95 @@ void binary::BinarySerializer::serializeMethod(
   }
 }
 
+bool binary::BinarySerializer::hasAttributesOf(
+    const ::Meta::PropertyMeta& property, const ::Meta::MethodMeta& accessor) {
+  const ::Meta::MetaFlags shared[] = {
+      ::Meta::MetaFlags::MemberIsOptional,
+      ::Meta::MetaFlags::IsIosAppExtensionAvailable};
+  for (::Meta::MetaFlags flag : shared) {
+    if (accessor.getFlags(flag) != property.getFlags(flag)) {
+      return false;
+    }
+  }
+  const ::Meta::MetaFlags methodOnly[] = {
+      ::Meta::MetaFlags::MethodIsVariadic,
+      ::Meta::MetaFlags::MethodIsNullTerminatedVariadic,
+      ::Meta::MetaFlags::MethodOwnsReturnedCocoaObject,
+      ::Meta::MetaFlags::MethodHasErrorOutParameter,
+      ::Meta::MetaFlags::MethodIsInitializer};
+  for (::Meta::MetaFlags flag : methodOnly) {
+    if (accessor.getFlags(flag)) {
+      return false;
+    }
+  }
+  return accessor.constructorTokens.empty() &&
+         accessor.demangledName == property.demangledName &&
+         accessor.module->getTopLevelModule() ==
+             property.module->getTopLevelModule() &&
+         convertVersion(accessor.introducedIn) ==
+             convertVersion(property.introducedIn);
+}
+
+bool binary::BinarySerializer::impliesGetter(::Meta::PropertyMeta& property) {
+  const ::Meta::MethodMeta* getter = property.getter;
+  return getter != nullptr && getter->name == property.name &&
+         getter->jsName == property.jsName && getter->signature.size() == 1 &&
+         hasAttributesOf(property, *getter);
+}
+
+bool binary::BinarySerializer::impliesSetter(::Meta::PropertyMeta& property) {
+  const ::Meta::MethodMeta* setter = property.setter;
+  if (setter == nullptr || property.name.empty() ||
+      setter->signature.size() != 2) {
+    return false;
+  }
+  std::string selector = "set" + property.name + ":";
+  if (selector[3] >= 'a' && selector[3] <= 'z') {
+    selector[3] -= 'a' - 'A';
+  }
+  if (setter->name != selector ||
+      setter->jsName != jsNameFromSelector(selector) ||
+      !hasAttributesOf(property, *setter)) {
+    return false;
+  }
+
+  // An implied getter takes its type from the setter's signature.
+  const std::vector<::Meta::Type*>& signature = setter->signature;
+  BinaryTypeEncodingSerializer& serializer = this->typeEncodingSerializer;
+  return signature[0]->is(::Meta::TypeType::TypeVoid) &&
+         (!this->impliesGetter(property) ||
+          serializer.encode({signature[1]}) ==
+              serializer.encode(property.getter->signature));
+}
+
 void binary::BinarySerializer::serializeProperty(
     ::Meta::PropertyMeta* meta, const ::Meta::BaseClassMeta* owner,
     binary::PropertyMeta& binaryMetaStruct) {
   this->serializeMember(meta, owner, binaryMetaStruct);
 
-  if (meta->getter) {
-    binaryMetaStruct._flags |= BinaryFlags::PropertyHasGetter;
+  bool getterIsImplied = this->impliesGetter(*meta);
+  bool setterIsImplied = this->impliesSetter(*meta);
+  if (setterIsImplied) {
+    binaryMetaStruct._flags |= BinaryFlags::PropertySetterIsImplied;
+    binaryMetaStruct._encoding =
+        this->typeEncodingSerializer.visit(meta->setter->signature);
+  }
+  if (getterIsImplied) {
+    binaryMetaStruct._flags |= BinaryFlags::PropertyGetterIsImplied;
+    if (!setterIsImplied) {
+      binaryMetaStruct._encoding =
+          this->typeEncodingSerializer.visit(meta->getter->signature);
+    }
+  }
+
+  if (meta->getter && !getterIsImplied) {
+    binaryMetaStruct._flags |= BinaryFlags::PropertyHasGetterRecord;
     binary::MethodMeta binaryMeta;
     this->serializeMethod(meta->getter, owner, binaryMeta);
     binaryMetaStruct._getter = binaryMeta.save(this->heapWriter);
   }
-  if (meta->setter) {
-    binaryMetaStruct._flags |= BinaryFlags::PropertyHasSetter;
+  if (meta->setter && !setterIsImplied) {
+    binaryMetaStruct._flags |= BinaryFlags::PropertyHasSetterRecord;
     binary::MethodMeta binaryMeta;
     this->serializeMethod(meta->setter, owner, binaryMeta);
     binaryMetaStruct._setter = binaryMeta.save(this->heapWriter);

@@ -79,9 +79,14 @@ enum MetaFlags {
   JsCodeIsEnumTable = 10,
   // The member belongs to another module than its class.
   MemberHasModule = 11,
-  PropertyHasGetter = 2,
-  PropertyHasSetter = 3,
-
+  // Property flags. An implied accessor has no record: the property stands for
+  // its getter, which therefore must not carry a flag that means something
+  // else on a method.
+  PropertyHasGetterRecord = 2,
+  PropertyGetterIsImplied = 12,
+  PropertySetterIsImplied = 13,
+  MethodIsImpliedSetter = 14,
+  PropertyHasSetterRecord = 15,
 };
 
 /// This enum describes the possible ObjectiveC entity types.
@@ -456,6 +461,20 @@ struct TypeEncodingsList {
     }
 };
 
+/// The return type and the parameter types of a function or a method.
+class SignatureEncodings {
+ public:
+  SignatureEncodings(ArrayCount count, const TypeEncoding* first)
+      : count(count), first_(first) {}
+
+  const TypeEncoding* first() const { return first_; }
+
+  const ArrayCount count;
+
+ private:
+  const TypeEncoding* const first_;
+};
+
 union TypeEncodingDetails {
     struct IdDetails {
         PtrTo<Array<String>> _protocols;
@@ -803,8 +822,9 @@ public:
         return this->flag(MetaFlags::FunctionIsVariadic);
     }
 
-    const TypeEncodingsList<ArrayCount>* encodings() const {
-        return _encoding.valuePtr();
+    SignatureEncodings encodings() const {
+      const TypeEncodingsList<ArrayCount>* list = _encoding.valuePtr();
+      return SignatureEncodings(list->count, list->first());
     }
 
     bool ownsReturnedCocoaObject() const {
@@ -882,9 +902,23 @@ struct MemberMeta : MetaHeader {
   }
 };
 
+struct PropertyMeta;
+
+/// Either a record of its own or, where a property fully implies its accessor,
+/// a view on the property: a getter is the property's own record, and a setter
+/// the ImpliedSetter in front of it.
 struct MethodMeta : MemberMeta {
 
 private:
+ friend struct PropertyMeta;
+
+ /// Flags and version of a setter `setFoo:` that takes the type of property
+ /// `foo`. The property's record follows immediately.
+ struct ImpliedSetter {
+   uint16_t flags;
+   uint8_t introduced;
+ };
+
  struct Fields {
    PtrTo<TypeEncodingsList<ArrayCount>> encodings;
    // Only with MethodHasConstructorTokens; otherwise these bytes belong to
@@ -925,8 +959,8 @@ public:
         if(it != methodMetaSelectorCache.end()) {
             return it->second;
         }
-        auto selectorAsStr = this->selectorAsString();
-        ret = sel_registerName(selectorAsStr);
+        ret = this->isImpliedSetter() ? this->registerImpliedSetter()
+                                      : sel_registerName(MetaHeader::name());
         // save to cache
         methodMetaSelectorCache.emplace(this, ret);
         
@@ -935,11 +969,39 @@ public:
 
     // just a more convenient way to get the selector of method
     inline const char* selectorAsString() const {
-        return this->name();
+      return this->isImpliedSetter() ? sel_getName(this->selector())
+                                     : MetaHeader::name();
     }
 
-    inline const TypeEncodingsList<ArrayCount>* encodings() const {
-      return this->fields<Fields>()->encodings.valuePtr();
+    inline const char* name() const { return this->selectorAsString(); }
+
+    inline MemberName jsName() const {
+      return this->isImpliedSetter()
+                 ? MemberName::FromSelector(this->selectorAsString())
+                 : MemberMeta::jsName();
+    }
+
+    /// See MemberMeta::topLevelModule.
+    inline const ModuleMeta* topLevelModule(const BaseClassMeta& owner) const {
+      return this->isImpliedSetter()
+                 ? this->impliedSetterProperty()->topLevelModule(owner)
+                 : MemberMeta::topLevelModule(owner);
+    }
+
+    inline SignatureEncodings encodings() const {
+      const MethodMeta* record = this;
+      if (this->isImpliedSetter()) {
+        record = this->impliedSetterProperty();
+      }
+      const TypeEncodingsList<ArrayCount>* list =
+          record->fields<Fields>()->encodings.valuePtr();
+      const TypeEncoding* first = list->first();
+      // A property with an implied setter stores the setter's signature, void
+      // and the type, and its getter returns the latter.
+      if (record == this && this->flag(MetaFlags::PropertySetterIsImplied)) {
+        return SignatureEncodings(1, first->next());
+      }
+      return SignatureEncodings(list->count, first);
     }
 
     inline const char* constructorTokens() const {
@@ -963,6 +1025,27 @@ public:
              (klasses.unknown != nullptr &&
               this->isAvailableInClass(klasses.unknown, isStatic, owner));
     }
+
+   private:
+    inline bool isImpliedSetter() const {
+      return this->flag(MetaFlags::MethodIsImpliedSetter);
+    }
+
+    /// Read as a method only for the fields a property shares with its getter.
+    inline const MethodMeta* impliedSetterProperty() const {
+      return reinterpret_cast<const MethodMeta*>(
+          offset(this, sizeof(ImpliedSetter)));
+    }
+
+    inline SEL registerImpliedSetter() const {
+      std::string selector("set");
+      selector += this->impliedSetterProperty()->MetaHeader::name();
+      selector += ':';
+      if (selector[3] >= 'a' && selector[3] <= 'z') {
+        selector[3] -= 'a' - 'A';
+      }
+      return sel_registerName(selector.c_str());
+    }
 };
 
 typedef std::set<const MemberMeta*> MembersCollection;
@@ -973,20 +1056,33 @@ struct PropertyMeta : MemberMeta {
   inline const char* jsName() const { return MetaHeader::jsName(); }
 
   inline bool hasGetter() const {
-    return this->flag(MetaFlags::PropertyHasGetter);
+    return this->flag(MetaFlags::PropertyGetterIsImplied) ||
+           this->flag(MetaFlags::PropertyHasGetterRecord);
   }
 
   inline bool hasSetter() const {
-    return this->flag(MetaFlags::PropertyHasSetter);
+    return this->flag(MetaFlags::PropertySetterIsImplied) ||
+           this->flag(MetaFlags::PropertyHasSetterRecord);
   }
 
   inline const MethodMeta* getter() const {
-    return this->hasGetter() ? this->accessor(0) : nullptr;
+    if (this->flag(MetaFlags::PropertyGetterIsImplied)) {
+      return reinterpret_cast<const MethodMeta*>(this);
+    }
+    return this->flag(MetaFlags::PropertyHasGetterRecord)
+               ? this->accessorRecord(0)
+               : nullptr;
   }
 
   inline const MethodMeta* setter() const {
-    return this->hasSetter() ? this->accessor(this->hasGetter() ? 1 : 0)
-                             : nullptr;
+    if (this->flag(MetaFlags::PropertySetterIsImplied)) {
+      return reinterpret_cast<const MethodMeta*>(
+          offset(this, -(ptrdiff_t)sizeof(MethodMeta::ImpliedSetter)));
+    }
+    return this->flag(MetaFlags::PropertyHasSetterRecord)
+               ? this->accessorRecord(
+                     this->flag(MetaFlags::PropertyHasGetterRecord) ? 1 : 0)
+               : nullptr;
   }
 
   /// `owner` is the class or protocol that lists this property.
@@ -1015,8 +1111,12 @@ struct PropertyMeta : MemberMeta {
   }
 
  private:
-  inline const MethodMeta* accessor(int index) const {
-    return this->fields<PtrTo<MethodMeta>>()[index].valuePtr();
+  inline const MethodMeta* accessorRecord(int index) const {
+    // The type encodings that implied accessors need come first.
+    bool hasEncodings = this->flag(MetaFlags::PropertyGetterIsImplied) ||
+                        this->flag(MetaFlags::PropertySetterIsImplied);
+    return this->fields<PtrTo<MethodMeta>>()[index + (hasEncodings ? 1 : 0)]
+        .valuePtr();
   }
 };
 

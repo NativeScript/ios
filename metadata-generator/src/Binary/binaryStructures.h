@@ -94,9 +94,13 @@ enum BinaryFlags : uint16_t {
   // Member
   // The member belongs to another module than its class, and carries its index.
   MemberHasModule = 1 << 11,
-  // Property
-  PropertyHasGetter = 1 << 2,
-  PropertyHasSetter = 1 << 3
+  // Property. A property stands for a getter it implies, so none of its flags
+  // may mean something else on a method.
+  PropertyHasGetterRecord = 1 << 2,
+  PropertyGetterIsImplied = 1 << 12,
+  PropertySetterIsImplied = 1 << 13,
+  MethodIsImpliedSetter = 1 << 14,
+  PropertyHasSetterRecord = 1 << 15
 };
 
 #pragma pack(push, 1)
@@ -203,10 +207,13 @@ public:
 };
 
 struct PropertyMeta : MemberMeta {
-    MetaFileOffset _getter = 0;
-    MetaFileOffset _setter = 0;
+  // The signature implied accessors are read from: void and the property's
+  // type with an implied setter, otherwise the type alone.
+  MetaFileOffset _encoding = 0;
+  MetaFileOffset _getter = 0;
+  MetaFileOffset _setter = 0;
 
-    virtual MetaFileOffset save(BinaryWriter& writer) override;
+  virtual MetaFileOffset save(BinaryWriter& writer) override;
 };
 
 struct BaseClassMeta : Meta {
