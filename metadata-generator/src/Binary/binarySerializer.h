@@ -44,6 +44,9 @@ private:
                            const ::Meta::BaseClassMeta* owner,
                            binary::PropertyMeta& binaryMetaStruct);
 
+    // A declaration that stands for a compile-time value, given as JS source.
+    void serializeValue(::Meta::Meta* meta, const std::string& value);
+
     void serializeRecord(::Meta::RecordMeta* Meta, binary::RecordMeta& binaryMetaStruct);
 
     void serializeModule(clang::Module* module, binary::ModuleMeta& binaryMetaStruct);

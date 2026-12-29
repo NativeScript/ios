@@ -79,6 +79,9 @@ enum MetaFlags {
   JsCodeIsEnumTable = 10,
   // The member belongs to another module than its class.
   MemberHasModule = 11,
+  // JsCode flags
+  JsCodeIsInteger = 11,
+  JsCodeIsUnsigned = 12,
   // Property flags. An implied accessor has no record: the property stands for
   // its getter, which therefore must not carry a flag that means something
   // else on a method.
@@ -872,12 +875,24 @@ class VarintReader {
   const uint8_t* position_;
 };
 
-/// Followed by the members of an enum, or by a pointer to JS source.
+/// Followed by the members of an enum, by an integer, or by a pointer to JS
+/// source. The three are mutually exclusive, so check which one it is before
+/// reading any.
 struct JsCodeMeta : Meta {
  public:
-  /// The two are mutually exclusive, so check this before reading either.
   inline bool isEnumTable() const {
     return this->flag(MetaFlags::JsCodeIsEnumTable);
+  }
+
+  inline bool isInteger() const {
+    return this->flag(MetaFlags::JsCodeIsInteger);
+  }
+
+  /// The integer as a JS number, rounded like its literal would be.
+  inline double number() const {
+    int64_t value = VarintReader(this + 1).readSigned();
+    return this->flag(MetaFlags::JsCodeIsUnsigned) ? (double)(uint64_t)value
+                                                   : (double)value;
   }
 
   inline const char* jsCode() const {

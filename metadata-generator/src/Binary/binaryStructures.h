@@ -91,6 +91,11 @@ enum BinaryFlags : uint16_t {
   // JsCode
   // The record holds the members of an enum instead of a JS source string.
   JsCodeIsEnumTable = 1 << 10,
+  // The record holds an integer instead of a JS source string.
+  JsCodeIsInteger = 1 << 11,
+  // The integer is the two's complement of an unsigned one that does not fit
+  // 63 bits.
+  JsCodeIsUnsigned = 1 << 12,
   // Member
   // The member belongs to another module than its class, and carries its index.
   MemberHasModule = 1 << 11,
@@ -174,6 +179,17 @@ public:
     MetaFileOffset _jsCode = 0;
 
     virtual MetaFileOffset save(BinaryWriter& writer) override;
+};
+
+struct IntegerMeta : Meta {
+ public:
+  IntegerMeta() : Meta(BinaryMetaType::JsCode) {
+    this->_flags |= BinaryFlags::JsCodeIsInteger;
+  }
+
+  int64_t _value = 0;
+
+  virtual MetaFileOffset save(BinaryWriter& writer) override;
 };
 
 struct EnumMeta : Meta {

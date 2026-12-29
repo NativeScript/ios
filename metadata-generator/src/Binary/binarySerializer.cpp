@@ -555,32 +555,61 @@ void binary::BinarySerializer::visit(::Meta::EnumMeta* meta)
                                      binaryStruct.save(this->heapWriter));
 }
 
+// False when the text is anything but a decimal integer of up to 64 bits.
+static bool parseInteger(const std::string& text, int64_t& value,
+                         bool& isUnsigned) {
+  value = std::strtoll(text.c_str(), nullptr, 10);
+  isUnsigned = false;
+  if (std::to_string(value) == text) {
+    return true;
+  }
+  uint64_t unsignedValue = std::strtoull(text.c_str(), nullptr, 10);
+  value = (int64_t)unsignedValue;
+  isUnsigned = true;
+  return std::to_string(unsignedValue) == text;
+}
+
+void binary::BinarySerializer::serializeValue(::Meta::Meta* meta,
+                                              const std::string& value) {
+  MetaFileOffset offset = 0;
+  int64_t integer = 0;
+  bool isUnsigned = false;
+  if (parseInteger(value, integer, isUnsigned)) {
+    binary::IntegerMeta binaryStruct;
+    serializeBase(meta, binaryStruct);
+    if (isUnsigned) {
+      binaryStruct._flags |= BinaryFlags::JsCodeIsUnsigned;
+    }
+    binaryStruct._value = integer;
+    offset = binaryStruct.save(this->heapWriter);
+  } else {
+    binary::JsCodeMeta binaryStruct;
+    serializeBase(meta, binaryStruct);
+    binaryStruct._jsCode = this->heapWriter.push_string(value);
+    offset = binaryStruct.save(this->heapWriter);
+  }
+  this->file->registerInGlobalTables(*meta, offset);
+}
+
 void binary::BinarySerializer::visit(::Meta::VarMeta* meta)
 {
-    if (meta->hasValue) {
-        // serialize as JsCodeMeta
-        binary::JsCodeMeta binaryStruct;
-        serializeBase(meta, binaryStruct);
-        binaryStruct._jsCode = this->heapWriter.push_string(meta->value);
-        this->file->registerInGlobalTables(*meta, binaryStruct.save(this->heapWriter));
-    }
-    else {
-        // serialize as VarMeta
-        binary::VarMeta binaryStruct;
-        serializeBase(meta, binaryStruct);
-        unique_ptr<binary::TypeEncoding> binarySignature = meta->signature->visit(this->typeEncodingSerializer);
-        binaryStruct._encoding = binarySignature->save(this->heapWriter);
-        this->file->registerInGlobalTables(*meta, binaryStruct.save(this->heapWriter));
-    }
+  if (meta->hasValue) {
+    this->serializeValue(meta, meta->value);
+    return;
+  }
+
+  binary::VarMeta binaryStruct;
+  serializeBase(meta, binaryStruct);
+  unique_ptr<binary::TypeEncoding> binarySignature =
+      meta->signature->visit(this->typeEncodingSerializer);
+  binaryStruct._encoding = binarySignature->save(this->heapWriter);
+  this->file->registerInGlobalTables(*meta,
+                                     binaryStruct.save(this->heapWriter));
 }
 
 void binary::BinarySerializer::visit(::Meta::EnumConstantMeta* meta)
 {
-    binary::JsCodeMeta binaryStruct;
-    serializeBase(meta, binaryStruct);
-
-    binaryStruct._jsCode = this->heapWriter.push_string(meta->value);
-    this->file->registerInGlobalTables(*meta, binaryStruct.save(this->heapWriter));
+  this->serializeValue(meta, meta->value);
 }
 
 void binary::BinarySerializer::visit(::Meta::PropertyMeta* meta)

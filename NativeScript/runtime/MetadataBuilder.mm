@@ -579,6 +579,11 @@ Local<Value> MetadataBuilder::ResolveMetaValue(Local<Context> context, const Met
   }
 
   if (meta->type() == MetaType::JsCode) {
+    const JsCodeMeta* jsCodeMeta = static_cast<const JsCodeMeta*>(meta);
+    if (jsCodeMeta->isInteger()) {
+      return Number::New(isolate, jsCodeMeta->number());
+    }
+
     JsCodeValueState* state = Caches::StateFor<JsCodeValueState>(isolate);
     if (state != nullptr) {
       auto it = state->values.find(meta);
@@ -587,7 +592,6 @@ Local<Value> MetadataBuilder::ResolveMetaValue(Local<Context> context, const Met
       }
     }
 
-    const JsCodeMeta* jsCodeMeta = static_cast<const JsCodeMeta*>(meta);
     Local<Value> result;
     if (jsCodeMeta->isEnumTable()) {
       // Same object __tsEnum builds (runtime/js/inline-functions.js); keep them
