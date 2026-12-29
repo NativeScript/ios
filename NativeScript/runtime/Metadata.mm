@@ -172,13 +172,12 @@ void collectInheritanceChainMembers(const char* identifier, size_t length, Membe
 
   int resultIndex = -1;
   resultIndex = members->binarySearchLeftmost([&](const PtrTo<MemberMeta>& member) {
-    return compareIdentifiers(member->jsName(), identifier, length);
+    return member->jsName().compare(identifier, length);
   });
 
   if (resultIndex >= 0) {
     for (const MemberMeta* m = (*members)[resultIndex].valuePtr();
-         resultIndex < members->count &&
-         (strncmp(m->jsName(), identifier, length) == 0 && strlen(m->jsName()) == length);
+         resultIndex < members->count && m->jsName().compare(identifier, length) == 0;
          m = (*members)[++resultIndex].valuePtr()) {
       if (m->isAvailable() || !onlyIfAvailable) {
         collectMember(m);

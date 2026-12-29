@@ -60,7 +60,7 @@ bool TryEnsureExtendedClass(Local<Context> context, Local<v8::Function> ctor, Cl
 // thrown and false returned. `allowClass` admits a class constructor target,
 // registering an ES class target first.
 bool ResolveProxyReceiver(Isolate* isolate, Local<Object>& receiver, const char* action,
-                          const char* memberName, bool allowClass) {
+                          const MemberName& memberName, bool allowClass) {
   if (!receiver->IsProxy()) {
     return true;
   }
@@ -98,7 +98,7 @@ bool ResolveProxyReceiver(Isolate* isolate, Local<Object>& receiver, const char*
   }
 
   if (reason != nullptr) {
-    std::string message = std::string("Cannot ") + action + " '" + memberName + "' " + reason;
+    std::string message = std::string("Cannot ") + action + " '" + memberName.str() + "' " + reason;
     isolate->ThrowException(Exception::TypeError(tns::ToV8String(isolate, message)));
     return false;
   }
@@ -1312,7 +1312,7 @@ void MetadataBuilder::RegisterInstanceMethods(
           FunctionTemplate::New(isolate, InstanceMethodCallback, ext);
       proto->Set(tns::ToV8String(isolate, methodMeta->jsName()), instanceMethodTemplate);
       if (guarded != nullptr) {
-        guarded->push_back(methodMeta->jsName());
+        guarded->push_back(methodMeta->jsName().str());
       }
       names.emplace(methodName, 0);
     }
@@ -2039,9 +2039,8 @@ v8::Intercepted MetadataBuilder::SwizzledInstanceMethodCallback(
     return v8::Intercepted::kNo;
   }
 
-  int index = meta->instanceMethods->binarySearch([methodName](const PtrTo<MethodMeta>& current) {
-    const MethodMeta* methodMeta = current.valuePtr();
-    return strcmp(methodMeta->jsName(), methodName.c_str());
+  int index = meta->instanceMethods->binarySearch([&](const PtrTo<MethodMeta>& current) {
+    return current->jsName().compare(methodName.data(), methodName.length());
   });
 
   if (index < 0) {
@@ -2087,9 +2086,8 @@ v8::Intercepted MetadataBuilder::SwizzledPropertyCallback(
     return v8::Intercepted::kNo;
   }
 
-  int index = meta->instanceProps->binarySearch([propertyName](const PtrTo<PropertyMeta>& current) {
-    const PropertyMeta* propertyMeta = current.valuePtr();
-    return strcmp(propertyMeta->jsName(), propertyName.c_str());
+  int index = meta->instanceProps->binarySearch([&](const PtrTo<PropertyMeta>& current) {
+    return strcmp(current->jsName(), propertyName.c_str());
   });
 
   if (index < 0) {

@@ -136,7 +136,7 @@ Persistent<v8::Function>* ArgConverter::EmptyInstanceFunction(Isolate* isolate, 
 [[noreturn]] static void ThrowInvalidReceiver(Isolate* isolate, Class klass, const MethodMeta* meta,
                                               const std::string& receiverDescription) {
   const char* selectorStr = meta ? meta->selectorAsString() : "<unknown>";
-  const char* jsNameStr = meta ? meta->jsName() : "<unknown>";
+  std::string jsNameStr = meta ? meta->jsName().str() : "<unknown>";
   const char* classNameStr = klass ? class_getName(klass) : "<unknown>";
   std::string message = std::string("Cannot call method '") + jsNameStr + "' on " +
                         receiverDescription + " (class: " + classNameStr +
@@ -160,7 +160,7 @@ Local<Value> ArgConverter::Invoke(Local<Context> context, Class klass, Local<Obj
     if (wrapper == nullptr) {
       tns::ReleasedReason releasedReason = tns::GetReleasedReason(receiver);
       if (releasedReason != tns::ReleasedReason::kNone) {
-        const char* jsNameStr = meta ? meta->jsName() : "<unknown>";
+        std::string jsNameStr = meta ? meta->jsName().str() : "<unknown>";
         tns::ThrowReleasedObject(isolate, releasedReason,
                                  std::string("method '") + jsNameStr + "' receiver");
       }
@@ -177,7 +177,7 @@ Local<Value> ArgConverter::Invoke(Local<Context> context, Class klass, Local<Obj
       ObjCDataWrapper* objcWrapper = static_cast<ObjCDataWrapper*>(wrapper);
       target = objcWrapper->Data();
       if (target == nil && objcWrapper->IsAdapterClaim()) {
-        const char* jsNameStr = meta ? meta->jsName() : "<unknown>";
+        std::string jsNameStr = meta ? meta->jsName().str() : "<unknown>";
         tns::ThrowReleasedObject(isolate, tns::ReleasedReason::kNone,
                                  std::string("method '") + jsNameStr + "' receiver");
       }
@@ -195,7 +195,7 @@ Local<Value> ArgConverter::Invoke(Local<Context> context, Class klass, Local<Obj
 
   if (args.Length() != meta->encodings()->count - 1) {
     // Arguments number mismatch -> search for a possible method overload in the class hierarchy
-    std::string methodName = meta->jsName();
+    std::string methodName = meta->jsName().str();
     std::string className = class_getName(klass);
     MemberType type = instanceMethod ? MemberType::InstanceMethod : MemberType::StaticMethod;
     std::vector<const MethodMeta*> overloads;

@@ -9,12 +9,6 @@ namespace tns {
 
 void LogMetadataUnavailable(const char* identifierString, uint8_t majorVersion, uint8_t minorVersion, const char* baseName);
 
-inline int compareIdentifiers(const char* nullTerminated,
-                              const char* notNullTerminated, size_t length) {
-  int result = strncmp(nullTerminated, notNullTerminated, length);
-  return (result == 0) ? (int)(strlen(nullTerminated) - length) : result;
-}
-
 // GlobalTable
 
 template <GlobalTableType TYPE>

@@ -1,17 +1,19 @@
 #ifndef Metadata_h
 #define Metadata_h
 
+#include <map>
+#include <mutex>
+#include <set>
 #include <stack>
 #include <string>
-#include <type_traits>
 #include <thread>
-#include <mutex>
-#include "robin_hood.h"
-#include <map>
-#include <set>
+#include <type_traits>
 #include <vector>
+
 #include "KnownUnknownClassPair.h"
+#include "MemberName.h"
 #include "SpinLock.h"
+#include "robin_hood.h"
 
 namespace tns {
 
@@ -856,6 +858,11 @@ struct BaseClassMeta;
 /// Followed by a module index, with MemberHasModule only, and by the fields of
 /// the method or the property.
 struct MemberMeta : MetaHeader {
+  inline MemberName jsName() const {
+    const char* name = MetaHeader::jsName();
+    return this->hasName() ? MemberName(name) : MemberName::FromSelector(name);
+  }
+
   inline bool isOptional() const {
     return this->flag(MetaFlags::MemberIsOptional);
   }
@@ -962,6 +969,9 @@ typedef std::set<const MemberMeta*> MembersCollection;
 
 struct PropertyMeta : MemberMeta {
  public:
+  // Property names have no colons to derive anything from.
+  inline const char* jsName() const { return MetaHeader::jsName(); }
+
   inline bool hasGetter() const {
     return this->flag(MetaFlags::PropertyHasGetter);
   }

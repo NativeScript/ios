@@ -16,6 +16,10 @@ private:
     BinaryWriter heapWriter;
     BinaryTypeEncodingSerializer typeEncodingSerializer;
 
+    // hasName: whether the JS name has to be stored next to the native one.
+    void serializeBase(::Meta::Meta* Meta, binary::Meta& binaryMetaStruct,
+                       bool hasName);
+
     void serializeBase(::Meta::Meta* Meta, binary::Meta& binaryMetaStruct);
 
     void serializeBaseClass(::Meta::BaseClassMeta* Meta, binary::BaseClassMeta& binaryMetaStruct);

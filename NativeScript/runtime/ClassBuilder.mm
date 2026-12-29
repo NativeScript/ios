@@ -1786,7 +1786,7 @@ static void ThrowIfOverridesInitializer(Local<Context> context, Class nativeBase
   Isolate* isolate = v8::Isolate::GetCurrent();
   for (const MethodMeta* initializer : HookableInitializers(isolate, nativeBase)) {
     std::string selector = initializer->selectorAsString();
-    for (const std::string& name : {std::string(initializer->jsName()), selector}) {
+    for (const std::string& name : {initializer->jsName().str(), selector}) {
       bool own = false;
       if (!implementationObject->HasOwnProperty(context, tns::ToV8String(isolate, name)).To(&own) ||
           !own) {

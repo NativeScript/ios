@@ -33,6 +33,7 @@ extern "C" void NSLog(CFStringRef format, ...);
 #endif
 
 #include "LogChunks.h"
+#include "MemberName.h"
 
 namespace tns {
 
@@ -52,6 +53,12 @@ inline v8::Local<v8::String> ToV8String(v8::Isolate* isolate, const char* value,
 // just to reach V8.
 inline v8::Local<v8::String> ToV8String(v8::Isolate* isolate, const char* value) {
   return v8::String::NewFromUtf8(isolate, value).ToLocalChecked();
+}
+
+inline v8::Local<v8::String> ToV8String(v8::Isolate* isolate, const MemberName& value) {
+  return value.withCharacters([isolate](const char* characters, size_t length) {
+    return ToV8String(isolate, characters, (int)length);
+  });
 }
 #ifdef __OBJC__
 // Both sides store text as either 8-bit or UTF-16, never UTF-8, so the buffer is

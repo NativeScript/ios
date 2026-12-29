@@ -910,6 +910,7 @@
 		C2DDEB6B229EAC8200345BFE /* Console.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = Console.cpp; sourceTree = "<group>"; };
 		C2DDEB6D229EAC8200345BFE /* Helpers.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = Helpers.h; sourceTree = "<group>"; };
 		A1C0DE5100000000000000A1 /* LogChunks.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = LogChunks.h; sourceTree = "<group>"; };
+		A1C0DE5200000000000000A1 /* MemberName.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = MemberName.h; sourceTree = "<group>"; };
 		A1C0DE5200000000000000A2 /* StdioForwarder.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = StdioForwarder.h; sourceTree = "<group>"; };
 		A1C0DE5300000000000000A3 /* StdioForwarder.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = StdioForwarder.mm; sourceTree = "<group>"; };
 		C2DDEB6E229EAC8200345BFE /* Metadata.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = Metadata.h; sourceTree = "<group>"; };
@@ -1676,6 +1677,7 @@
 				C266569C22B282BA00EE15CC /* FunctionReference.cpp */,
 				C2DDEB6D229EAC8200345BFE /* Helpers.h */,
 				A1C0DE5100000000000000A1 /* LogChunks.h */,
+				A1C0DE5200000000000000A1 /* MemberName.h */,
 				A1C0DE5200000000000000A2 /* StdioForwarder.h */,
 				A1C0DE5300000000000000A3 /* StdioForwarder.mm */,
 				C2DDEB7D229EAC8200345BFE /* Helpers.mm */,

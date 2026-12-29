@@ -22,41 +22,60 @@ uint8_t convertVersion(Meta::Version version)
     return result;
 }
 
-void binary::BinarySerializer::serializeBase(::Meta::Meta* meta, binary::Meta& binaryMetaStruct)
-{
-    // name
-    bool hasName = meta->name != meta->jsName;
-    bool hasDemangledName = !meta->demangledName.empty();
-    if (hasName || hasDemangledName) {
-      std::vector<MetaFileOffset> names;
-      if (hasName) {
-        names.push_back(this->heapWriter.push_string(meta->jsName));
-      }
-      names.push_back(this->heapWriter.push_string(meta->name));
-      if (hasDemangledName) {
-        names.push_back(this->heapWriter.push_string(meta->demangledName));
-      }
-      binaryMetaStruct._names = this->heapWriter.push_nameList(names);
+// The JS name the runtime gives a member that has no explicit one: MemberName
+// in NativeScript/runtime/MemberName.h.
+static std::string jsNameFromSelector(const std::string& selector) {
+  std::string name;
+  bool startsPart = false;
+  for (char c : selector) {
+    if (c == ':') {
+      startsPart = !name.empty();
+      continue;
     }
-    else {
-        binaryMetaStruct._names = this->heapWriter.push_string(meta->jsName);
+    bool isLower = c >= 'a' && c <= 'z';
+    name.push_back(startsPart && isLower ? c - 'a' + 'A' : c);
+    startsPart = false;
+  }
+  return name;
+}
+
+void binary::BinarySerializer::serializeBase(::Meta::Meta* meta,
+                                             binary::Meta& binaryMetaStruct) {
+  this->serializeBase(meta, binaryMetaStruct, meta->name != meta->jsName);
+}
+
+void binary::BinarySerializer::serializeBase(::Meta::Meta* meta,
+                                             binary::Meta& binaryMetaStruct,
+                                             bool hasName) {
+  // name
+  bool hasDemangledName = !meta->demangledName.empty();
+  if (hasName || hasDemangledName) {
+    std::vector<MetaFileOffset> names;
+    if (hasName) {
+      names.push_back(this->heapWriter.push_string(meta->jsName));
     }
+    names.push_back(this->heapWriter.push_string(meta->name));
+    if (hasDemangledName) {
+      names.push_back(this->heapWriter.push_string(meta->demangledName));
+    }
+    binaryMetaStruct._names = this->heapWriter.push_nameList(names);
+  } else {
+    binaryMetaStruct._names = this->heapWriter.push_string(meta->name);
+  }
 
-    // flags
-    auto& flags = binaryMetaStruct._flags;
-    if (hasName)
-        flags |= BinaryFlags::HasName;
-    if (hasDemangledName)
-        flags |= BinaryFlags::HasDemangledName;
-    if (meta->getFlags(::Meta::MetaFlags::IsIosAppExtensionAvailable))
-        flags |= BinaryFlags::IsIosAppExtensionAvailable;
+  // flags
+  auto& flags = binaryMetaStruct._flags;
+  if (hasName) flags |= BinaryFlags::HasName;
+  if (hasDemangledName) flags |= BinaryFlags::HasDemangledName;
+  if (meta->getFlags(::Meta::MetaFlags::IsIosAppExtensionAvailable))
+    flags |= BinaryFlags::IsIosAppExtensionAvailable;
 
-    // module
-    binaryMetaStruct._topLevelModule =
-        this->topLevelModuleIndex(meta->module->getTopLevelModule());
+  // module
+  binaryMetaStruct._topLevelModule =
+      this->topLevelModuleIndex(meta->module->getTopLevelModule());
 
-    // introduced in
-    binaryMetaStruct._introduced = convertVersion(meta->introducedIn);
+  // introduced in
+  binaryMetaStruct._introduced = convertVersion(meta->introducedIn);
 }
 
 void binary::BinarySerializer::serializeBaseClass(::Meta::BaseClassMeta* meta, binary::BaseClassMeta& binaryMetaStruct)
@@ -127,7 +146,8 @@ void binary::BinarySerializer::serializeBaseClass(::Meta::BaseClassMeta* meta, b
 void binary::BinarySerializer::serializeMember(
     ::Meta::Meta* meta, const ::Meta::BaseClassMeta* owner,
     binary::MemberMeta& binaryMetaStruct) {
-  this->serializeBase(meta, binaryMetaStruct);
+  this->serializeBase(meta, binaryMetaStruct,
+                      jsNameFromSelector(meta->name) != meta->jsName);
   // Members have no declaration type. The bits above it hold member flags.
   binaryMetaStruct._flags &= ~0b111;
 
