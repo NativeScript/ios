@@ -888,9 +888,12 @@ struct JsCodeMeta : Meta {
     return this->flag(MetaFlags::JsCodeIsInteger);
   }
 
+  /// Two's complement of the integer, whichever its sign.
+  inline int64_t integer() const { return VarintReader(this + 1).readSigned(); }
+
   /// The integer as a JS number, rounded like its literal would be.
   inline double number() const {
-    int64_t value = VarintReader(this + 1).readSigned();
+    int64_t value = this->integer();
     return this->flag(MetaFlags::JsCodeIsUnsigned) ? (double)(uint64_t)value
                                                    : (double)value;
   }
@@ -903,11 +906,16 @@ struct JsCodeMeta : Meta {
   /// enum object defines them.
   template <typename Body>
   void forEachEnumField(const Body& body) const {
+    // Runs of members, up to an empty one. The lowest bit tells whether they
+    // are name and value pairs, or the records of the global constants they
+    // also are.
     VarintReader reader(this + 1);
-    uint64_t count = reader.readUnsigned();
-    for (uint64_t i = 0; i < count; i++) {
-      const char* name = reader.read<String>()->valuePtr();
-      body(name, reader.readSigned());
+    while (uint64_t run = reader.readUnsigned()) {
+      for (uint64_t count = run >> 1; count > 0; count--) {
+        const char* name = run & 1 ? reader.read<JsCodeMeta>()->jsName()
+                                   : reader.read<String>()->valuePtr();
+        body(name, reader.readSigned());
+      }
     }
   }
 };

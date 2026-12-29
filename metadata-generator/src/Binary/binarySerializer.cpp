@@ -465,8 +465,85 @@ void binary::BinarySerializer::serializeLibrary(clang::Module::LinkLibrary* libr
     binaryLib._name = this->heapWriter.push_string(library->Library);
 }
 
+// False when the text is anything but a decimal integer of up to 64 bits.
+static bool parseInteger(const std::string& text, int64_t& value,
+                         bool& isUnsigned) {
+  value = std::strtoll(text.c_str(), nullptr, 10);
+  isUnsigned = false;
+  if (std::to_string(value) == text) {
+    return true;
+  }
+  uint64_t unsignedValue = std::strtoull(text.c_str(), nullptr, 10);
+  value = (int64_t)unsignedValue;
+  isUnsigned = true;
+  return std::to_string(unsignedValue) == text;
+}
+
+std::vector<binary::BinarySerializer::EnumMember>
+binary::BinarySerializer::membersOf(
+    const ::Meta::EnumMeta& meta,
+    std::map<std::string, ::Meta::EnumConstantMeta*>& constants) {
+  std::vector<EnumMember> members;
+  // A stripped name can equal another member's full name. Like a repeated key
+  // in an object literal, it keeps its first position and takes the last
+  // value: the order decides which name a shared value maps back to.
+  std::unordered_map<std::string, size_t> positions;
+  auto addFields = [&](const std::vector<::Meta::EnumField>& fields) {
+    for (const ::Meta::EnumField& field : fields) {
+      // Values that would not fit signed are already emitted signed by
+      // MetaFactory, so this round-trips the full range.
+      int64_t value = std::strtoll(field.value.c_str(), nullptr, 10);
+      auto [it, inserted] = positions.try_emplace(field.name, members.size());
+      if (inserted) {
+        members.push_back({field.name, value, nullptr});
+      } else {
+        members[it->second].value = value;
+      }
+    }
+  };
+  addFields(meta.swiftNameFields);
+  addFields(meta.fullNameFields);
+
+  for (EnumMember& member : members) {
+    auto it = constants.find(member.name);
+    int64_t value = 0;
+    bool isUnsigned = false;
+    if (it != constants.end() &&
+        parseInteger(it->second->value, value, isUnsigned) &&
+        value == member.value) {
+      member.constant = it->second;
+      constants.erase(it);
+    }
+  }
+  return members;
+}
+
 void binary::BinarySerializer::start(std::vector<std::pair<clang::Module*, std::vector< ::Meta::Meta*> > >& container)
 {
+  // Only constants of the enum's own module are written with it. Constants are
+  // registered where they are written, and among declarations of several
+  // modules that share a name the first one registered wins.
+  for (auto& module : container) {
+    std::map<std::string, ::Meta::EnumConstantMeta*> constants;
+    for (::Meta::Meta* meta : module.second) {
+      if (meta->is(::Meta::MetaType::EnumConstant)) {
+        constants.emplace(meta->jsName, &meta->as<::Meta::EnumConstantMeta>());
+      }
+    }
+    for (::Meta::Meta* meta : module.second) {
+      if (!meta->is(::Meta::MetaType::Enum)) {
+        continue;
+      }
+      std::vector<EnumMember> members =
+          membersOf(meta->as<::Meta::EnumMeta>(), constants);
+      for (const EnumMember& member : members) {
+        if (member.constant != nullptr) {
+          this->constantsInEnums.insert(member.constant);
+        }
+      }
+      this->enumMembers.emplace(meta, std::move(members));
+    }
+  }
 }
 
 void binary::BinarySerializer::finish(std::vector<std::pair<clang::Module*, std::vector< ::Meta::Meta*> > >& container)
@@ -525,48 +602,48 @@ void binary::BinarySerializer::visit(::Meta::UnionMeta* meta)
     this->file->registerInGlobalTables(*meta, binaryStruct.save(this->heapWriter));
 }
 
+binary::IntegerMeta binary::BinarySerializer::createInteger(::Meta::Meta* meta,
+                                                            int64_t value,
+                                                            bool isUnsigned) {
+  binary::IntegerMeta binaryStruct;
+  serializeBase(meta, binaryStruct);
+  if (isUnsigned) {
+    binaryStruct._flags |= BinaryFlags::JsCodeIsUnsigned;
+  }
+  binaryStruct._value = value;
+  return binaryStruct;
+}
+
 void binary::BinarySerializer::visit(::Meta::EnumMeta* meta)
 {
   binary::EnumMeta binaryStruct;
   serializeBase(meta, binaryStruct);
 
-  // A stripped name can equal another member's full name. Like a repeated key
-  // in an object literal, it keeps its first position and takes the last
-  // value: the order decides which name a shared value maps back to.
-  std::unordered_map<std::string, size_t> positions;
-  auto& entries = binaryStruct._fields;
-  auto addFields = [&](std::vector<::Meta::EnumField>& fields) {
-    for (::Meta::EnumField& field : fields) {
-      // Values that would not fit signed are already emitted signed by
-      // MetaFactory, so this round-trips the full range.
-      int64_t value = std::strtoll(field.value.c_str(), nullptr, 10);
-      auto [it, inserted] = positions.try_emplace(field.name, entries.size());
-      if (inserted) {
-        entries.emplace_back(this->heapWriter.push_string(field.name), value);
-      } else {
-        entries[it->second].second = value;
-      }
+  const std::vector<EnumMember>& members = this->enumMembers.at(meta);
+  for (const EnumMember& member : members) {
+    binary::EnumMeta::Member binaryMember{};
+    if (member.constant != nullptr) {
+      int64_t value = 0;
+      bool isUnsigned = false;
+      parseInteger(member.constant->value, value, isUnsigned);
+      binaryMember.isConstant = true;
+      binaryMember.constant =
+          this->createInteger(member.constant, value, isUnsigned);
+    } else {
+      binaryMember.name = this->heapWriter.push_string(member.name);
+      binaryMember.constant._value = member.value;
     }
-  };
-  addFields(meta->swiftNameFields);
-  addFields(meta->fullNameFields);
+    binaryStruct._members.push_back(binaryMember);
+  }
 
   this->file->registerInGlobalTables(*meta,
                                      binaryStruct.save(this->heapWriter));
-}
-
-// False when the text is anything but a decimal integer of up to 64 bits.
-static bool parseInteger(const std::string& text, int64_t& value,
-                         bool& isUnsigned) {
-  value = std::strtoll(text.c_str(), nullptr, 10);
-  isUnsigned = false;
-  if (std::to_string(value) == text) {
-    return true;
+  for (size_t i = 0; i < members.size(); i++) {
+    if (members[i].constant != nullptr) {
+      this->file->registerInGlobalTables(*members[i].constant,
+                                         binaryStruct._members[i].offset);
+    }
   }
-  uint64_t unsignedValue = std::strtoull(text.c_str(), nullptr, 10);
-  value = (int64_t)unsignedValue;
-  isUnsigned = true;
-  return std::to_string(unsignedValue) == text;
 }
 
 void binary::BinarySerializer::serializeValue(::Meta::Meta* meta,
@@ -575,13 +652,8 @@ void binary::BinarySerializer::serializeValue(::Meta::Meta* meta,
   int64_t integer = 0;
   bool isUnsigned = false;
   if (parseInteger(value, integer, isUnsigned)) {
-    binary::IntegerMeta binaryStruct;
-    serializeBase(meta, binaryStruct);
-    if (isUnsigned) {
-      binaryStruct._flags |= BinaryFlags::JsCodeIsUnsigned;
-    }
-    binaryStruct._value = integer;
-    offset = binaryStruct.save(this->heapWriter);
+    offset =
+        this->createInteger(meta, integer, isUnsigned).save(this->heapWriter);
   } else {
     binary::JsCodeMeta binaryStruct;
     serializeBase(meta, binaryStruct);
@@ -609,7 +681,9 @@ void binary::BinarySerializer::visit(::Meta::VarMeta* meta)
 
 void binary::BinarySerializer::visit(::Meta::EnumConstantMeta* meta)
 {
-  this->serializeValue(meta, meta->value);
+  if (this->constantsInEnums.count(meta) == 0) {
+    this->serializeValue(meta, meta->value);
+  }
 }
 
 void binary::BinarySerializer::visit(::Meta::PropertyMeta* meta)

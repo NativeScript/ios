@@ -38,11 +38,26 @@ binary::MetaFileOffset binary::IntegerMeta::save(BinaryWriter& writer) {
 
 binary::MetaFileOffset binary::EnumMeta::save(BinaryWriter& writer) {
   binary::MetaFileOffset offset = Meta::save(writer);
-  writer.push_varint(this->_fields.size());
-  for (const std::pair<MetaFileOffset, int64_t>& field : this->_fields) {
-    writer.push_pointer(field.first);
-    writer.push_signedVarint(field.second);
+  size_t next = 0;
+  while (next < this->_members.size()) {
+    bool isConstant = this->_members[next].isConstant;
+    size_t end = next;
+    while (end < this->_members.size() &&
+           this->_members[end].isConstant == isConstant) {
+      end++;
+    }
+    writer.push_varint((uint64_t)(end - next) << 1 | (isConstant ? 1 : 0));
+    for (; next < end; next++) {
+      Member& member = this->_members[next];
+      if (isConstant) {
+        member.offset = member.constant.save(writer);
+      } else {
+        writer.push_pointer(member.name);
+        writer.push_signedVarint(member.constant._value);
+      }
+    }
   }
+  writer.push_varint(0);
   return offset;
 }
 

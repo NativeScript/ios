@@ -181,7 +181,7 @@ public:
     virtual MetaFileOffset save(BinaryWriter& writer) override;
 };
 
-struct IntegerMeta : Meta {
+struct IntegerMeta final : Meta {
  public:
   IntegerMeta() : Meta(BinaryMetaType::JsCode) {
     this->_flags |= BinaryFlags::JsCodeIsInteger;
@@ -198,8 +198,17 @@ struct EnumMeta : Meta {
     this->_flags |= BinaryFlags::JsCodeIsEnumTable;
   }
 
-  // Names and values
-  std::vector<std::pair<MetaFileOffset, int64_t>> _fields;
+  struct Member {
+    // The global constant the member also is, if any; otherwise only its name
+    // and value count.
+    bool isConstant;
+    IntegerMeta constant;
+    MetaFileOffset name;
+    // Where \c save wrote the constant
+    MetaFileOffset offset;
+  };
+
+  std::vector<Member> _members;
 
   virtual MetaFileOffset save(BinaryWriter& writer) override;
 };
