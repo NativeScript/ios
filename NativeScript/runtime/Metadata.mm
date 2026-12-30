@@ -55,23 +55,25 @@ bool MetaHeader::isAvailable() const {
 // MethodMeta class
 SEL MethodMeta::resolveSelector() const {
   SelectorCache& cache = selectorCache();
-  const ModuleMeta* module = nullptr;
-  {
-    SpinLock lock(cache.mutex);
-    auto it = cache.unloadedModules.find(this);
-    if (it != cache.unloadedModules.end()) {
+  SEL selector = this->registerSelector();
+  const ModuleMeta* loaded = nullptr;
+  while (true) {
+    const ModuleMeta* module = nullptr;
+    {
+      SpinLock lock(cache.mutex);
+      auto it = cache.unloadedModules.find(this);
+      // Another thread can record a framework until the selector is cached.
+      if (it == cache.unloadedModules.end() || it->second == loaded) {
+        cache.unloadedModules.erase(this);
+        cache.selectors.emplace(this, selector);
+        return selector;
+      }
       module = it->second;
     }
-  }
-  if (module != nullptr) {
     // Not under the lock: loading runs image initializers.
     SymbolLoader::instance().ensureModule(module);
+    loaded = module;
   }
-  SEL selector = this->registerSelector();
-  SpinLock lock(cache.mutex);
-  cache.unloadedModules.erase(this);
-  cache.selectors.emplace(this, selector);
-  return selector;
 }
 
 void MethodMeta::loadBeforeUse(const ModuleMeta* module) const {
