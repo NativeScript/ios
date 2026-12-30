@@ -48,6 +48,7 @@ void Console::Init(Local<Context> context) {
   tns::Assert(success, isolate);
 
   Console::AttachLogFunction(context, console, "log");
+  Console::AttachLogFunction(context, console, "debug");
   Console::AttachLogFunction(context, console, "info");
   Console::AttachLogFunction(context, console, "error");
   Console::AttachLogFunction(context, console, "warn");
@@ -517,6 +518,8 @@ v8_inspector::ConsoleAPIType Console::VerbosityToInspectorMethod(
     return ConsoleAPIType::kError;
   } else if (level == "warn") {
     return ConsoleAPIType::kWarning;
+  } else if (level == "debug") {
+    return ConsoleAPIType::kDebug;
   } else if (level == "info") {
     return ConsoleAPIType::kInfo;
   } else if (level == "trace") {
