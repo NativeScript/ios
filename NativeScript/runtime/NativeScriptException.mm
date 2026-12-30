@@ -1002,7 +1002,7 @@ void NativeScriptException::ShowErrorModal(Isolate* isolate, const std::string& 
 }
 
 void NativeScriptException::SubmitConsoleErrorPayload(Isolate* isolate,
-                                                      const std::string& payload) {
+                                                      const std::string& rawPayload) {
   if (!RuntimeConfig.IsDebug) {
     return;
   }
@@ -1010,6 +1010,9 @@ void NativeScriptException::SubmitConsoleErrorPayload(Isolate* isolate,
   if (!Runtime::showErrorDisplay()) {
     return;
   }
+
+  // Runs JS, so it must happen before gErrorDisplayMutex is taken.
+  const std::string payload = tns::RemapStackTraceIfAvailable(isolate, rawPayload);
 
   PendingErrorDisplay stateSnapshot;
   bool presentNow = false;
@@ -1118,7 +1121,6 @@ static void PresentFallbackIfNeeded(uint64_t ticket) {
 
 static std::string ResolveDisplayStack(const PendingErrorDisplay& state) {
   // Deterministic preference: canonicalStack > consolePayload > rawStack > message
-  // Remap when possible so the UI matches terminal output.
   if (!state.canonicalStack.empty()) {
     return state.canonicalStack;
   }
@@ -1206,8 +1208,8 @@ static void RenderErrorModalUI(v8::Isolate* isolate, const std::string& title,
     stackForModal = message;
   }
 
-  // Final guard: remap here as well so the UI always matches the terminal output,
-  // even if earlier stages missed remapping due to timing.
+  // Not every path into the modal has remapped its stack; already-mapped frames
+  // pass through unchanged.
   if (isolate != nullptr) {
     std::string maybeRemapped = tns::RemapStackTraceIfAvailable(isolate, stackForModal);
     if (!maybeRemapped.empty()) {

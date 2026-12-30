@@ -163,21 +163,17 @@ void Console::LogCallback(const FunctionCallbackInfo<Value>& args) {
   Local<v8::String> data = args.Data().As<v8::String>();
   std::string verbosityLevel = tns::ToString(isolate, data);
 
-  // Compute remapped payload ONCE and use it for both the modal and terminal
-  // so they always match exactly.
+  // Frames are logged as the engine reports them: the CLI and DevTools map
+  // them through the source maps on the host, and remapping on the device
+  // would load and keep every map in the app's heap.
   bool hasStackTrace = isStackFrame(stringResult);
-  std::string processedStringResult = stringResult;
-  if (hasStackTrace) {
-    processedStringResult =
-        tns::RemapStackTraceIfAvailable(isolate, processedStringResult);
-  }
 
   std::string verbosityLevelUpper = verbosityLevel;
   std::transform(verbosityLevelUpper.begin(), verbosityLevelUpper.end(),
                  verbosityLevelUpper.begin(), ::toupper);
 
   std::stringstream ss;
-  ss << processedStringResult;
+  ss << stringResult;
 
   if (verbosityLevel == "trace") {
     std::string stacktrace = tns::GetStackTrace(isolate);

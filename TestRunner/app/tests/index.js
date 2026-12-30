@@ -216,6 +216,7 @@ require("./EscapeExceptionTests");
 // Runtime builtins keep working when app code replaces the intrinsics they use
 require("./PrimordialsTests");
 require("./InspectTests");
+require("./ConsoleTests");
 require("./RunScriptStringTests");
 
 require("./PerformanceTests");
