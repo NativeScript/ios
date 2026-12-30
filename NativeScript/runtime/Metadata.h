@@ -1030,15 +1030,6 @@ public:
       return this->resolveSelector();
     }
 
-    /// Whether selector() still has a framework to load, so that nothing is
-    /// known about the method being implemented: see
-    /// UnloadedModules::AssumeImplemented.
-    inline bool isAssumedImplemented() const {
-      SelectorCache& cache = selectorCache();
-      SpinLock lock(cache.mutex);
-      return cache.unloadedModules.find(this) != cache.unloadedModules.end();
-    }
-
     // just a more convenient way to get the selector of method
     inline const char* selectorAsString() const {
       return this->isImpliedSetter() ? sel_getName(this->registerSelector())
@@ -1082,10 +1073,13 @@ public:
                  : "";
     }
 
-    /// `owner` is the class or protocol that lists this method.
-    bool isImplementedInClass(
-        Class klass, bool isStatic, const BaseClassMeta& owner,
-        UnloadedModules unloaded = UnloadedModules::Load) const;
+    /// `owner` is the class or protocol that lists this method. `isAssumed`
+    /// is set to true if the answer is only an assumption: see
+    /// UnloadedModules::AssumeImplemented.
+    bool isImplementedInClass(Class klass, bool isStatic,
+                              const BaseClassMeta& owner,
+                              UnloadedModules unloaded = UnloadedModules::Load,
+                              bool* isAssumed = nullptr) const;
     inline bool isAvailableInClass(
         Class klass, bool isStatic, const BaseClassMeta& owner,
         UnloadedModules unloaded = UnloadedModules::Load) const {
@@ -1186,12 +1180,16 @@ struct PropertyMeta : MemberMeta {
   }
 
   /// `owner` is the class or protocol that lists this property.
+  /// `getterIsAssumed` is set to true if the getter is only assumed to be
+  /// implemented: see UnloadedModules::AssumeImplemented.
   inline bool isImplementedInClass(
       Class klass, bool isStatic, const BaseClassMeta& owner,
-      UnloadedModules unloaded = UnloadedModules::Load) const {
+      UnloadedModules unloaded = UnloadedModules::Load,
+      bool* getterIsAssumed = nullptr) const {
     bool getterAvailable =
         this->hasGetter() &&
-        this->getter()->isImplementedInClass(klass, isStatic, owner, unloaded);
+        this->getter()->isImplementedInClass(klass, isStatic, owner, unloaded,
+                                             getterIsAssumed);
     bool setterAvailable =
         this->hasSetter() &&
         this->setter()->isImplementedInClass(klass, isStatic, owner, unloaded);
@@ -1200,18 +1198,22 @@ struct PropertyMeta : MemberMeta {
 
   inline bool isAvailableInClass(
       Class klass, bool isStatic, const BaseClassMeta& owner,
-      UnloadedModules unloaded = UnloadedModules::Load) const {
+      UnloadedModules unloaded = UnloadedModules::Load,
+      bool* getterIsAssumed = nullptr) const {
     return this->isAvailable() &&
-           this->isImplementedInClass(klass, isStatic, owner, unloaded);
+           this->isImplementedInClass(klass, isStatic, owner, unloaded,
+                                      getterIsAssumed);
   }
 
   inline bool isAvailableInClasses(
       KnownUnknownClassPair klasses, bool isStatic, const BaseClassMeta& owner,
-      UnloadedModules unloaded = UnloadedModules::Load) const {
-    return this->isAvailableInClass(klasses.known, isStatic, owner, unloaded) ||
+      UnloadedModules unloaded = UnloadedModules::Load,
+      bool* getterIsAssumed = nullptr) const {
+    return this->isAvailableInClass(klasses.known, isStatic, owner, unloaded,
+                                    getterIsAssumed) ||
            (klasses.unknown != nullptr &&
-            this->isAvailableInClass(klasses.unknown, isStatic, owner,
-                                     unloaded));
+            this->isAvailableInClass(klasses.unknown, isStatic, owner, unloaded,
+                                     getterIsAssumed));
   }
 
  private:

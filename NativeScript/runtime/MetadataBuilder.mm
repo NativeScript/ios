@@ -1340,7 +1340,9 @@ void MetadataBuilder::RegisterInstanceProperties(
 
   for (auto it = meta->instanceProps->begin(); it != meta->instanceProps->end(); it++) {
     const PropertyMeta* propMeta = (*it).valuePtr();
-    if (!propMeta->isAvailableInClasses(pair, false, *meta, UnloadedModules::AssumeImplemented)) {
+    bool getterIsAssumed = false;
+    if (!propMeta->isAvailableInClasses(pair, false, *meta, UnloadedModules::AssumeImplemented,
+                                        &getterIsAssumed)) {
       continue;
     }
 
@@ -1356,7 +1358,7 @@ void MetadataBuilder::RegisterInstanceProperties(
     auto propertiesIt = names.find(propertyName);
     if (accessors > 0 && (propertiesIt == names.end() || propertiesIt->second < accessors)) {
       CacheItem<PropertyMeta>* item = new CacheItem<PropertyMeta>(propMeta, className);
-      item->getterIsAssumed_ = propMeta->hasGetter() && propMeta->getter()->isAssumedImplemented();
+      item->getterIsAssumed_ = getterIsAssumed;
       Caches::Get(isolate)->registerCacheBoundObject(item);
       Local<External> ext = External::New(isolate, item, v8::kExternalPointerTypeTagDefault);
       Local<FunctionTemplate> getter = FunctionTemplate::New(isolate, PropertyGetterCallback, ext);
@@ -1463,7 +1465,9 @@ void MetadataBuilder::RegisterStaticProperties(
 
   for (auto it = meta->staticProps->begin(); it != meta->staticProps->end(); it++) {
     const PropertyMeta* propMeta = (*it).valuePtr();
-    if (!propMeta->isAvailableInClasses(pair, true, *meta, UnloadedModules::AssumeImplemented)) {
+    bool getterIsAssumed = false;
+    if (!propMeta->isAvailableInClasses(pair, true, *meta, UnloadedModules::AssumeImplemented,
+                                        &getterIsAssumed)) {
       continue;
     }
 
@@ -1480,7 +1484,7 @@ void MetadataBuilder::RegisterStaticProperties(
     auto propertiesIt = names.find(propertyName);
     if (accessors > 0 && (propertiesIt == names.end() || propertiesIt->second < accessors)) {
       CacheItem<PropertyMeta>* item = new CacheItem<PropertyMeta>(propMeta, className);
-      item->getterIsAssumed_ = propMeta->hasGetter() && propMeta->getter()->isAssumedImplemented();
+      item->getterIsAssumed_ = getterIsAssumed;
       Caches::Get(isolate)->registerCacheBoundObject(item);
       Local<External> ext = External::New(isolate, item, v8::kExternalPointerTypeTagDefault);
 

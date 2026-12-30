@@ -85,7 +85,7 @@ void MethodMeta::loadBeforeUse(const ModuleMeta* module) const {
 }
 
 bool MethodMeta::isImplementedInClass(Class klass, bool isStatic, const BaseClassMeta& owner,
-                                      UnloadedModules unloaded) const {
+                                      UnloadedModules unloaded, bool* isAssumed) const {
   SEL selector = this->registerSelector();
   if (klass != nullptr && (isStatic ? [klass respondsToSelector:selector]
                                     : [klass instancesRespondToSelector:selector])) {
@@ -97,6 +97,9 @@ bool MethodMeta::isImplementedInClass(Class klass, bool isStatic, const BaseClas
   if (unloaded == UnloadedModules::AssumeImplemented &&
       SymbolLoader::instance().isUnloadedSystemFramework(module)) {
     this->loadBeforeUse(module);
+    if (isAssumed != nullptr) {
+      *isAssumed = true;
+    }
     return true;
   }
 
