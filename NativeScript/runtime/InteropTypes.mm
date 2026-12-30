@@ -242,7 +242,7 @@ void Interop::RegisterLoadFrameworkFunction(Local<Context> context, Local<Object
       v8::Function::New(context, [](const FunctionCallbackInfo<Value>& info) {
         Isolate* isolate = info.GetIsolate();
         std::string name = info[0]->IsString() ? tns::ToString(isolate, info[0]) : "";
-        if (name.empty() || name.find('/') != std::string::npos) {
+        if (name.empty() || name.find_first_of(std::string_view("/\0", 2)) != std::string::npos) {
           isolate->ThrowException(Exception::TypeError(tns::ToV8String(
               isolate, "loadFramework expects the name of a framework, such as 'PencilKit'")));
           return;

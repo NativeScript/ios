@@ -1067,7 +1067,7 @@ if (loadFramework("PencilKit")) {
 ```
 
 - `name` has no path or extension. Anything but a non-empty string without `/`
-  throws a `TypeError`.
+  or NUL throws a `TypeError`.
 - The framework can be the system's or one embedded in the app, and does not
   have to be in the app's metadata. A static framework, which is part of the
   app's executable, counts as loaded.

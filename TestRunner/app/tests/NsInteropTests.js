@@ -108,7 +108,7 @@ describe("ns:interop/ios", function () {
     });
 
     it("rejects what is not a framework name", function () {
-        [undefined, null, "", 1, {}, "UIKit.framework/UIKit", "../UIKit"].forEach(function (name) {
+        [undefined, null, "", 1, {}, "UIKit.framework/UIKit", "../UIKit", "UIKit\0NoSuchFramework"].forEach(function (name) {
             expect(function () {
                 nsInteropIos.loadFramework(name);
             }).toThrowError(TypeError, "loadFramework expects the name of a framework, such as 'PencilKit'");
