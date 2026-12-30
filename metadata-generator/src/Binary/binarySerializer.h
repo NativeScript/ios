@@ -5,8 +5,8 @@
 #include <unordered_set>
 
 #include "Meta/MetaEntities.h"
+#include "binaryFormat.h"
 #include "binaryTypeEncodingSerializer.h"
-#include "metaFile.h"
 
 namespace binary {
 /*
@@ -70,6 +70,9 @@ private:
 
     // A declaration that stands for a compile-time value, given as JS source.
     void serializeValue(::Meta::Meta* meta, const std::string& value);
+
+    void registerInGlobalTables(const ::Meta::Meta& meta,
+                                MetaFileOffset offset);
 
     void serializeRecord(::Meta::RecordMeta* Meta, binary::RecordMeta& binaryMetaStruct);
 

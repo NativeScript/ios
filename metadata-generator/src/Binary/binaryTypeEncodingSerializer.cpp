@@ -3,7 +3,6 @@
 #include <llvm/ADT/STLExtras.h>
 
 #include "../Meta/MetaEntities.h"
-#include "metaFile.h"
 
 // An interface reference with no protocols is by far the common case, so it is
 // encoded as a 2-byte index into the class name table instead of a name pointer
@@ -43,7 +42,7 @@ binary::MetaFileOffset binary::BinaryTypeEncodingSerializer::writeList(
 
 std::string binary::BinaryTypeEncodingSerializer::encode(
     const std::vector<unique_ptr<binary::TypeEncoding> >& encodings) {
-  auto scratch = std::make_shared<utils::MemoryStream>();
+  auto scratch = std::make_shared<binary::Bytes>();
   binary::BinaryWriter scratchWriter(scratch);
   writeList(encodings, scratchWriter);
   return std::string(scratch->begin(), scratch->end());

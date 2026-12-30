@@ -1,14 +1,8 @@
 set(GENERATOR_HEADERS
-    Binary/binaryHashtable.h
-    Binary/binaryOperation.h
-    Binary/binaryReader.h
+    Binary/binaryFormat.h
     Binary/binarySerializer.h
     Binary/binarySerializerPrivate.h
-    Binary/binaryStringTable.h
-    Binary/binaryStructures.h
     Binary/binaryTypeEncodingSerializer.h
-    Binary/binaryWriter.h
-    Binary/metaFile.h
     HeadersParser/Parser.h
     Meta/CreationException.h
     Meta/DeclarationConverterVisitor.h
@@ -29,25 +23,15 @@ set(GENERATOR_HEADERS
     Meta/ValidateMetaTypeVisitor.h
     TypeScript/DefinitionWriter.h
     TypeScript/DocSetManager.h
-    Utils/fileStream.h
-    Utils/memoryStream.h
     Utils/Noncopyable.h
-    Utils/stream.h
-    Utils/StringHasher.h
     Utils/StringUtils.h
     Yaml/MetaYamlTraits.h
     Yaml/YamlSerializer.h
 )
 
 set(GENERATOR_SOURCES
-    Binary/binaryHashtable.cpp
-    Binary/binaryReader.cpp
     Binary/binarySerializer.cpp
-    Binary/binaryStringTable.cpp
-    Binary/binaryStructures.cpp
     Binary/binaryTypeEncodingSerializer.cpp
-    Binary/binaryWriter.cpp
-    Binary/metaFile.cpp
     HeadersParser/Parser.cpp
     main.cpp
     Meta/DeclarationConverterVisitor.cpp
@@ -65,14 +49,13 @@ set(GENERATOR_SOURCES
     Meta/ValidateMetaTypeVisitor.cpp
     TypeScript/DefinitionWriter.cpp
     TypeScript/DocSetManager.cpp
-    Utils/fileStream.cpp
-    Utils/memoryStream.cpp
 )
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR} ${LIBXML2_INCLUDE_DIR})
 
 add_executable(objc-metadata-generator ${GENERATOR_HEADERS} ${GENERATOR_SOURCES})
 target_link_libraries(objc-metadata-generator
+    metagen_format
     ${LLVM_LINKER_FLAGS}
     ${LIBXML2_LIBRARIES}
 )
