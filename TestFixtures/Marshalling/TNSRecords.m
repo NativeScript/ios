@@ -505,3 +505,64 @@ CGRect getStructFromCallback(CGRect (*f)()) {
     CGRect rect = f();
     return rect;
 }
+
+TNSPackedStruct getPackedStruct() { return (TNSPackedStruct){1, 2.5, 3, {4, 5}}; }
+
+double sumPackedStruct(TNSPackedStruct value) {
+  return value.a + value.b + value.c + value.inner.d + value.inner.e;
+}
+
+TNSStructWithPackedPart getStructWithPackedPart() {
+  return (TNSStructWithPackedPart){1, {2, 300000}, 4};
+}
+
+int64_t sumStructWithPackedPart(TNSStructWithPackedPart value) {
+  return (int64_t)value.a + value.part.b + value.part.c + value.d;
+}
+
+TNSBitfieldStruct getBitfieldStruct() {
+  return (TNSBitfieldStruct){
+      .a = 5, .b = -7, .c = true, .wide = 1ULL << 49 | 3, .tail = -2, .number = 1.5};
+}
+
+NSString* describeBitfieldStruct(TNSBitfieldStruct value) {
+  return [NSString stringWithFormat:@"%u %d %d %llu %d %g", value.a, value.b, value.c,
+                                    (unsigned long long)value.wide, value.tail, value.number];
+}
+
+TNSPaddedStruct getPaddedStruct(uint8_t padding) {
+  TNSPaddedStruct result;
+  memset(&result, padding, sizeof(result));
+  result.a = 1.5;
+  result.b = 2;
+  return result;
+}
+
+double sumPaddedStructs(TNSPaddedStruct* values, int32_t count) {
+  double result = 0;
+  for (int32_t i = 0; i < count; i++) {
+    result += values[i].a + values[i].b;
+  }
+  return result;
+}
+
+NSString* describeStructAroundStructs(TNSStructAroundStructs* value) {
+  return [NSString stringWithFormat:@"%d %g %g %d %d %d %d %lld %d %d %d %d %d", value->a,
+                                    value->b.d1, value->b.d2, value->c, value->d.x, value->d.y,
+                                    value->e == NULL ? 0 : *value->e, value->h.f, value->h.g,
+                                    value->i, value->j[0], value->j[1], value->k];
+}
+
+TNSStructWithFlexibleArray* getStructWithFlexibleArray() {
+  static struct {
+    int32_t count;
+    int16_t items[3];
+  } value = {3, {10, 20, 30}};
+  return (TNSStructWithFlexibleArray*)&value;
+}
+
+TNSStructAroundVector getStructAroundVector() { return (TNSStructAroundVector){1, {2, 3, 4}, 5}; }
+
+float sumStructAroundVector(TNSStructAroundVector value) {
+  return value.a + value.b.x + value.b.y + value.b.z + value.c;
+}

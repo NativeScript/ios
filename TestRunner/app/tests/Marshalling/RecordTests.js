@@ -629,4 +629,98 @@ describe(module.id, function () {
             expect(echoed.y).toBe(i + 1);
         }
     });
+
+    it("reads, writes and passes packed structs", function () {
+        expect(interop.sizeof(TNSPackedStruct)).toBe(19);
+        var record = getPackedStruct();
+        expect([record.a, record.b, record.c, record.inner.d, record.inner.e]).toEqual([1, 2.5, 3, 4, 5]);
+        expect(sumPackedStruct(record)).toBe(15.5);
+        record.b = 100;
+        record.inner.e = 70000;
+        expect(sumPackedStruct(record)).toBe(70108);
+        expect(sumPackedStruct({ a: 1, b: 2, c: 3, inner: { d: 4, e: 5 } })).toBe(15);
+    });
+
+    it("lays out a packed anonymous struct inside another one", function () {
+        expect(interop.sizeof(TNSStructWithPackedPart)).toBe(12);
+        var record = getStructWithPackedPart();
+        expect([record.a, record.part.b, record.part.c, record.d]).toEqual([1, 2, 300000, 4]);
+        expect(sumStructWithPackedPart(new TNSStructWithPackedPart({ a: 1, part: { b: 1, c: 1000 }, d: 5 }))).toBe(1007);
+    });
+
+    it("reads, writes and passes bitfields", function () {
+        expect(interop.sizeof(TNSBitfieldStruct)).toBe(16);
+        var record = getBitfieldStruct();
+        expect([record.a, record.b, record.c, record.wide, record.tail, record.number])
+            .toEqual([5, -7, true, Math.pow(2, 49) + 3, -2, 1.5]);
+        expect(describeBitfieldStruct(record)).toBe("5 -7 1 562949953421315 -2 1.5");
+
+        record.b = 15;
+        record.c = false;
+        record.a = 9;
+        expect(describeBitfieldStruct(record)).toBe("1 15 0 562949953421315 -2 1.5");
+        expect(describeBitfieldStruct({ a: 7, b: -16, c: true, wide: 6, tail: 7, number: 0.5 })).toBe("7 -16 1 6 7 0.5");
+        expect(describeBitfieldStruct(new TNSBitfieldStruct())).toBe("0 0 0 0 0 0");
+    });
+
+    it("reads the bitfields of NSDecimal", function () {
+        var decimal = NSDecimalNumber.decimalNumberWithString("-12.5").decimalValue;
+        expect([decimal._exponent, decimal._length, decimal._isNegative]).toEqual([-1, 1, 1]);
+        expect(decimal._mantissa[0]).toBe(125);
+        expect(NSDecimalNumber.decimalNumberWithDecimal(decimal).stringValue).toBe("-12.5");
+    });
+
+    it("counts the padding at the end of a struct in its size", function () {
+        expect(interop.sizeof(TNSPaddedStruct)).toBe(16);
+        var buffer = new ArrayBuffer(32);
+        var view = new DataView(buffer);
+        view.setFloat64(0, 1, true);
+        view.setInt32(8, 2, true);
+        view.setFloat64(16, 3, true);
+        view.setInt32(24, 4, true);
+        expect(sumPaddedStructs(interop.handleof(buffer), 2)).toBe(10);
+        var second = TNSPaddedStruct(interop.handleof(buffer).add(interop.sizeof(TNSPaddedStruct)));
+        expect([second.a, second.b]).toEqual([3, 4]);
+    });
+
+    it("ignores padding when it compares structs", function () {
+        expect(TNSPaddedStruct.equals(getPaddedStruct(0), getPaddedStruct(255))).toBe(true);
+        expect(TNSPaddedStruct.equals(getPaddedStruct(255), { a: 1.5, b: 2 })).toBe(true);
+        expect(TNSPaddedStruct.equals(getPaddedStruct(0), { a: 1.5, b: 3 })).toBe(false);
+        expect(TNSBitfieldStruct.equals(getBitfieldStruct(), getBitfieldStruct())).toBe(true);
+        expect(TNSBitfieldStruct.equals(getBitfieldStruct(), { a: 5 })).toBe(false);
+    });
+
+    it("initializes every field at its own offset", function () {
+        var number = new interop.Reference(interop.types.int32, 9);
+        var literal = {
+            a: 1, b: { d1: 2.5, d2: 3.5 }, c: 4, d: { x: 5, y: 6 }, e: number,
+            h: { f: 7, g: 8 }, i: true, j: [10, 11], k: 12
+        };
+        var expected = "1 2.5 3.5 4 5 6 9 7 8 1 10 11 12";
+        var record = new TNSStructAroundStructs(literal);
+        expect(describeStructAroundStructs(record)).toBe(expected);
+        expect(describeStructAroundStructs(literal)).toBe(expected);
+        expect(describeStructAroundStructs(new TNSStructAroundStructs({ k: 1, j: [2] }))).toBe("0 0 0 0 0 0 0 0 0 0 2 0 1");
+    });
+
+    it("gives the address of an array field without a length", function () {
+        expect(interop.sizeof(TNSStructWithFlexibleArray)).toBe(4);
+        var record = getStructWithFlexibleArray().value;
+        expect(record.count).toBe(3);
+        var pointer = interop.handleof(getStructWithFlexibleArray());
+        record = TNSStructWithFlexibleArray(pointer);
+        var items = new interop.Reference(interop.types.int16, record.items);
+        expect([items[0], items[1], items[2]]).toEqual([10, 20, 30]);
+        expect(function () { record.items = [1]; }).toThrowError(TypeError);
+        expect(new TNSStructWithFlexibleArray({ count: 2 }).count).toBe(2);
+    });
+
+    it("lays out a vector of three floats like one of four", function () {
+        expect(interop.sizeof(TNSStructAroundVector)).toBe(48);
+        var record = getStructAroundVector();
+        expect([record.a, record.b[0], record.b[1], record.b[2], record.c]).toEqual([1, 2, 3, 4, 5]);
+        record.c = 10;
+        expect(sumStructAroundVector(record)).toBe(20);
+    });
 });

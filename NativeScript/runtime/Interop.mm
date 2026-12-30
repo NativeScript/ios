@@ -1100,19 +1100,45 @@ Local<Value> Interop::StructToValue(Local<Context> context, void* result,
                                       parentStruct);
 }
 
-void Interop::InitializeStruct(Local<Context> context, void* destBuffer,
-                               const std::vector<StructField>& fields, Local<Value> inititalizer) {
-  ptrdiff_t position = 0;
-  Interop::InitializeStruct(context, destBuffer, fields, inititalizer, position);
+uint64_t Interop::ReadBitfield(const void* structData, const StructField& field) {
+  int width = field.BitWidth();
+  int shift = field.OffsetInBits() % 8;
+  unsigned __int128 bits = 0;
+  memcpy(&bits, static_cast<const uint8_t*>(structData) + field.Offset(), (shift + width + 7) / 8);
+  uint64_t value = width == 0 ? 0 : (uint64_t)(bits >> shift) & (~0ULL >> (64 - width));
+
+  switch (field.Encoding()->type) {
+    case BinaryTypeEncodingType::CharEncoding:
+    case BinaryTypeEncodingType::ShortEncoding:
+    case BinaryTypeEncodingType::IntEncoding:
+    case BinaryTypeEncodingType::LongEncoding:
+    case BinaryTypeEncodingType::LongLongEncoding:
+      if (width > 0 && (value >> (width - 1) & 1)) {
+        value |= width == 64 ? 0 : ~0ULL << width;
+      }
+      break;
+    default:
+      break;
+  }
+  return value;
+}
+
+void Interop::WriteBitfield(void* structData, const StructField& field, uint64_t value) {
+  int width = field.BitWidth();
+  int shift = field.OffsetInBits() % 8;
+  size_t size = (shift + width + 7) / 8;
+  uint8_t* data = static_cast<uint8_t*>(structData) + field.Offset();
+  unsigned __int128 mask = (((unsigned __int128)1 << width) - 1) << shift;
+  unsigned __int128 bits = 0;
+  memcpy(&bits, data, size);
+  bits = (bits & ~mask) | ((unsigned __int128)value << shift & mask);
+  memcpy(data, &bits, size);
 }
 
 void Interop::InitializeStruct(Local<Context> context, void* destBuffer,
-                               const std::vector<StructField>& fields, Local<Value> inititalizer,
-                               ptrdiff_t& position) {
+                               const std::vector<StructField>& fields, Local<Value> inititalizer) {
   Isolate* isolate = v8::Isolate::GetCurrent();
-  for (auto it = fields.begin(); it != fields.end(); it++) {
-    const StructField& field = *it;
-
+  for (const StructField& field : fields) {
     Local<Value> value;
     if (!inititalizer.IsEmpty() && !inititalizer->IsNullOrUndefined() && inititalizer->IsObject()) {
       TryCatch tc(isolate);
@@ -1123,89 +1149,114 @@ void Interop::InitializeStruct(Local<Context> context, void* destBuffer,
       }
     }
 
-    BinaryTypeEncodingType type = field.Encoding()->type;
-
-    if (type == BinaryTypeEncodingType::StructDeclarationReference) {
-      const StructInfo& nestedStructInfo = FFICall::GetStructInfo(field.Encoding());
-      Interop::InitializeStruct(context, destBuffer, nestedStructInfo.Fields(), value, position);
-      position += nestedStructInfo.FFIType()->size;
-    } else if (type == BinaryTypeEncodingType::AnonymousStructEncoding) {
-      const StructInfo& nestedStructInfo = FFICall::GetStructInfo(field.Encoding());
-      ptrdiff_t offset = position + field.Offset();
-      uint8_t* dst = (uint8_t*)destBuffer + offset;
-      Interop::InitializeStruct(context, dst, nestedStructInfo.Fields(), value, position);
-      position += nestedStructInfo.FFIType()->size;
-    } else if (type == BinaryTypeEncodingType::ConstantArrayEncoding) {
-      const TypeEncoding* innerType = field.Encoding()->details.constantArray.getInnerType();
-      size_t elementSize = FFICall::GetTypeSize(innerType);
-      uint32_t length = field.Encoding()->details.constantArray.size;
-      ptrdiff_t offset = position + field.Offset();
-
-      Local<Value> valueTarget = tns::UnwrapProxy(value);
-      if (value.IsEmpty()) {
-        position += length;
-      } else if (!valueTarget.IsEmpty() && valueTarget->IsArray()) {
-        Local<v8::Array> array = Interop::ToArray(value.As<Object>());
-        uint32_t min = std::min(length, array->Length());
-        for (uint32_t index = 0; index < min; index++) {
-          Local<Value> element;
-          bool success = array->Get(context, index).ToLocal(&element);
-          tns::Assert(success, isolate);
-          uint8_t* dst = (uint8_t*)destBuffer + offset;
-          Interop::WriteValue(context, innerType, dst, element);
-          offset += elementSize;
-        }
-      } else {
-        void* data = Reference::GetWrappedPointer(context, value, field.Encoding());
-        if (data != nullptr) {
-          uint8_t* dst = (uint8_t*)destBuffer + offset;
-          memcpy(dst, data, length * elementSize);
-        }
-      }
-    } else if (type == BinaryTypeEncodingType::FunctionPointerEncoding) {
-      Interop::WriteValue(context, field.Encoding(), destBuffer, value);
-    } else if (type == BinaryTypeEncodingType::PointerEncoding) {
-      const TypeEncoding* innerType = field.Encoding()->details.pointer.getInnerType();
-      Interop::WriteValue(context, innerType, destBuffer, value);
+    if (field.IsBitfield()) {
+      uint64_t bits = 0;
+      Interop::InitializeStructField(context, &bits, field.Encoding(), value);
+      Interop::WriteBitfield(destBuffer, field, bits);
     } else {
-      ptrdiff_t offset = position + field.Offset();
-
-      if (type == BinaryTypeEncodingType::UCharEncoding) {
-        Interop::SetStructValue<unsigned char>(value, destBuffer, offset);
-      } else if (type == BinaryTypeEncodingType::UShortEncoding) {
-        Interop::SetStructValue<ushort>(value, destBuffer, offset);
-      } else if (type == BinaryTypeEncodingType::ShortEncoding) {
-        Interop::SetStructValue<short>(value, destBuffer, offset);
-      } else if (type == BinaryTypeEncodingType::UIntEncoding) {
-        Interop::SetStructValue<uint>(value, destBuffer, offset);
-      } else if (type == BinaryTypeEncodingType::IntEncoding) {
-        Interop::SetStructValue<int>(value, destBuffer, offset);
-      } else if (type == BinaryTypeEncodingType::ULongEncoding) {
-        Interop::SetStructValue<unsigned long>(value, destBuffer, offset);
-      } else if (type == BinaryTypeEncodingType::LongEncoding) {
-        Interop::SetStructValue<long>(value, destBuffer, offset);
-      } else if (type == BinaryTypeEncodingType::ULongLongEncoding) {
-        Interop::SetStructValue<unsigned long long>(value, destBuffer, offset);
-      } else if (type == BinaryTypeEncodingType::LongLongEncoding) {
-        Interop::SetStructValue<long long>(value, destBuffer, offset);
-      } else if (type == BinaryTypeEncodingType::FloatEncoding) {
-        Interop::SetStructValue<float>(value, destBuffer, offset);
-      } else if (type == BinaryTypeEncodingType::DoubleEncoding) {
-        Interop::SetStructValue<double>(value, destBuffer, offset);
-      } else {
-        // TODO: Unsupported struct field encoding
-        tns::Assert(false, isolate);
-      }
+      Interop::InitializeStructField(context, (uint8_t*)destBuffer + field.Offset(),
+                                     field.Encoding(), value);
     }
   }
 }
 
+void Interop::InitializeStructField(Local<Context> context, void* dest,
+                                    const TypeEncoding* encoding, Local<Value> value) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  bool isMissing = value.IsEmpty() || value->IsNullOrUndefined();
+
+  switch (encoding->type) {
+    case BinaryTypeEncodingType::StructDeclarationReference:
+    case BinaryTypeEncodingType::AnonymousStructEncoding:
+      Interop::InitializeStruct(context, dest, FFICall::GetStructInfo(encoding).Fields(), value);
+      return;
+    case BinaryTypeEncodingType::IncompleteArrayEncoding:
+      // The elements are not part of the struct.
+      return;
+    case BinaryTypeEncodingType::UCharEncoding:
+      Interop::SetStructValue<unsigned char>(value, dest);
+      return;
+    case BinaryTypeEncodingType::UShortEncoding:
+      Interop::SetStructValue<ushort>(value, dest);
+      return;
+    case BinaryTypeEncodingType::ShortEncoding:
+      Interop::SetStructValue<short>(value, dest);
+      return;
+    case BinaryTypeEncodingType::UIntEncoding:
+      Interop::SetStructValue<uint>(value, dest);
+      return;
+    case BinaryTypeEncodingType::IntEncoding:
+      Interop::SetStructValue<int>(value, dest);
+      return;
+    case BinaryTypeEncodingType::ULongEncoding:
+      Interop::SetStructValue<unsigned long>(value, dest);
+      return;
+    case BinaryTypeEncodingType::LongEncoding:
+      Interop::SetStructValue<long>(value, dest);
+      return;
+    case BinaryTypeEncodingType::ULongLongEncoding:
+      Interop::SetStructValue<unsigned long long>(value, dest);
+      return;
+    case BinaryTypeEncodingType::LongLongEncoding:
+      Interop::SetStructValue<long long>(value, dest);
+      return;
+    case BinaryTypeEncodingType::FloatEncoding:
+      Interop::SetStructValue<float>(value, dest);
+      return;
+    case BinaryTypeEncodingType::DoubleEncoding:
+      Interop::SetStructValue<double>(value, dest);
+      return;
+    default:
+      break;
+  }
+
+  size_t size = FFICall::GetTypeSize(encoding, true);
+  if (isMissing) {
+    memset(dest, 0, size);
+    return;
+  }
+
+  switch (encoding->type) {
+    case BinaryTypeEncodingType::ConstantArrayEncoding: {
+      Local<Value> target = tns::UnwrapProxy(value);
+      if (!target.IsEmpty() && target->IsArray()) {
+        const TypeEncoding* innerType = encoding->details.constantArray.getInnerType();
+        size_t elementSize = FFICall::GetTypeSize(innerType, true);
+        uint32_t length = encoding->details.constantArray.size;
+        Local<v8::Array> array = Interop::ToArray(value.As<Object>());
+        memset(dest, 0, size);
+        for (uint32_t index = 0; index < std::min(length, array->Length()); index++) {
+          Local<Value> element;
+          bool success = array->Get(context, index).ToLocal(&element);
+          tns::Assert(success, isolate);
+          Interop::WriteValue(context, innerType, (uint8_t*)dest + index * elementSize, element);
+        }
+      } else if (void* data = Reference::GetWrappedPointer(context, value, encoding)) {
+        memmove(dest, data, size);
+      } else {
+        memset(dest, 0, size);
+      }
+      break;
+    }
+    case BinaryTypeEncodingType::PointerEncoding:
+      if (!Interop::WritePointerField(context, encoding, dest, value)) {
+        throw NativeScriptException(
+            isolate,
+            Exception::TypeError(tns::ToV8String(isolate, kPointerFieldTypeError)).As<Value>(),
+            kPointerFieldTypeError);
+      }
+      break;
+    default:
+      Interop::WriteValue(context, encoding, dest, value);
+  }
+}
+
 template <typename T>
-void Interop::SetStructValue(Local<Value> value, void* destBuffer, ptrdiff_t position) {
+void Interop::SetStructValue(Local<Value> value, void* dest) {
   double result = !value.IsEmpty() && !value->IsNullOrUndefined() && value->IsNumber()
                       ? value.As<Number>()->Value()
                       : 0;
-  *static_cast<T*>((void*)((uint8_t*)destBuffer + position)) = result;
+  *static_cast<T*>(dest) = result;
 }
 
 Local<Value> Interop::GetResultByType(Local<Context> context, BaseDataWrapper* typeWrapper,
@@ -1476,9 +1527,10 @@ Local<Value> Interop::GetResult(Local<Context> context, const TypeEncoding* type
   }
 
   if (typeEncoding->type == BinaryTypeEncodingType::IncompleteArrayEncoding) {
-    // Only parameters have this type (`const id objects[]`), and the C array's length is
-    // another parameter, so the array goes over as a bare pointer to its first element.
-    uint8_t* result = call->GetResult<uint8_t*>();
+    // A parameter (`const id objects[]`) or the end of a struct. Nothing says how long the C
+    // array is, so it goes over as a bare pointer to its first element.
+    uint8_t* result =
+        isStructMember ? static_cast<uint8_t*>(call->ResultBuffer()) : call->GetResult<uint8_t*>();
     if (result == nullptr) {
       return Null(isolate);
     }
@@ -1791,6 +1843,41 @@ bool HasSameStructLayout(const StructInfo& a, const StructInfo& b) {
 
 }  // namespace
 
+bool Interop::WritePointerField(Local<Context> context, const TypeEncoding* encoding, void* dest,
+                                Local<Value> value) {
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  Local<Value> target = tns::UnwrapProxy(value);
+  // A revoked Proxy (empty target) goes to WriteValue, which throws for it.
+  if (target.IsEmpty() || target->IsNullOrUndefined() || IsArrayBufferLike(target)) {
+    Interop::WriteValue(context, encoding, dest, value);
+    return true;
+  }
+
+  BaseDataWrapper* wrapper = tns::GetValue(isolate, target);
+  if (wrapper == nullptr && target->IsObject() && target.As<Object>()->InternalFieldCount() > 0) {
+    // A native object whose wrapper was released: report it, write nothing.
+    tns::GetValueOrReport(isolate, target, "struct field assignment");
+    return true;
+  }
+
+  if (wrapper != nullptr && wrapper->Type() == WrapperType::Struct) {
+    Interop::SetValue(dest, static_cast<StructWrapper*>(wrapper)->Data());
+  } else if (wrapper != nullptr && wrapper->Type() == WrapperType::Reference) {
+    // WriteValue would treat a Reference as an out-parameter and re-point it
+    // at fresh memory; a field stores the address it already wraps.
+    Interop::SetValue(dest, Reference::GetWrappedPointer(context, target, encoding));
+  } else if ((wrapper != nullptr && wrapper->Type() == WrapperType::Pointer) ||
+             (wrapper == nullptr && target->IsObject() &&
+              encoding->details.pointer.getInnerType()->type ==
+                  BinaryTypeEncodingType::StructDeclarationReference)) {
+    // WriteValue snapshots a plain object into a new struct for a struct pointer.
+    Interop::WriteValue(context, encoding, dest, value);
+  } else {
+    return false;
+  }
+  return true;
+}
+
 void Interop::SetStructPropertyValue(Local<Context> context, StructWrapper* wrapper,
                                      const StructField& field, Local<Value> value) {
   if (value.IsEmpty()) {
@@ -1799,7 +1886,9 @@ void Interop::SetStructPropertyValue(Local<Context> context, StructWrapper* wrap
 
   Isolate* isolate = v8::Isolate::GetCurrent();
   uint8_t* data = (uint8_t*)wrapper->Data();
-  uint8_t* destBuffer = data + field.Offset();
+  uint64_t bits = 0;
+  uint8_t* destBuffer =
+      field.IsBitfield() ? reinterpret_cast<uint8_t*>(&bits) : data + field.Offset();
 
   const TypeEncoding* fieldEncoding = field.Encoding();
   switch (fieldEncoding->type) {
@@ -1838,38 +1927,15 @@ void Interop::SetStructPropertyValue(Local<Context> context, StructWrapper* wrap
       Interop::WriteValue(context, fieldEncoding, destBuffer, value);
       break;
     }
+    case BinaryTypeEncodingType::IncompleteArrayEncoding: {
+      isolate->ThrowException(Exception::TypeError(
+          tns::ToV8String(isolate, "An array field without a length cannot be assigned")));
+      return;
+    }
     case BinaryTypeEncodingType::PointerEncoding: {
-      Local<Value> target = tns::UnwrapProxy(value);
-      // A revoked Proxy (empty target) goes to WriteValue, which throws for it.
-      if (target.IsEmpty() || target->IsNullOrUndefined() || IsArrayBufferLike(target)) {
-        Interop::WriteValue(context, fieldEncoding, destBuffer, value);
-        break;
-      }
-
-      BaseDataWrapper* wrapper = tns::GetValue(isolate, target);
-      if (wrapper == nullptr && target->IsObject() &&
-          target.As<Object>()->InternalFieldCount() > 0) {
-        // A native object whose wrapper was released: report it, write nothing.
-        tns::GetValueOrReport(isolate, target, "struct field assignment");
-        return;
-      }
-
-      if (wrapper != nullptr && wrapper->Type() == WrapperType::Struct) {
-        Interop::SetValue(destBuffer, static_cast<StructWrapper*>(wrapper)->Data());
-      } else if (wrapper != nullptr && wrapper->Type() == WrapperType::Reference) {
-        // WriteValue would treat a Reference as an out-parameter and re-point it
-        // at fresh memory; a field stores the address it already wraps.
-        Interop::SetValue(destBuffer, Reference::GetWrappedPointer(context, target, fieldEncoding));
-      } else if ((wrapper != nullptr && wrapper->Type() == WrapperType::Pointer) ||
-                 (wrapper == nullptr && target->IsObject() &&
-                  fieldEncoding->details.pointer.getInnerType()->type ==
-                      BinaryTypeEncodingType::StructDeclarationReference)) {
-        // WriteValue snapshots a plain object into a new struct for a struct pointer.
-        Interop::WriteValue(context, fieldEncoding, destBuffer, value);
-      } else {
-        isolate->ThrowException(Exception::TypeError(tns::ToV8String(
-            isolate,
-            "A pointer field accepts a Pointer, a Reference, a struct, an ArrayBuffer or null")));
+      if (!Interop::WritePointerField(context, fieldEncoding, destBuffer, value)) {
+        isolate->ThrowException(
+            Exception::TypeError(tns::ToV8String(isolate, kPointerFieldTypeError)));
         return;
       }
       break;
@@ -1927,6 +1993,10 @@ void Interop::SetStructPropertyValue(Local<Context> context, StructWrapper* wrap
     default: {
       Interop::WriteValue(context, fieldEncoding, destBuffer, value);
     }
+  }
+
+  if (field.IsBitfield()) {
+    Interop::WriteBitfield(data, field, bits);
   }
 }
 

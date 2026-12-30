@@ -1,5 +1,6 @@
 #include "TypeFactory.h"
 
+#include <clang/AST/RecordLayout.h>
 #include <llvm/ADT/STLExtras.h>
 
 #include "CreationException.h"
@@ -386,6 +387,24 @@ shared_ptr<Type> TypeFactory::createFromEnumType(const clang::EnumType* type) {
   return make_shared<EnumType>(innerType, enumMeta);
 }
 
+metagen::binary::RecordLayout TypeFactory::layoutOf(
+    const clang::RecordDecl& record) {
+  const clang::ASTContext& context = record.getASTContext();
+  const clang::ASTRecordLayout& layout = context.getASTRecordLayout(&record);
+  metagen::binary::RecordLayout result;
+  result.size = layout.getSize().getQuantity();
+  result.alignment = layout.getAlignment().getQuantity();
+  for (const clang::FieldDecl* field : record.fields()) {
+    metagen::binary::RecordLayout::Field fieldLayout;
+    fieldLayout.offsetInBits = layout.getFieldOffset(field->getFieldIndex());
+    if (field->isBitField()) {
+      fieldLayout.bitWidth = field->getBitWidthValue(context);
+    }
+    result.fields.push_back(fieldLayout);
+  }
+  return result;
+}
+
 shared_ptr<Type> TypeFactory::createFromRecordType(
     const clang::RecordType* type) {
   clang::RecordDecl* recordDef = type->getDecl()->getDefinition();
@@ -406,7 +425,7 @@ shared_ptr<Type> TypeFactory::createFromRecordType(
                             this->create(field->getType()).get());
       fields.push_back(fieldMeta);
     }
-    return make_shared<AnonymousStructType>(fields);
+    return make_shared<AnonymousStructType>(fields, layoutOf(*recordDef));
   }
 
   return make_shared<StructType>(

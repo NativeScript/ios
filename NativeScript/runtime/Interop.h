@@ -171,6 +171,12 @@ class Interop {
                                      StructWrapper* wrapper,
                                      const StructField& field,
                                      v8::Local<v8::Value> value);
+  // Sign-extended for a signed type, so that its first bytes are the value as a
+  // field of the declared type.
+  static uint64_t ReadBitfield(const void* structData,
+                               const StructField& field);
+  static void WriteBitfield(void* structData, const StructField& field,
+                            uint64_t value);
   static void InitializeStruct(v8::Local<v8::Context> context, void* destBuffer,
                                const std::vector<StructField>& fields,
                                v8::Local<v8::Value> inititalizer);
@@ -210,12 +216,17 @@ class Interop {
                                const TypeEncoding* typeEncoding,
                                FFIMethodCallback callback, void* userData);
   template <typename T>
-  static void SetStructValue(v8::Local<v8::Value> value, void* destBuffer,
-                             ptrdiff_t position);
-  static void InitializeStruct(v8::Local<v8::Context> context, void* destBuffer,
-                               const std::vector<StructField>& fields,
-                               v8::Local<v8::Value> inititalizer,
-                               ptrdiff_t& position);
+  static void SetStructValue(v8::Local<v8::Value> value, void* dest);
+  static void InitializeStructField(v8::Local<v8::Context> context, void* dest,
+                                    const TypeEncoding* encoding,
+                                    v8::Local<v8::Value> value);
+  static constexpr const char* kPointerFieldTypeError =
+      "A pointer field accepts a Pointer, a Reference, a struct, an "
+      "ArrayBuffer or null";
+  // False for a value a pointer field cannot hold.
+  static bool WritePointerField(v8::Local<v8::Context> context,
+                                const TypeEncoding* encoding, void* dest,
+                                v8::Local<v8::Value> value);
   static bool GetPrimitiveTypes(v8::Local<v8::Context> context,
                                 v8::Local<v8::Object>* cTypes,
                                 v8::Local<v8::Object>* appleTypes);

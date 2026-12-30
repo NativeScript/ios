@@ -257,6 +257,7 @@ public:
 class RecordMeta : public Meta {
 public:
     std::vector<RecordField> fields;
+    metagen::binary::RecordLayout layout;
 };
 
 class StructMeta : public RecordMeta {

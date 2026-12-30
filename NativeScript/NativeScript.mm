@@ -6,6 +6,7 @@
 #include "inspector/JsV8InspectorClient.h"
 #include "runtime/Console.h"
 #include "runtime/Helpers.h"
+#include "runtime/Metadata.h"
 #include "runtime/ModuleInternal.h"
 #include "runtime/NativeScriptException.h"
 #include "runtime/Runtime.h"
@@ -101,6 +102,16 @@ static void* ResolveMetadataPtr(Config* config) {
   throw tns::NativeScriptException("Fatal: " + fatal);
 }
 
+static void* CompatibleMetadataPtr(Config* config) {
+  void* metadata = ResolveMetadataPtr(config);
+  if (const char* reason = tns::MetaFile::incompatibility(metadata)) {
+    std::string fatal = std::string("cannot read the NativeScript metadata: ") + reason + ".";
+    Log(@"Fatal: %s", fatal.c_str());
+    throw tns::NativeScriptException("Fatal: " + fatal);
+  }
+  return metadata;
+}
+
 - (void)runScriptString:(NSString*)script runLoop:(BOOL)runLoop {
   std::string cppString = std::string([script UTF8String]);
   runtime_->RunScript(cppString);
@@ -161,7 +172,7 @@ static void DestroyMainRuntime() {
       RuntimeConfig.ApplicationPath =
           [[config.BaseDir stringByAppendingPathComponent:@"app"] UTF8String];
     }
-    RuntimeConfig.MetadataPtr = ResolveMetadataPtr(config);
+    RuntimeConfig.MetadataPtr = CompatibleMetadataPtr(config);
     RuntimeConfig.IsDebug = [config IsDebug];
     RuntimeConfig.LogToSystemConsole = [config LogToSystemConsole];
 

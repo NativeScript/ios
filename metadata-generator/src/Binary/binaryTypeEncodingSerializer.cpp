@@ -55,9 +55,11 @@ std::string binary::BinaryTypeEncodingSerializer::encode(
 
 binary::MetaFileOffset binary::BinaryTypeEncodingSerializer::visit(
     std::vector< ::Meta::Type*>& types) {
-  std::vector<unique_ptr<binary::TypeEncoding> > encodings =
-      this->createEncodings(types);
+  return this->save(this->createEncodings(types));
+}
 
+binary::MetaFileOffset binary::BinaryTypeEncodingSerializer::save(
+    const std::vector<unique_ptr<binary::TypeEncoding> >& encodings) {
   // Nothing in the bytes depends on where the list lands, so identical lists
   // are interchangeable and can share one copy.
   std::string bytes = encode(encodings);
@@ -312,20 +314,21 @@ binary::BinaryTypeEncodingSerializer::visitFunctionPointer(
 unique_ptr<binary::TypeEncoding>
 binary::BinaryTypeEncodingSerializer::visitStruct(
     const ::Meta::StructType& type) {
-  binary::DeclarationReferenceEncoding* s =
-      new binary::DeclarationReferenceEncoding(
-          BinaryTypeEncodingType::StructDeclarationReference);
+  binary::RecordReferenceEncoding* s = new binary::RecordReferenceEncoding(
+      BinaryTypeEncodingType::StructDeclarationReference);
   s->_name = this->_heapWriter.push_string(type.structMeta->jsName);
+  s->_layout = {type.structMeta->layout.size,
+                type.structMeta->layout.alignment};
   return unique_ptr<binary::TypeEncoding>(s);
 }
 
 unique_ptr<binary::TypeEncoding>
 binary::BinaryTypeEncodingSerializer::visitUnion(
     const ::Meta::UnionType& type) {
-  binary::DeclarationReferenceEncoding* s =
-      new binary::DeclarationReferenceEncoding(
-          BinaryTypeEncodingType::UnionDeclarationReference);
+  binary::RecordReferenceEncoding* s = new binary::RecordReferenceEncoding(
+      BinaryTypeEncodingType::UnionDeclarationReference);
   s->_name = this->_heapWriter.push_string(type.unionMeta->jsName);
+  s->_layout = {type.unionMeta->layout.size, type.unionMeta->layout.alignment};
   return unique_ptr<binary::TypeEncoding>(s);
 }
 
@@ -333,14 +336,15 @@ unique_ptr<binary::TypeEncoding>
 binary::BinaryTypeEncodingSerializer::visitAnonymousStruct(
     const ::Meta::AnonymousStructType& type) {
   return this->serializeRecordEncoding(
-      binary::BinaryTypeEncodingType::AnonymousStruct, type.fields);
+      binary::BinaryTypeEncodingType::AnonymousStruct, type.fields,
+      type.layout);
 }
 
 unique_ptr<binary::TypeEncoding>
 binary::BinaryTypeEncodingSerializer::visitAnonymousUnion(
     const ::Meta::AnonymousUnionType& type) {
   return this->serializeRecordEncoding(
-      binary::BinaryTypeEncodingType::AnonymousUnion, type.fields);
+      binary::BinaryTypeEncodingType::AnonymousUnion, type.fields, type.layout);
 }
 
 unique_ptr<binary::TypeEncoding>
@@ -369,7 +373,8 @@ binary::BinaryTypeEncodingSerializer::visitNonNullable(
 unique_ptr<binary::TypeEncoding>
 binary::BinaryTypeEncodingSerializer::serializeRecordEncoding(
     const binary::BinaryTypeEncodingType encodingType,
-    const std::vector< ::Meta::RecordField>& fields) {
+    const std::vector< ::Meta::RecordField>& fields,
+    const binary::RecordLayout& layout) {
   binary::AnonymousRecordEncoding* s =
       new binary::AnonymousRecordEncoding(encodingType);
   s->_fieldsCount = (uint8_t)fields.size();
@@ -381,6 +386,9 @@ binary::BinaryTypeEncodingSerializer::serializeRecordEncoding(
   for (const ::Meta::RecordField& field : fields) {
     s->_fieldEncodings.push_back(field.encoding->visit(*this));
   }
+  s->_layout = layoutToStore(
+      layout, encodingType == binary::BinaryTypeEncodingType::AnonymousUnion,
+      s->_fieldEncodings, this->_file->dataModel());
   return unique_ptr<binary::TypeEncoding>(s);
 }
 

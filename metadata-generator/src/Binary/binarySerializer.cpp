@@ -283,16 +283,22 @@ void binary::BinarySerializer::serializeRecord(::Meta::RecordMeta* meta, binary:
 {
     this->serializeBase(meta, binaryMetaStruct);
 
-    vector< ::Meta::Type*> typeEncodings;
+    vector<::Meta::Type*> types;
     vector<MetaFileOffset> nameOffsets;
 
     for (::Meta::RecordField& recordField : meta->fields) {
-        typeEncodings.push_back(recordField.encoding);
-        nameOffsets.push_back(this->heapWriter.push_string(recordField.name));
+      types.push_back(recordField.encoding);
+      nameOffsets.push_back(this->heapWriter.push_string(recordField.name));
     }
 
     binaryMetaStruct._fieldNames = this->heapWriter.push_binaryArray(nameOffsets);
-    binaryMetaStruct._fieldsEncodings = this->typeEncodingSerializer.visit(typeEncodings);
+    vector<unique_ptr<TypeEncoding>> encodings =
+        this->typeEncodingSerializer.createEncodings(types);
+    binaryMetaStruct._fieldsEncodings =
+        this->typeEncodingSerializer.save(encodings);
+    binaryMetaStruct.setLayout(
+        layoutToStore(meta->layout, meta->is(::Meta::MetaType::Union),
+                      encodings, this->file->dataModel()));
 }
 
 void binary::BinarySerializer::registerInGlobalTables(const ::Meta::Meta& meta,
