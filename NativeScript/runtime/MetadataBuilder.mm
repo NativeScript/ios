@@ -1356,6 +1356,7 @@ void MetadataBuilder::RegisterInstanceProperties(
     auto propertiesIt = names.find(propertyName);
     if (accessors > 0 && (propertiesIt == names.end() || propertiesIt->second < accessors)) {
       CacheItem<PropertyMeta>* item = new CacheItem<PropertyMeta>(propMeta, className);
+      item->getterIsAssumed_ = propMeta->hasGetter() && propMeta->getter()->isAssumedImplemented();
       Caches::Get(isolate)->registerCacheBoundObject(item);
       Local<External> ext = External::New(isolate, item, v8::kExternalPointerTypeTagDefault);
       Local<FunctionTemplate> getter = FunctionTemplate::New(isolate, PropertyGetterCallback, ext);
@@ -1479,6 +1480,7 @@ void MetadataBuilder::RegisterStaticProperties(
     auto propertiesIt = names.find(propertyName);
     if (accessors > 0 && (propertiesIt == names.end() || propertiesIt->second < accessors)) {
       CacheItem<PropertyMeta>* item = new CacheItem<PropertyMeta>(propMeta, className);
+      item->getterIsAssumed_ = propMeta->hasGetter() && propMeta->getter()->isAssumedImplemented();
       Caches::Get(isolate)->registerCacheBoundObject(item);
       Local<External> ext = External::New(isolate, item, v8::kExternalPointerTypeTagDefault);
 
@@ -1670,6 +1672,33 @@ void MetadataBuilder::InstanceMethodCallback(const FunctionCallbackInfo<Value>& 
   }
 }
 
+bool MetadataBuilder::ImplementsAssumedGetter(Isolate* isolate, CacheItem<PropertyMeta>* item,
+                                              Local<Object> receiver, Class klass) {
+  // Loads the framework.
+  SEL selector = item->meta_->getter()->selector();
+  if (receiver.IsEmpty()) {
+    return [klass respondsToSelector:selector];
+  }
+  if ([item->ResolveClass() instancesRespondToSelector:selector]) {
+    item->getterIsAssumed_ = false;
+    return true;
+  }
+
+  BaseDataWrapper* wrapper = tns::GetValue(isolate, receiver);
+  id target = wrapper != nullptr && wrapper->Type() == WrapperType::ObjCObject
+                  ? static_cast<ObjCDataWrapper*>(wrapper)->Data()
+                  : nil;
+  if (target == nil) {
+    // The call reports what is wrong with the receiver.
+    return true;
+  }
+  // The getter of a JS class's instance runs the native base class's.
+  Class targetClass = object_getClass(target);
+  Class nativeClass = ClassBuilder::FindNativeClass(targetClass);
+  return nativeClass == targetClass ? [target respondsToSelector:selector]
+                                    : [nativeClass instancesRespondToSelector:selector];
+}
+
 void MetadataBuilder::PropertyGetterCallback(const FunctionCallbackInfo<Value>& info) {
   Isolate* isolate = info.GetIsolate();
   CacheItem<PropertyMeta>* item = static_cast<CacheItem<PropertyMeta>*>(
@@ -1689,6 +1718,9 @@ void MetadataBuilder::PropertyGetterCallback(const FunctionCallbackInfo<Value>& 
   V8EmptyValueArgs args;
   Class klass = item->ResolveClass();
   Local<Object> target = InstanceMemberReceiver(isolate, receiver, klass);
+  if (item->getterIsAssumed_ && !ImplementsAssumedGetter(isolate, item, target, klass)) {
+    return;
+  }
   Local<Context> context = isolate->GetCurrentContext();
   Local<Value> result =
       MetadataBuilder::InvokeMethod(context, item->meta_->getter(), target, args, klass, true);
@@ -1838,6 +1870,9 @@ void MetadataBuilder::PropertyNameGetterCallback(const FunctionCallbackInfo<Valu
   Class klass = item->ResolveClass();
   if (!ResolveStaticReceiverClass(context, info.This(), "read native property",
                                   item->meta_->jsName(), klass)) {
+    return;
+  }
+  if (item->getterIsAssumed_ && !ImplementsAssumedGetter(isolate, item, Local<Object>(), klass)) {
     return;
   }
   Local<Value> result = MetadataBuilder::InvokeMethod(context, item->meta_->getter(),

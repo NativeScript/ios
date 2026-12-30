@@ -1030,6 +1030,15 @@ public:
       return this->resolveSelector();
     }
 
+    /// Whether selector() still has a framework to load, so that nothing is
+    /// known about the method being implemented: see
+    /// UnloadedModules::AssumeImplemented.
+    inline bool isAssumedImplemented() const {
+      SelectorCache& cache = selectorCache();
+      SpinLock lock(cache.mutex);
+      return cache.unloadedModules.find(this) != cache.unloadedModules.end();
+    }
+
     // just a more convenient way to get the selector of method
     inline const char* selectorAsString() const {
       return this->isImpliedSetter() ? sel_getName(this->registerSelector())

@@ -219,6 +219,8 @@ class MetadataBuilder {
     const T* meta_;
     const std::string className_;
     void* userData_;
+    // Set while the class is only assumed to implement the property's getter.
+    bool getterIsAssumed_ = false;
 
     // Metadata can describe classes that are not loaded yet, so a nil
     // lookup is retried on the next call instead of being cached.
@@ -236,6 +238,12 @@ class MetadataBuilder {
   friend struct NativeSetter;
   friend struct NativeSetters;
 
+  // Whether the receiver implements a getter with getterIsAssumed_ set. An
+  // empty receiver is the class side, `klass`.
+  static bool ImplementsAssumedGetter(v8::Isolate* isolate,
+                                      CacheItem<PropertyMeta>* item,
+                                      v8::Local<v8::Object> receiver,
+                                      Class klass);
   static void SetNativeProperty(v8::Isolate* isolate,
                                 CacheItem<PropertyMeta>* item,
                                 v8::Local<v8::Object> receiver,

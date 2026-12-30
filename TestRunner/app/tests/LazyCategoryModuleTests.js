@@ -66,11 +66,11 @@ describe("Category members of unloaded frameworks", function () {
         expect(calls).toBe(1);
     });
 
-    itOnIOS("throws for an optional member the class turns out not to implement", function () {
+    it("reads undefined for an optional property the class turns out not to implement", function () {
         var url = NSURL.URLWithString("https://nativescript.org");
-        expect(function () {
-            return url.previewItemTitle;
-        }).toThrowError(/unrecognized selector/);
+        expect(url.previewItemTitle).toBeUndefined();
+        expect(url.previewItemTitle).toBeUndefined();
+        expect(isLoaded("QLPreviewController")).toBe(true);
         expect(url.previewItemURL.absoluteString).toBe("https://nativescript.org");
     });
 
