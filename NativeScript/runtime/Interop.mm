@@ -339,7 +339,7 @@ bool Interop::ReleasesCachedOwnedReturn(bool ownsReturnedObject, OwnedReturnRece
 
 id Interop::CallInitializer(Local<Context> context, const MethodMeta* methodMeta, id target,
                             Class clazz, V8Args& args, Class superclass, void* errorOut) {
-  const TypeEncoding* typeEncoding = methodMeta->encodings()->first();
+  const TypeEncoding* typeEncoding = methodMeta->encodings().first();
   SEL selector = methodMeta->selector();
   void* functionPointer = superclass != nil ? (void*)objc_msgSendSuper : (void*)objc_msgSend;
   objc_super sup = {target, superclass};

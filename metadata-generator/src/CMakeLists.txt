@@ -4,6 +4,7 @@ set(GENERATOR_HEADERS
     Binary/binaryReader.h
     Binary/binarySerializer.h
     Binary/binarySerializerPrivate.h
+    Binary/binaryStringTable.h
     Binary/binaryStructures.h
     Binary/binaryTypeEncodingSerializer.h
     Binary/binaryWriter.h
@@ -42,6 +43,7 @@ set(GENERATOR_SOURCES
     Binary/binaryHashtable.cpp
     Binary/binaryReader.cpp
     Binary/binarySerializer.cpp
+    Binary/binaryStringTable.cpp
     Binary/binaryStructures.cpp
     Binary/binaryTypeEncodingSerializer.cpp
     Binary/binaryWriter.cpp

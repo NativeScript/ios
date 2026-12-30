@@ -1,17 +1,19 @@
 #ifndef Metadata_h
 #define Metadata_h
 
+#include <map>
+#include <mutex>
+#include <set>
 #include <stack>
 #include <string>
-#include <type_traits>
 #include <thread>
-#include <mutex>
-#include "robin_hood.h"
-#include <map>
-#include <set>
+#include <type_traits>
 #include <vector>
+
 #include "KnownUnknownClassPair.h"
+#include "MemberName.h"
 #include "SpinLock.h"
+#include "robin_hood.h"
 
 namespace tns {
 
@@ -75,9 +77,19 @@ enum MetaFlags {
   MethodHasErrorOutParameter = 5,
   MethodHasConstructorTokens = 9,
   JsCodeIsEnumTable = 10,
-  PropertyHasGetter = 2,
-  PropertyHasSetter = 3,
-
+  // The member belongs to another module than its class.
+  MemberHasModule = 11,
+  // JsCode flags
+  JsCodeIsInteger = 11,
+  JsCodeIsUnsigned = 12,
+  // Property flags. An implied accessor has no record: the property stands for
+  // its getter, which therefore must not carry a flag that means something
+  // else on a method.
+  PropertyHasGetterRecord = 2,
+  PropertyGetterIsImplied = 12,
+  PropertySetterIsImplied = 13,
+  MethodIsImpliedSetter = 14,
+  PropertyHasSetterRecord = 15,
 };
 
 /// This enum describes the possible ObjectiveC entity types.
@@ -219,29 +231,31 @@ struct Array {
         return sizeof(Array<T>) + sizeof(T) * count;
     }
 
-    int binarySearch(std::function<int(const T&)> comparer) const {
-        int left = 0, right = count - 1, mid;
-        while (left <= right) {
-            mid = (right + left) / 2;
-            const T& current = (*this)[mid];
-            int comparisonResult = comparer(current);
-            if (comparisonResult < 0) {
-                left = mid + 1;
-            } else if (comparisonResult > 0) {
-                right = mid - 1;
-            } else {
-                return mid;
-            }
+    template <typename Comparer>
+    int binarySearch(const Comparer& comparer) const {
+      int left = 0, right = count - 1, mid;
+      while (left <= right) {
+        mid = (right + left) / 2;
+        const T& current = (*this)[mid];
+        int comparisonResult = comparer(current);
+        if (comparisonResult < 0) {
+          left = mid + 1;
+        } else if (comparisonResult > 0) {
+          right = mid - 1;
+        } else {
+          return mid;
         }
-        return -(left + 1);
+      }
+      return -(left + 1);
     }
 
-    int binarySearchLeftmost(std::function<int(const T&)> comparer) const {
-        int mid = binarySearch(comparer);
-        while (mid > 0 && comparer((*this)[mid - 1]) == 0) {
-            mid -= 1;
-        }
-        return mid;
+    template <typename Comparer>
+    int binarySearchLeftmost(const Comparer& comparer) const {
+      int mid = binarySearch(comparer);
+      while (mid > 0 && comparer((*this)[mid - 1]) == 0) {
+        mid -= 1;
+      }
+      return mid;
     }
 };
 
@@ -329,6 +343,11 @@ struct GlobalTable {
     static bool compareName(const Meta& meta, const char* identifierString, size_t length);
 };
 
+/// Unaligned, like everything in the file.
+struct ModuleIndex {
+  uint16_t value;
+};
+
 struct ModuleTable {
     ArrayOfPtrTo<ModuleMeta> modules;
 
@@ -349,15 +368,29 @@ struct MetaFile {
 private:
     GlobalTable<GlobalTableType::ByJsName> _globalTableJs;
 
-public:
-    static MetaFile* instance();
+    // Set once by setInstance. Locating a table means walking every preceding
+    // one, which is too much work to repeat per pointer.
+    static inline MetaFile* _instance = nullptr;
+    static inline const ModuleTable* _modules = nullptr;
+    static inline const ClassNameTable* _classNames = nullptr;
+    static inline const void* _heap = nullptr;
 
-    static MetaFile* setInstance(void* metadataPtr);
+   public:
+    static MetaFile* instance() { return _instance; }
 
-    /// Resolved once by setInstance. Locating the table means walking every
-    /// preceding table, which is too much work to repeat per marshalled
-    /// argument.
-    static const ClassNameTable* classNames();
+    static MetaFile* setInstance(void* metadataPtr) {
+      _instance = reinterpret_cast<MetaFile*>(metadataPtr);
+      _modules = _instance->topLevelModulesTable();
+      _classNames = _instance->classNamesTable();
+      _heap = offset(_classNames, _classNames->sizeInBytes());
+      return _instance;
+    }
+
+    static inline const ModuleMeta* module(uint16_t index);
+
+    static const ClassNameTable* classNames() { return _classNames; }
+
+    static const void* heap() { return _heap; }
 
     const GlobalTable<GlobalTableType::ByJsName>* globalTableJs() const {
         return &this->_globalTableJs;
@@ -382,11 +415,6 @@ public:
       const ModuleTable* mt = this->topLevelModulesTable();
       return reinterpret_cast<const ClassNameTable*>(
           offset(mt, mt->sizeInBytes()));
-    }
-
-    const void* heap() const {
-      const ClassNameTable* ct = this->classNamesTable();
-      return offset(ct, ct->sizeInBytes());
     }
 };
 
@@ -414,12 +442,18 @@ struct PtrTo {
         return reinterpret_cast<PtrTo<V>>(this);
     }
     inline const T* valuePtr() const {
-        return isNull() ? nullptr : reinterpret_cast<const T*>(tns::offset(MetaFile::instance()->heap(), this->offset));
+      return isNull() ? nullptr
+                      : reinterpret_cast<const T*>(
+                            tns::offset(MetaFile::heap(), this->offset));
     }
     inline const T& value() const {
         return *valuePtr();
     }
 };
+
+inline const ModuleMeta* MetaFile::module(uint16_t index) {
+  return _modules->modules[index].valuePtr();
+}
 
 template <typename T>
 struct TypeEncodingsList {
@@ -428,6 +462,20 @@ struct TypeEncodingsList {
     const TypeEncoding* first() const {
         return reinterpret_cast<const TypeEncoding*>(this + 1);
     }
+};
+
+/// The return type and the parameter types of a function or a method.
+class SignatureEncodings {
+ public:
+  SignatureEncodings(ArrayCount count, const TypeEncoding* first)
+      : count(count), first_(first) {}
+
+  const TypeEncoding* first() const { return first_; }
+
+  const ArrayCount count;
+
+ private:
+  const TypeEncoding* const first_;
 };
 
 union TypeEncodingDetails {
@@ -641,106 +689,104 @@ union MetaNames {
     PtrTo<JsNameAndNativeNames> names;
 };
 
-struct Meta {
+/// What declarations and class members have in common.
+struct MetaHeader {
+ private:
+  uint16_t _flags;
+  uint8_t _introduced;
+  MetaNames _names;
 
-private:
-    MetaNames _names;
-    PtrTo<ModuleMeta> _topLevelModule;
-    uint16_t _flags;
-    uint8_t _introduced;
+ public:
+  inline MetaType type() const {
+    return (MetaType)(this->_flags & MetaTypeMask);
+  }
 
-public:
-    inline MetaType type() const {
-        return (MetaType)(this->_flags & MetaTypeMask);
+  const char* typeName() const {
+    switch (type()) {
+      case Undefined:
+        return "Undefined";
+      case Struct:
+        return "Struct";
+      case Union:
+        return "Union";
+      case Function:
+        return "Function";
+      case JsCode:
+        return "JsCode";
+      case Var:
+        return "Var";
+      case Interface:
+        return "Interface";
+      case ProtocolType:
+        return "ProtocolType";
+      case Vector:
+        return "Vector";
+      default:
+        return "Unknown";
+    }
+  }
+
+  inline bool hasName() const { return this->flag(MetaFlags::HasName); }
+
+  inline bool hasDemangledName() const {
+    return this->flag(MetaFlags::HasDemangledName);
+  }
+
+  inline bool flag(int index) const {
+    return (this->_flags & (1 << index)) > 0;
+  }
+
+  inline const char* jsName() const { return this->getNameByIndex(JsName); }
+
+  inline const char* name() const { return this->getNameByIndex(Name); }
+
+  inline const char* demangledName() const {
+    return this->getNameByIndex(DemangledName);
+  }
+
+  /**
+   * \brief The version number in which this entity was introduced.
+   */
+  inline uint8_t introducedIn() const { return this->_introduced; }
+
+  /**
+   * \brief Checks if the specified object is callable
+   * from the current device.
+   *
+   * To be callable, an object must either:
+   * > not have platform availability specified;
+   * > have been introduced in this or prior version;
+   */
+  bool isAvailable() const;
+
+ private:
+  inline const char* getNameByIndex(enum NameIndex index) const {
+    int i = index;
+    if (!this->hasName() && !this->hasDemangledName()) {
+      return this->_names.name.valuePtr();
     }
 
-    const char* typeName() const {
-        switch (type()) {
-            case Undefined:
-                return "Undefined";
-            case Struct:
-                return "Struct";
-            case Union:
-                return "Union";
-            case Function:
-                return "Function";
-            case JsCode:
-                return "JsCode";
-            case Var:
-                return "Var";
-            case Interface:
-                return "Interface";
-            case ProtocolType:
-                return "ProtocolType";
-            case Vector:
-                return "Vector";
-            default:
-                return "Unknown";
-        }
-    }
-    
-    inline const ModuleMeta* topLevelModule() const {
-        return this->_topLevelModule.valuePtr();
+    if (!this->hasDemangledName() && i >= DemangledName) {
+      i--;
     }
 
-    inline bool hasName() const {
-        return this->flag(MetaFlags::HasName);
+    if (!this->hasName() && i >= Name) {
+      i--;
     }
 
-    inline bool hasDemangledName() const {
-        return this->flag(MetaFlags::HasDemangledName);
-    }
+    return this->_names.names.value().strings[i].valuePtr();
+  }
+};
 
-    inline bool flag(int index) const {
-        return (this->_flags & (1 << index)) > 0;
-    }
+/// A global declaration.
+struct Meta : MetaHeader {
+ private:
+  uint16_t _moduleIndex;
 
-    inline const char* jsName() const {
-        return this->getNameByIndex(JsName);
-    }
-
-    inline const char* name() const {
-        return this->getNameByIndex(Name);
-    }
-
-    inline const char* demangledName() const {
-        return this->getNameByIndex(DemangledName);
-    }
-
-    /**
-     * \brief The version number in which this entity was introduced.
-     */
-    inline uint8_t introducedIn() const {
-        return this->_introduced;
-    }
-
-    /**
-    * \brief Checks if the specified object is callable
-    * from the current device.
-    *
-    * To be callable, an object must either:
-    * > not have platform availability specified;
-    * > have been introduced in this or prior version;
-    */
-    bool isAvailable() const;
-
-private:
-    inline const char* getNameByIndex(enum NameIndex index) const {
-        int i = index;
-        if (!this->hasName() && !this->hasDemangledName()) {
-            return this->_names.name.valuePtr();
-        }
-
-        if (!this->hasDemangledName() && i >= DemangledName) {
-            i--;
-        }
-
-        if (!this->hasName() && i >= Name) {
-            i--;
-        }
-
-        return this->_names.names.value().strings[i].valuePtr();
-    }
+ public:
+  inline const ModuleMeta* topLevelModule() const {
+    return MetaFile::module(this->_moduleIndex);
+  }
 };
 
 struct RecordMeta : Meta {
@@ -779,8 +825,9 @@ public:
         return this->flag(MetaFlags::FunctionIsVariadic);
     }
 
-    const TypeEncodingsList<ArrayCount>* encodings() const {
-        return _encoding.valuePtr();
+    SignatureEncodings encodings() const {
+      const TypeEncodingsList<ArrayCount>* list = _encoding.valuePtr();
+      return SignatureEncodings(list->count, list->first());
     }
 
     bool ownsReturnedCocoaObject() const {
@@ -792,30 +839,85 @@ public:
     }
 };
 
-struct EnumField {
-  String name;
-  int64_t value;
+/// Reads LEB128 numbers: seven bits per byte, lowest first, until a byte whose
+/// top bit is clear.
+class VarintReader {
+ public:
+  explicit VarintReader(const void* position)
+      : position_(static_cast<const uint8_t*>(position)) {}
+
+  uint64_t readUnsigned() {
+    uint64_t value = 0;
+    int shift = 0;
+    uint8_t byte;
+    do {
+      byte = *this->position_++;
+      value |= (uint64_t)(byte & 0x7f) << shift;
+      shift += 7;
+    } while (byte & 0x80);
+    return value;
+  }
+
+  /// Zigzag-encoded: 0, -1, 1, -2… are stored as 0, 1, 2, 3…
+  int64_t readSigned() {
+    uint64_t value = this->readUnsigned();
+    return (int64_t)((value >> 1) ^ (~(value & 1) + 1));
+  }
+
+  template <typename T>
+  const T* read() {
+    const T* value = reinterpret_cast<const T*>(this->position_);
+    this->position_ += sizeof(T);
+    return value;
+  }
+
+ private:
+  const uint8_t* position_;
 };
 
+/// Followed by the members of an enum, by an integer, or by a pointer to JS
+/// source. The three are mutually exclusive, so check which one it is before
+/// reading any.
 struct JsCodeMeta : Meta {
+ public:
+  inline bool isEnumTable() const {
+    return this->flag(MetaFlags::JsCodeIsEnumTable);
+  }
 
-private:
-    String _jsCode;
+  inline bool isInteger() const {
+    return this->flag(MetaFlags::JsCodeIsInteger);
+  }
 
-public:
- /// Enums carry a name/value table here instead of JS source; the two are
- /// mutually exclusive, so check this before reading either.
- inline bool isEnumTable() const {
-   return this->flag(MetaFlags::JsCodeIsEnumTable);
- }
+  /// Two's complement of the integer, whichever its sign.
+  inline int64_t integer() const { return VarintReader(this + 1).readSigned(); }
 
-    inline const char* jsCode() const {
-        return _jsCode.valuePtr();
+  /// The integer as a JS number, rounded like its literal would be.
+  inline double number() const {
+    int64_t value = this->integer();
+    return this->flag(MetaFlags::JsCodeIsUnsigned) ? (double)(uint64_t)value
+                                                   : (double)value;
+  }
+
+  inline const char* jsCode() const {
+    return reinterpret_cast<const String*>(this + 1)->valuePtr();
+  }
+
+  /// Calls `body` with the name and the value of each member, in the order the
+  /// enum object defines them.
+  template <typename Body>
+  void forEachEnumField(const Body& body) const {
+    // Runs of members, up to an empty one. The lowest bit tells whether they
+    // are name and value pairs, or the records of the global constants they
+    // also are.
+    VarintReader reader(this + 1);
+    while (uint64_t run = reader.readUnsigned()) {
+      for (uint64_t count = run >> 1; count > 0; count--) {
+        const char* name = run & 1 ? reader.read<JsCodeMeta>()->jsName()
+                                   : reader.read<String>()->valuePtr();
+        body(name, reader.readSigned());
+      }
     }
-
-    inline const Array<EnumField>* enumFields() const {
-      return reinterpret_cast<const Array<EnumField>*>(_jsCode.valuePtr());
-    }
+  }
 };
 
 struct VarMeta : Meta {
@@ -829,17 +931,58 @@ public:
     }
 };
 
-struct MemberMeta : Meta {
-    inline bool isOptional() const {
-        return this->flag(MetaFlags::MemberIsOptional);
+struct BaseClassMeta;
+
+/// Followed by a module index, with MemberHasModule only, and by the fields of
+/// the method or the property.
+struct MemberMeta : MetaHeader {
+  inline MemberName jsName() const {
+    const char* name = MetaHeader::jsName();
+    return this->hasName() ? MemberName(name) : MemberName::FromSelector(name);
+  }
+
+  inline bool isOptional() const {
+    return this->flag(MetaFlags::MemberIsOptional);
+  }
+
+  /// The module that declares the member: that of its class, or that of the
+  /// category it comes from.
+  inline const ModuleMeta* topLevelModule(const BaseClassMeta& owner) const;
+
+ protected:
+  template <typename T>
+  inline const T* fields() const {
+    size_t size = sizeof(MemberMeta);
+    if (this->flag(MetaFlags::MemberHasModule)) {
+      size += sizeof(uint16_t);
     }
+    return reinterpret_cast<const T*>(offset(this, size));
+  }
 };
 
+struct PropertyMeta;
+
+/// Either a record of its own or, where a property fully implies its accessor,
+/// a view on the property: a getter is the property's own record, and a setter
+/// the ImpliedSetter in front of it.
 struct MethodMeta : MemberMeta {
 
 private:
-    PtrTo<TypeEncodingsList<ArrayCount>> _encodings;
-    String _constructorTokens;
+ friend struct PropertyMeta;
+
+ /// Flags and version of a setter `setFoo:` that takes the type of property
+ /// `foo`. The property's record follows immediately.
+ struct ImpliedSetter {
+   uint16_t flags;
+   uint8_t introduced;
+ };
+
+ struct Fields {
+   PtrTo<TypeEncodingsList<ArrayCount>> encodings;
+   // Only with MethodHasConstructorTokens; otherwise these bytes belong to
+   // whatever the generator wrote next.
+   String constructorTokens;
+ };
 
 public:
     inline bool isVariadic() const {
@@ -874,8 +1017,8 @@ public:
         if(it != methodMetaSelectorCache.end()) {
             return it->second;
         }
-        auto selectorAsStr = this->selectorAsString();
-        ret = sel_registerName(selectorAsStr);
+        ret = this->isImpliedSetter() ? this->registerImpliedSetter()
+                                      : sel_registerName(MetaHeader::name());
         // save to cache
         methodMetaSelectorCache.emplace(this, ret);
         
@@ -884,69 +1027,155 @@ public:
 
     // just a more convenient way to get the selector of method
     inline const char* selectorAsString() const {
-        return this->name();
+      return this->isImpliedSetter() ? sel_getName(this->selector())
+                                     : MetaHeader::name();
     }
 
-    inline const TypeEncodingsList<ArrayCount>* encodings() const {
-        return this->_encodings.valuePtr();
+    inline const char* name() const { return this->selectorAsString(); }
+
+    inline MemberName jsName() const {
+      return this->isImpliedSetter()
+                 ? MemberName::FromSelector(this->selectorAsString())
+                 : MemberMeta::jsName();
     }
 
-    // The trailing _constructorTokens slot is only written when the flag is
-    // set, so it must not be read otherwise — the bytes past _encodings belong
-    // to whatever the generator emitted next.
+    /// See MemberMeta::topLevelModule.
+    inline const ModuleMeta* topLevelModule(const BaseClassMeta& owner) const {
+      return this->isImpliedSetter()
+                 ? this->impliedSetterProperty()->topLevelModule(owner)
+                 : MemberMeta::topLevelModule(owner);
+    }
+
+    inline SignatureEncodings encodings() const {
+      const MethodMeta* record = this;
+      if (this->isImpliedSetter()) {
+        record = this->impliedSetterProperty();
+      }
+      const TypeEncodingsList<ArrayCount>* list =
+          record->fields<Fields>()->encodings.valuePtr();
+      const TypeEncoding* first = list->first();
+      // A property with an implied setter stores the setter's signature, void
+      // and the type, and its getter returns the latter.
+      if (record == this && this->flag(MetaFlags::PropertySetterIsImplied)) {
+        return SignatureEncodings(1, first->next());
+      }
+      return SignatureEncodings(list->count, first);
+    }
+
     inline const char* constructorTokens() const {
       return this->flag(MetaFlags::MethodHasConstructorTokens)
-                 ? this->_constructorTokens.valuePtr()
+                 ? this->fields<Fields>()->constructorTokens.valuePtr()
                  : "";
     }
 
-    bool isImplementedInClass(Class klass, bool isStatic) const;
-    inline bool isAvailableInClass(Class klass, bool isStatic) const {
-        return this->isAvailable() && this->isImplementedInClass(klass, isStatic);
+    /// `owner` is the class or protocol that lists this method.
+    bool isImplementedInClass(Class klass, bool isStatic,
+                              const BaseClassMeta& owner) const;
+    inline bool isAvailableInClass(Class klass, bool isStatic,
+                                   const BaseClassMeta& owner) const {
+      return this->isAvailable() &&
+             this->isImplementedInClass(klass, isStatic, owner);
     }
-    inline bool isAvailableInClasses(KnownUnknownClassPair klasses, bool isStatic) const {
-        return this->isAvailableInClass(klasses.known, isStatic) || (klasses.unknown != nullptr && this->isAvailableInClass(klasses.unknown, isStatic));
+    inline bool isAvailableInClasses(KnownUnknownClassPair klasses,
+                                     bool isStatic,
+                                     const BaseClassMeta& owner) const {
+      return this->isAvailableInClass(klasses.known, isStatic, owner) ||
+             (klasses.unknown != nullptr &&
+              this->isAvailableInClass(klasses.unknown, isStatic, owner));
+    }
+
+   private:
+    inline bool isImpliedSetter() const {
+      return this->flag(MetaFlags::MethodIsImpliedSetter);
+    }
+
+    /// Read as a method only for the fields a property shares with its getter.
+    inline const MethodMeta* impliedSetterProperty() const {
+      return reinterpret_cast<const MethodMeta*>(
+          offset(this, sizeof(ImpliedSetter)));
+    }
+
+    inline SEL registerImpliedSetter() const {
+      std::string selector("set");
+      selector += this->impliedSetterProperty()->MetaHeader::name();
+      selector += ':';
+      if (selector[3] >= 'a' && selector[3] <= 'z') {
+        selector[3] -= 'a' - 'A';
+      }
+      return sel_registerName(selector.c_str());
     }
 };
 
 typedef std::set<const MemberMeta*> MembersCollection;
 
-robin_hood::unordered_map<std::string, MembersCollection> getMetasByJSNames(MembersCollection methods);
-
 struct PropertyMeta : MemberMeta {
-    PtrTo<MethodMeta> method1;
-    PtrTo<MethodMeta> method2;
+ public:
+  // Property names have no colons to derive anything from.
+  inline const char* jsName() const { return MetaHeader::jsName(); }
 
-public:
-    inline bool hasGetter() const {
-        return this->flag(MetaFlags::PropertyHasGetter);
-    }
+  inline bool hasGetter() const {
+    return this->flag(MetaFlags::PropertyGetterIsImplied) ||
+           this->flag(MetaFlags::PropertyHasGetterRecord);
+  }
 
-    inline bool hasSetter() const {
-        return this->flag(MetaFlags::PropertyHasSetter);
-    }
+  inline bool hasSetter() const {
+    return this->flag(MetaFlags::PropertySetterIsImplied) ||
+           this->flag(MetaFlags::PropertyHasSetterRecord);
+  }
 
-    inline const MethodMeta* getter() const {
-        return this->hasGetter() ? method1.valuePtr() : nullptr;
+  inline const MethodMeta* getter() const {
+    if (this->flag(MetaFlags::PropertyGetterIsImplied)) {
+      return reinterpret_cast<const MethodMeta*>(this);
     }
+    return this->flag(MetaFlags::PropertyHasGetterRecord)
+               ? this->accessorRecord(0)
+               : nullptr;
+  }
 
-    inline const MethodMeta* setter() const {
-        return (this->hasSetter()) ? (this->hasGetter() ? method2.valuePtr() : method1.valuePtr()) : nullptr;
+  inline const MethodMeta* setter() const {
+    if (this->flag(MetaFlags::PropertySetterIsImplied)) {
+      return reinterpret_cast<const MethodMeta*>(
+          offset(this, -(ptrdiff_t)sizeof(MethodMeta::ImpliedSetter)));
     }
+    return this->flag(MetaFlags::PropertyHasSetterRecord)
+               ? this->accessorRecord(
+                     this->flag(MetaFlags::PropertyHasGetterRecord) ? 1 : 0)
+               : nullptr;
+  }
 
-    inline bool isImplementedInClass(Class klass, bool isStatic) const {
-        bool getterAvailable = this->hasGetter() && this->getter()->isImplementedInClass(klass, isStatic);
-        bool setterAvailable = this->hasSetter() && this->setter()->isImplementedInClass(klass, isStatic);
-        return getterAvailable || setterAvailable;
-    }
+  /// `owner` is the class or protocol that lists this property.
+  inline bool isImplementedInClass(Class klass, bool isStatic,
+                                   const BaseClassMeta& owner) const {
+    bool getterAvailable =
+        this->hasGetter() &&
+        this->getter()->isImplementedInClass(klass, isStatic, owner);
+    bool setterAvailable =
+        this->hasSetter() &&
+        this->setter()->isImplementedInClass(klass, isStatic, owner);
+    return getterAvailable || setterAvailable;
+  }
 
-    inline bool isAvailableInClass(Class klass, bool isStatic) const {
-        return this->isAvailable() && this->isImplementedInClass(klass, isStatic);
-    }
+  inline bool isAvailableInClass(Class klass, bool isStatic,
+                                 const BaseClassMeta& owner) const {
+    return this->isAvailable() &&
+           this->isImplementedInClass(klass, isStatic, owner);
+  }
 
-    inline bool isAvailableInClasses(KnownUnknownClassPair klasses, bool isStatic) const {
-        return this->isAvailableInClass(klasses.known, isStatic) || (klasses.unknown != nullptr && this->isAvailableInClass(klasses.unknown, isStatic));
-    }
+  inline bool isAvailableInClasses(KnownUnknownClassPair klasses, bool isStatic,
+                                   const BaseClassMeta& owner) const {
+    return this->isAvailableInClass(klasses.known, isStatic, owner) ||
+           (klasses.unknown != nullptr &&
+            this->isAvailableInClass(klasses.unknown, isStatic, owner));
+  }
+
+ private:
+  inline const MethodMeta* accessorRecord(int index) const {
+    // The type encodings that implied accessors need come first.
+    bool hasEncodings = this->flag(MetaFlags::PropertyGetterIsImplied) ||
+                        this->flag(MetaFlags::PropertySetterIsImplied);
+    return this->fields<PtrTo<MethodMeta>>()[index + (hasEncodings ? 1 : 0)]
+        .valuePtr();
+  }
 };
 
 struct BaseClassMeta : Meta {
@@ -979,87 +1208,7 @@ struct BaseClassMeta : Meta {
 
     void deepProtocolsSet(std::set<const ProtocolMeta*>& protocols) const;
 
-    const MemberMeta* member(const char* identifier, size_t length, MemberType type, bool includeProtocols, bool onlyIfAvailable, const ProtocolMetas& additionalProtocols) const;
-
-    const MethodMeta* member(const char* identifier, size_t length, MemberType type, size_t paramsCount, bool includeProtocols, bool onlyIfAvailable, const ProtocolMetas& additionalProtocols) const;
-
     const MembersCollection members(const char* identifier, size_t length, MemberType type, bool includeProtocols, bool onlyIfAvailable, const ProtocolMetas& additionalProtocols) const;
-
-    const MemberMeta* member(const char* identifier, MemberType type, bool includeProtocols, const ProtocolMetas& additionalProtocols) const {
-        return this->member(identifier, strlen(identifier), type, includeProtocols, /*onlyIfAvailable*/ true, additionalProtocols);
-    }
-
-    /// instance methods
-
-    // Remove all optional methods/properties which are not implemented in the class
-    template <typename TMemberMeta>
-    static void filterUnavailableMembers(MembersCollection& members, KnownUnknownClassPair klasses, bool isStatic) {
-        for (auto it{members.begin()}, end{members.end()}; it != end;) {
-            const MemberMeta* memberMeta = *it;
-            bool isAvailable = static_cast<const TMemberMeta*>(memberMeta)->isAvailableInClasses(klasses, isStatic);
-            if (!isAvailable) {
-                it = members.erase(it);
-            }
-            else {
-                ++it;
-            }
-        }
-    }
-
-    /// instance properties
-    const PropertyMeta* instanceProperty(const char* identifier, KnownUnknownClassPair klasses, bool includeProtocols, const ProtocolMetas& additionalProtocols) const {
-        auto propMeta = static_cast<const PropertyMeta*>(this->member(identifier, MemberType::InstanceProperty, includeProtocols, additionalProtocols));
-        return propMeta && propMeta->isAvailableInClasses(klasses, /*isStatic*/ false) ? propMeta : nullptr;
-    }
-
-    /// static properties
-    const PropertyMeta* staticProperty(const char* identifier, KnownUnknownClassPair klasses, bool includeProtocols, const ProtocolMetas& additionalProtocols) const {
-        auto propMeta = static_cast<const PropertyMeta*>(this->member(identifier, MemberType::StaticProperty, includeProtocols, additionalProtocols));
-        return propMeta && propMeta->isAvailableInClasses(klasses, /*isStatic*/ true) ? propMeta : nullptr;
-    }
-
-    /// vectors
-    std::vector<const PropertyMeta*> instanceProperties(KnownUnknownClassPair klasses) const {
-        std::vector<const PropertyMeta*> properties;
-        return this->instanceProperties(properties, klasses);
-    }
-
-    std::vector<const PropertyMeta*> instancePropertiesWithProtocols(KnownUnknownClassPair klasses, const ProtocolMetas& additionalProtocols) const {
-        std::vector<const PropertyMeta*> properties;
-        return this->instancePropertiesWithProtocols(properties, klasses, additionalProtocols);
-    }
-
-    std::vector<const PropertyMeta*> instanceProperties(std::vector<const PropertyMeta*>& container, KnownUnknownClassPair klasses) const {
-        for (Array<PtrTo<PropertyMeta>>::iterator it = this->instanceProps->begin(); it != this->instanceProps->end(); it++) {
-            if ((*it)->isAvailableInClasses(klasses, /*isStatic*/ false)) {
-                container.push_back((*it).valuePtr());
-            }
-        }
-        return container;
-    }
-
-    std::vector<const PropertyMeta*> instancePropertiesWithProtocols(std::vector<const PropertyMeta*>& container, KnownUnknownClassPair klasses, const ProtocolMetas& additionalProtocols) const;
-
-    std::vector<const PropertyMeta*> staticProperties(KnownUnknownClassPair klasses) const {
-        std::vector<const PropertyMeta*> properties;
-        return this->staticProperties(properties, klasses);
-    }
-
-    std::vector<const PropertyMeta*> staticPropertiesWithProtocols(KnownUnknownClassPair klasses, const ProtocolMetas& additionalProtocols) const {
-        std::vector<const PropertyMeta*> properties;
-        return this->staticPropertiesWithProtocols(properties, klasses, additionalProtocols);
-    }
-
-    std::vector<const PropertyMeta*> staticProperties(std::vector<const PropertyMeta*>& container, KnownUnknownClassPair klasses) const {
-        for (Array<PtrTo<PropertyMeta>>::iterator it = this->staticProps->begin(); it != this->staticProps->end(); it++) {
-            if ((*it)->isAvailableInClasses(klasses, /*isStatic*/ true)) {
-                container.push_back((*it).valuePtr());
-            }
-        }
-        return container;
-    }
-
-    std::vector<const PropertyMeta*> staticPropertiesWithProtocols(std::vector<const PropertyMeta*>& container, KnownUnknownClassPair klasses, const ProtocolMetas& additionalProtocols) const;
 
     std::vector<const MethodMeta*> initializers(KnownUnknownClassPair klasses) const {
         std::vector<const MethodMeta*> initializers;
@@ -1075,6 +1224,14 @@ struct BaseClassMeta : Meta {
 
     std::vector<const MethodMeta*> initializersWithProtocols(std::vector<const MethodMeta*>& container, KnownUnknownClassPair klasses, const ProtocolMetas& additionalProtocols) const;
 };
+
+inline const ModuleMeta* MemberMeta::topLevelModule(
+    const BaseClassMeta& owner) const {
+  return this->flag(MetaFlags::MemberHasModule)
+             ? MetaFile::module(
+                   reinterpret_cast<const ModuleIndex*>(this + 1)->value)
+             : owner.topLevelModule();
+}
 
 struct ProtocolMeta : BaseClassMeta {
 };

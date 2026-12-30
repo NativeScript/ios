@@ -136,7 +136,7 @@ Persistent<v8::Function>* ArgConverter::EmptyInstanceFunction(Isolate* isolate, 
 [[noreturn]] static void ThrowInvalidReceiver(Isolate* isolate, Class klass, const MethodMeta* meta,
                                               const std::string& receiverDescription) {
   const char* selectorStr = meta ? meta->selectorAsString() : "<unknown>";
-  const char* jsNameStr = meta ? meta->jsName() : "<unknown>";
+  std::string jsNameStr = meta ? meta->jsName().str() : "<unknown>";
   const char* classNameStr = klass ? class_getName(klass) : "<unknown>";
   std::string message = std::string("Cannot call method '") + jsNameStr + "' on " +
                         receiverDescription + " (class: " + classNameStr +
@@ -160,7 +160,7 @@ Local<Value> ArgConverter::Invoke(Local<Context> context, Class klass, Local<Obj
     if (wrapper == nullptr) {
       tns::ReleasedReason releasedReason = tns::GetReleasedReason(receiver);
       if (releasedReason != tns::ReleasedReason::kNone) {
-        const char* jsNameStr = meta ? meta->jsName() : "<unknown>";
+        std::string jsNameStr = meta ? meta->jsName().str() : "<unknown>";
         tns::ThrowReleasedObject(isolate, releasedReason,
                                  std::string("method '") + jsNameStr + "' receiver");
       }
@@ -177,7 +177,7 @@ Local<Value> ArgConverter::Invoke(Local<Context> context, Class klass, Local<Obj
       ObjCDataWrapper* objcWrapper = static_cast<ObjCDataWrapper*>(wrapper);
       target = objcWrapper->Data();
       if (target == nil && objcWrapper->IsAdapterClaim()) {
-        const char* jsNameStr = meta ? meta->jsName() : "<unknown>";
+        std::string jsNameStr = meta ? meta->jsName().str() : "<unknown>";
         tns::ThrowReleasedObject(isolate, tns::ReleasedReason::kNone,
                                  std::string("method '") + jsNameStr + "' receiver");
       }
@@ -193,9 +193,9 @@ Local<Value> ArgConverter::Invoke(Local<Context> context, Class klass, Local<Obj
     }
   }
 
-  if (args.Length() != meta->encodings()->count - 1) {
+  if (args.Length() != meta->encodings().count - 1) {
     // Arguments number mismatch -> search for a possible method overload in the class hierarchy
-    std::string methodName = meta->jsName();
+    std::string methodName = meta->jsName().str();
     std::string className = class_getName(klass);
     MemberType type = instanceMethod ? MemberType::InstanceMethod : MemberType::StaticMethod;
     std::vector<const MethodMeta*> overloads;
@@ -203,7 +203,7 @@ Local<Value> ArgConverter::Invoke(Local<Context> context, Class klass, Local<Obj
     if (overloads.size() > 0) {
       for (auto it = overloads.begin(); it != overloads.end(); it++) {
         const MethodMeta* methodMeta = (*it);
-        if (args.Length() == methodMeta->encodings()->count - 1) {
+        if (args.Length() == methodMeta->encodings().count - 1) {
           meta = methodMeta;
           break;
         }
@@ -211,7 +211,7 @@ Local<Value> ArgConverter::Invoke(Local<Context> context, Class klass, Local<Obj
     }
   }
 
-  int argsCount = meta->encodings()->count - 1;
+  int argsCount = meta->encodings().count - 1;
   if ((!meta->hasErrorOutParameter() && args.Length() != argsCount) ||
       (meta->hasErrorOutParameter() && args.Length() != argsCount &&
        args.Length() != argsCount - 1)) {
@@ -926,7 +926,7 @@ const MethodMeta* ArgConverter::FindInitializer(Local<Context> context, Class kl
 
 bool ArgConverter::CanInvoke(Local<Context> context, const MethodMeta* candidate,
                              const FunctionCallbackInfo<Value>& info) {
-  if (candidate->encodings()->count - 1 != info.Length()) {
+  if (candidate->encodings().count - 1 != info.Length()) {
     return false;
   }
 
@@ -934,7 +934,7 @@ bool ArgConverter::CanInvoke(Local<Context> context, const MethodMeta* candidate
     return true;
   }
 
-  const TypeEncoding* typeEncoding = candidate->encodings()->first();
+  const TypeEncoding* typeEncoding = candidate->encodings().first();
   for (int i = 0; i < info.Length(); i++) {
     typeEncoding = typeEncoding->next();
     Local<Value> arg = info[i];
@@ -1775,7 +1775,7 @@ const MethodMeta* ArgConverter::FindInitializerByTokens(Local<Context> context, 
   // passed are bounded by the parameters, not the tokens.
   const MethodMeta* initializer = match->meta;
   size_t paramsCount =
-      initializer->encodings()->count - 1 - (initializer->hasErrorOutParameter() ? 1 : 0);
+      initializer->encodings().count - 1 - (initializer->hasErrorOutParameter() ? 1 : 0);
   const std::vector<std::string>& matchTokens = match->tokens;
   TryCatch tc(isolate);
   for (size_t i = 0; i < matchTokens.size() && i < paramsCount; i++) {

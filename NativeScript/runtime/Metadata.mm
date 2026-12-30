@@ -45,24 +45,16 @@ static UInt8 getSystemVersion() {
   return iosVersion = encodeVersion(majorVersion, minorVersion);
 }
 
-robin_hood::unordered_map<std::string, MembersCollection> getMetasByJSNames(
-    MembersCollection members) {
-  robin_hood::unordered_map<std::string, MembersCollection> result;
-  for (auto member : members) {
-    result[member->jsName()].insert(member);
-  }
-  return result;
-}
-
-// Meta
-bool Meta::isAvailable() const {
+// MetaHeader
+bool MetaHeader::isAvailable() const {
   UInt8 introducedIn = this->introducedIn();
   UInt8 systemVersion = getSystemVersion();
   return introducedIn == 0 || introducedIn <= systemVersion;
 }
 
 // MethodMeta class
-bool MethodMeta::isImplementedInClass(Class klass, bool isStatic) const {
+bool MethodMeta::isImplementedInClass(Class klass, bool isStatic,
+                                      const BaseClassMeta& owner) const {
   // class can be null for Protocol prototypes, treat all members in a protocol as implemented
   if (klass == nullptr) {
     return true;
@@ -70,7 +62,7 @@ bool MethodMeta::isImplementedInClass(Class klass, bool isStatic) const {
 
   // Some members are implemented by extension of classes defined in a different
   // module than the class, ensure they've been initialized
-  SymbolLoader::instance().ensureModule(this->topLevelModule());
+  SymbolLoader::instance().ensureModule(this->topLevelModule(owner));
 
   if (isStatic) {
     return [klass respondsToSelector:this->selector()] ||
@@ -153,22 +145,6 @@ void BaseClassMeta::deepProtocolsSet(std::set<const ProtocolMeta*>& protocols) c
       /*additionalProtocols*/ nullptr);
 }
 
-const MemberMeta* BaseClassMeta::member(const char* identifier, size_t length, MemberType type,
-                                        bool includeProtocols, bool onlyIfAvailable,
-                                        const ProtocolMetas& additionalProtocols) const {
-  MembersCollection members = this->members(identifier, length, type, includeProtocols,
-                                            onlyIfAvailable, additionalProtocols);
-
-  // It's expected to receive only one occurence when member is used. If more than one results can
-  // be found consider (1) using BaseClassMeta::members to process all of them; or (2) fixing
-  // metadata generator to disambiguate and remove the redundant one(s); or (3) modify this method
-  // so that it doesn't arbitrary choose one and drop the other(s) but deterministically decides
-  // which one has to be returned.
-  ASSERT(members.size() <= 1);
-
-  return members.size() > 0 ? *members.begin() : nullptr;
-}
-
 void collectInheritanceChainMembers(const char* identifier, size_t length, MemberType type,
                                     bool onlyIfAvailable, const BaseClassMeta* meta,
                                     std::function<void(const MemberMeta*)> collectMember) {
@@ -196,13 +172,12 @@ void collectInheritanceChainMembers(const char* identifier, size_t length, Membe
 
   int resultIndex = -1;
   resultIndex = members->binarySearchLeftmost([&](const PtrTo<MemberMeta>& member) {
-    return compareIdentifiers(member->jsName(), identifier, length);
+    return member->jsName().compare(identifier, length);
   });
 
   if (resultIndex >= 0) {
     for (const MemberMeta* m = (*members)[resultIndex].valuePtr();
-         resultIndex < members->count &&
-         (strncmp(m->jsName(), identifier, length) == 0 && strlen(m->jsName()) == length);
+         resultIndex < members->count && m->jsName().compare(identifier, length) == 0;
          m = (*members)[++resultIndex].valuePtr()) {
       if (m->isAvailable() || !onlyIfAvailable) {
         collectMember(m);
@@ -248,7 +223,7 @@ const MembersCollection BaseClassMeta::members(const char* identifier, size_t le
     collectInheritanceChainMembers(
         identifier, length, type, onlyIfAvailable, this, [&](const MemberMeta* member) {
           const MethodMeta* method = static_cast<const MethodMeta*>(member);
-          ArrayCount count = method->encodings()->count;
+          ArrayCount count = method->encodings().count;
           membersMap.emplace(count, member);
         });
     for (std::map<int, const MemberMeta*>::iterator it = membersMap.begin(); it != membersMap.end();
@@ -280,30 +255,6 @@ const MembersCollection BaseClassMeta::members(const char* identifier, size_t le
   return result;
 }
 
-std::vector<const PropertyMeta*> BaseClassMeta::instancePropertiesWithProtocols(
-    std::vector<const PropertyMeta*>& container, KnownUnknownClassPair klasses,
-    const ProtocolMetas& additionalProtocols) const {
-  this->instanceProperties(container, klasses);
-  this->forEachProtocol(
-      [&container, klasses](const ProtocolMeta* protocolMeta) {
-        protocolMeta->instancePropertiesWithProtocols(container, klasses, ProtocolMetas());
-      },
-      &additionalProtocols);
-  return container;
-}
-
-std::vector<const PropertyMeta*> BaseClassMeta::staticPropertiesWithProtocols(
-    std::vector<const PropertyMeta*>& container, KnownUnknownClassPair klasses,
-    const ProtocolMetas& additionalProtocols) const {
-  this->staticProperties(container, klasses);
-  this->forEachProtocol(
-      [&container, klasses](const ProtocolMeta* protocolMeta) {
-        protocolMeta->staticPropertiesWithProtocols(container, klasses, ProtocolMetas());
-      },
-      &additionalProtocols);
-  return container;
-}
-
 vector<const MethodMeta*> BaseClassMeta::initializers(vector<const MethodMeta*>& container,
                                                       KnownUnknownClassPair klasses) const {
   // search in instance methods
@@ -315,7 +266,7 @@ vector<const MethodMeta*> BaseClassMeta::initializers(vector<const MethodMeta*>&
         break;
       }
 
-      if (method->isAvailableInClasses(klasses, /*isStatic*/ false)) {
+      if (method->isAvailableInClasses(klasses, /*isStatic*/ false, *this)) {
         container.push_back(method);
       }
     }
@@ -337,19 +288,5 @@ vector<const MethodMeta*> BaseClassMeta::initializersWithProtocols(
     protocolMeta->initializersWithProtocols(container, klasses, ProtocolMetas());
   }
   return container;
-}
-
-static MetaFile* metaFileInstance(nullptr);
-
-MetaFile* MetaFile::instance() { return metaFileInstance; }
-
-static const ClassNameTable* classNamesInstance = nullptr;
-
-const ClassNameTable* MetaFile::classNames() { return classNamesInstance; }
-
-MetaFile* MetaFile::setInstance(void* metadataPtr) {
-  metaFileInstance = reinterpret_cast<MetaFile*>(metadataPtr);
-  classNamesInstance = metaFileInstance->classNamesTable();
-  return metaFileInstance;
 }
 }  // namespace tns

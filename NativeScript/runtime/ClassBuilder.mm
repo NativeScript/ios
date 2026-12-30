@@ -209,12 +209,12 @@ void CallSuperInitializer(ffi_cif* cif, void* retValue, void** argValues, Class 
 std::vector<Local<Value>> NativeInitializerArgs(Local<Context> context, const MethodMeta* meta,
                                                 void** argValues) {
   Isolate* isolate = v8::Isolate::GetCurrent();
-  int count = meta->encodings()->count - 1;
+  int count = meta->encodings().count - 1;
   if (meta->hasErrorOutParameter()) {
     count--;
   }
   std::vector<Local<Value>> args;
-  const TypeEncoding* typeEncoding = meta->encodings()->first();
+  const TypeEncoding* typeEncoding = meta->encodings().first();
   for (int i = 0; i < count; i++) {
     typeEncoding = typeEncoding->next();
     BaseCall call(static_cast<uint8_t*>(argValues[i + 2]));
@@ -1556,7 +1556,7 @@ void ClassBuilder::ConstructESObject(Local<Context> context,
           const MethodMeta* sent = construction != nullptr ? construction->hook->meta : nullptr;
           if (sent != nullptr && sent->hasErrorOutParameter()) {
             // The caller's NSError**, which no JS value can stand for.
-            errorOut = *static_cast<void**>(construction->argValues[sent->encodings()->count]);
+            errorOut = *static_cast<void**>(construction->argValues[sent->encodings().count]);
           }
           result = Interop::CallInitializer(context, initializer, self, klass, vectorArgs,
                                             superclass, errorOut);
@@ -1769,8 +1769,8 @@ void ClassBuilder::InstallInitializerHooks(Isolate* isolate, Class extendedClass
     SEL selector = initializer->selector();
     InitializerHook* hook = new InitializerHook(isolate, initializer, extendedClass);
     IMP imp =
-        Interop::CreateMethod(2, initializer->encodings()->count - 1,
-                              initializer->encodings()->first(), InitializerHookCallback, hook);
+        Interop::CreateMethod(2, initializer->encodings().count - 1,
+                              initializer->encodings().first(), InitializerHookCallback, hook);
     // The implemented method's own type string: exact for every signature, where one
     // rebuilt from metadata cannot express all of them.
     Method method = class_getInstanceMethod(nativeBase, selector);
@@ -1786,7 +1786,7 @@ static void ThrowIfOverridesInitializer(Local<Context> context, Class nativeBase
   Isolate* isolate = v8::Isolate::GetCurrent();
   for (const MethodMeta* initializer : HookableInitializers(isolate, nativeBase)) {
     std::string selector = initializer->selectorAsString();
-    for (const std::string& name : {std::string(initializer->jsName()), selector}) {
+    for (const std::string& name : {initializer->jsName().str(), selector}) {
       bool own = false;
       if (!implementationObject->HasOwnProperty(context, tns::ToV8String(isolate, name)).To(&own) ||
           !own) {
@@ -2224,8 +2224,8 @@ void ClassBuilder::ExposeDynamicMethods(Local<Context> context, Class extendedCl
   auto installMetaMethod = [&](const MethodMeta* methodMeta, Local<Value> method) {
     std::shared_ptr<Persistent<Value>> poCallback =
         std::make_shared<Persistent<Value>>(isolate, method);
-    const TypeEncoding* typeEncoding = methodMeta->encodings()->first();
-    uint8_t argsCount = methodMeta->encodings()->count - 1;
+    const TypeEncoding* typeEncoding = methodMeta->encodings().first();
+    uint8_t argsCount = methodMeta->encodings().count - 1;
     SEL selector = methodMeta->selector();
     MethodCallbackWrapper* userData = new MethodCallbackWrapper(
         isolate, poCallback, 2, argsCount, typeEncoding,
@@ -2528,7 +2528,7 @@ void ClassBuilder::ExposeProperties(Isolate* isolate, Class extendedClass,
             memset(retValue, 0, cif->rtype->size);
           } else {
             const MethodMeta* getterMeta = context->meta_->getter();
-            const TypeEncoding* typeEncoding = getterMeta->encodings()->first();
+            const TypeEncoding* typeEncoding = getterMeta->encodings().first();
             bool writtenUnowned =
                 ArgConverter::SetValue(v8Context, retValue, cif->rtype->size, res, typeEncoding);
             ArgConverter::RetainOwnedResult(
@@ -2540,7 +2540,7 @@ void ClassBuilder::ExposeProperties(Isolate* isolate, Class extendedClass,
           @throw pendingThrow;
         }
       };
-      const TypeEncoding* typeEncoding = propertyMeta->getter()->encodings()->first();
+      const TypeEncoding* typeEncoding = propertyMeta->getter()->encodings().first();
       IMP impGetter = Interop::CreateMethod(2, 0, typeEncoding, getterCallback, userData);
       std::string types = GetAccessorTypeEncoding(typeEncoding, 0, "@@:");
 
@@ -2577,7 +2577,7 @@ void ClassBuilder::ExposeProperties(Isolate* isolate, Class extendedClass,
           NativeCallbackSelf receiver(v8Context, *static_cast<const id*>(argValues[0]));
 
           uint8_t* argBuffer = (uint8_t*)argValues[2];
-          const TypeEncoding* typeEncoding = context->meta_->setter()->encodings()->first()->next();
+          const TypeEncoding* typeEncoding = context->meta_->setter()->encodings().first()->next();
           BaseCall call(argBuffer);
           Local<Value> jsWrapper = Interop::GetResult(v8Context, typeEncoding, &call, true);
           Local<Value> params[1] = {jsWrapper};
@@ -2596,7 +2596,7 @@ void ClassBuilder::ExposeProperties(Isolate* isolate, Class extendedClass,
         }
       };
 
-      const TypeEncoding* typeEncoding = propertyMeta->setter()->encodings()->first();
+      const TypeEncoding* typeEncoding = propertyMeta->setter()->encodings().first();
       IMP impSetter = Interop::CreateMethod(2, 1, typeEncoding, setterCallback, userData);
       std::string types = GetAccessorTypeEncoding(typeEncoding, 1, "v@:@");
 

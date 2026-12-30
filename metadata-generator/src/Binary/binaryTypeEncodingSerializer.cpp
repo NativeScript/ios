@@ -21,34 +21,56 @@ static unique_ptr<binary::TypeEncoding> makeIndexedInterface(
   return unique_ptr<binary::TypeEncoding>(s);
 }
 
-binary::MetaFileOffset binary::BinaryTypeEncodingSerializer::visit(
-    std::vector< ::Meta::Type*>& types) {
-  vector<unique_ptr<binary::TypeEncoding> > binaryEncodings;
+std::vector<unique_ptr<binary::TypeEncoding> >
+binary::BinaryTypeEncodingSerializer::createEncodings(
+    const std::vector< ::Meta::Type*>& types) {
+  std::vector<unique_ptr<binary::TypeEncoding> > encodings;
   for (::Meta::Type* type : types) {
-    unique_ptr<binary::TypeEncoding> binaryEncoding = type->visit(*this);
-    binaryEncodings.push_back(std::move(binaryEncoding));
+    encodings.push_back(type->visit(*this));
   }
+  return encodings;
+}
 
-  // Serialize to scratch first so identical lists can share one copy. Nothing
-  // in the bytes depends on where the list lands, so they are interchangeable.
+binary::MetaFileOffset binary::BinaryTypeEncodingSerializer::writeList(
+    const std::vector<unique_ptr<binary::TypeEncoding> >& encodings,
+    binary::BinaryWriter& writer) {
+  binary::MetaFileOffset offset = writer.push_arrayCount(encodings.size());
+  for (const unique_ptr<binary::TypeEncoding>& encoding : encodings) {
+    encoding->save(writer);
+  }
+  return offset;
+}
+
+std::string binary::BinaryTypeEncodingSerializer::encode(
+    const std::vector<unique_ptr<binary::TypeEncoding> >& encodings) {
   auto scratch = std::make_shared<utils::MemoryStream>();
   binary::BinaryWriter scratchWriter(scratch);
-  scratchWriter.push_arrayCount(types.size());
-  for (unique_ptr<binary::TypeEncoding>& binaryEncoding : binaryEncodings) {
-    binaryEncoding->save(scratchWriter);
-  }
-  std::string bytes(scratch->begin(), scratch->end());
+  writeList(encodings, scratchWriter);
+  return std::string(scratch->begin(), scratch->end());
+}
 
+std::string binary::BinaryTypeEncodingSerializer::encode(
+    const std::vector< ::Meta::Type*>& types) {
+  return encode(this->createEncodings(types));
+}
+
+binary::MetaFileOffset binary::BinaryTypeEncodingSerializer::visit(
+    std::vector< ::Meta::Type*>& types) {
+  std::vector<unique_ptr<binary::TypeEncoding> > encodings =
+      this->createEncodings(types);
+
+  // Nothing in the bytes depends on where the list lands, so identical lists
+  // are interchangeable and can share one copy.
+  std::string bytes = encode(encodings);
   binary::MetaFileOffset offset = 0;
   if (this->_file != nullptr &&
       this->_file->tryGetEncodingList(bytes, offset)) {
     return offset;
   }
 
-  offset = this->_heapWriter.currentPosition();
-  for (char byte : bytes) {
-    this->_heapWriter.push_byte((uint8_t)byte);
-  }
+  // Written again rather than copied, so the heap's string table sees every
+  // string reference.
+  offset = writeList(encodings, this->_heapWriter);
   if (this->_file != nullptr) {
     this->_file->recordEncodingList(bytes, offset);
   }

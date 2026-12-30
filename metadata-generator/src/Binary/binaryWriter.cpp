@@ -15,29 +15,17 @@ binary::MetaFileOffset binary::BinaryWriter::push_number(long number, int bytesC
     return offset;
 }
 
-binary::MetaFileOffset binary::BinaryWriter::push_string(const std::string& str, bool shouldIntern)
-{
-    if (shouldIntern && this->uniqueStrings.count(str)) {
-        return this->uniqueStrings[str];
-    }
-
-    binary::MetaFileOffset offset = this->_stream->position();
-
-    for (char c : str) {
-        this->_stream->push_byte((uint8_t)c); // ASCII
-    }
-    this->_stream->push_byte('\0'); // Null terminated
-
-    if (shouldIntern) {
-        this->uniqueStrings.emplace(str, offset);
-    }
-
-    return offset;
+binary::MetaFileOffset binary::BinaryWriter::push_string(
+    const std::string& str) {
+  return this->strings->add(str);
 }
 
 binary::MetaFileOffset binary::BinaryWriter::push_pointer(MetaFileOffset offset)
 {
-    return this->push_number(offset, sizeof(MetaFileOffset));
+  if (this->strings && BinaryStringTable::isPlaceholder(offset)) {
+    this->strings->addReference(this->currentPosition());
+  }
+  return this->push_number(offset, sizeof(MetaFileOffset));
 }
 
 binary::MetaFileOffset binary::BinaryWriter::push_arrayCount(MetaArrayCount count)
@@ -46,25 +34,36 @@ binary::MetaFileOffset binary::BinaryWriter::push_arrayCount(MetaArrayCount coun
 }
 
 binary::MetaFileOffset binary::BinaryWriter::push_binaryArray(
-    std::vector<binary::MetaFileOffset>& binaryArray, bool shouldIntern) {
-  // Empty arrays carry no payload, so every one of them can share a single
-  // count-of-zero in the heap. Offset 0 is the null sentinel and the heap
-  // reserves a marker byte there, so a real array never lands on it.
-  if (shouldIntern && binaryArray.empty() && this->emptyArrayOffset != 0) {
-    return this->emptyArrayOffset;
+    const std::vector<binary::MetaFileOffset>& binaryArray, bool shouldIntern) {
+  if (shouldIntern) {
+    auto it = this->uniqueArrays.find(binaryArray);
+    if (it != this->uniqueArrays.end()) {
+      return it->second;
+    }
   }
 
-    binary::MetaFileOffset offset = this->_stream->position();
-    this->push_arrayCount((binary::MetaArrayCount)binaryArray.size());
-    for (binary::MetaFileOffset element : binaryArray) {
-        this->push_pointer(element);
-    }
+  binary::MetaFileOffset offset =
+      this->push_arrayCount((binary::MetaArrayCount)binaryArray.size());
+  for (binary::MetaFileOffset element : binaryArray) {
+    this->push_pointer(element);
+  }
 
-    if (shouldIntern && binaryArray.empty()) {
-      this->emptyArrayOffset = offset;
-    }
+  if (shouldIntern) {
+    this->uniqueArrays.emplace(binaryArray, offset);
+  }
+  return offset;
+}
 
-    return offset;
+binary::MetaFileOffset binary::BinaryWriter::push_nameList(
+    const std::vector<binary::MetaFileOffset>& names) {
+  auto [it, inserted] =
+      this->uniqueNameLists.try_emplace(names, this->currentPosition());
+  if (inserted) {
+    for (binary::MetaFileOffset name : names) {
+      this->push_pointer(name);
+    }
+  }
+  return it->second;
 }
 
 binary::MetaFileOffset binary::BinaryWriter::push_int(int32_t value)
@@ -72,8 +71,18 @@ binary::MetaFileOffset binary::BinaryWriter::push_int(int32_t value)
     return this->push_number(value, 4);
 }
 
-binary::MetaFileOffset binary::BinaryWriter::push_long(int64_t value) {
-  return this->push_number(value, 8);
+binary::MetaFileOffset binary::BinaryWriter::push_varint(uint64_t value) {
+  binary::MetaFileOffset offset = this->currentPosition();
+  while (value > 0x7f) {
+    this->push_byte((uint8_t)(value & 0x7f) | 0x80);
+    value >>= 7;
+  }
+  this->push_byte((uint8_t)value);
+  return offset;
+}
+
+binary::MetaFileOffset binary::BinaryWriter::push_signedVarint(int64_t value) {
+  return this->push_varint(((uint64_t)value << 1) ^ (uint64_t)(value >> 63));
 }
 
 binary::MetaFileOffset binary::BinaryWriter::push_short(int16_t value)

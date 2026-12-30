@@ -1,13 +1,26 @@
 #include "binaryStructures.h"
 #include "metaFile.h"
 
+binary::MetaFileOffset binary::Meta::saveHeader(BinaryWriter& writer) {
+  binary::MetaFileOffset offset = writer.push_short(this->_flags);
+  writer.push_byte(this->_introduced);
+  writer.push_pointer(this->_names);
+  return offset;
+}
+
 binary::MetaFileOffset binary::Meta::save(BinaryWriter& writer)
 {
-    binary::MetaFileOffset offset = writer.push_pointer(this->_names);
-    writer.push_pointer(this->_topLevelModule);
-    writer.push_short(this->_flags);
-    writer.push_byte(this->_introduced);
-    return offset;
+  binary::MetaFileOffset offset = this->saveHeader(writer);
+  writer.push_short(this->_topLevelModule);
+  return offset;
+}
+
+binary::MetaFileOffset binary::MemberMeta::save(BinaryWriter& writer) {
+  binary::MetaFileOffset offset = this->saveHeader(writer);
+  if (this->_flags & BinaryFlags::MemberHasModule) {
+    writer.push_short(this->_topLevelModule);
+  }
+  return offset;
 }
 
 binary::MetaFileOffset binary::JsCodeMeta::save(BinaryWriter& writer)
@@ -15,6 +28,37 @@ binary::MetaFileOffset binary::JsCodeMeta::save(BinaryWriter& writer)
     binary::MetaFileOffset offset = Meta::save(writer);
     writer.push_pointer(this->_jsCode);
     return offset;
+}
+
+binary::MetaFileOffset binary::IntegerMeta::save(BinaryWriter& writer) {
+  binary::MetaFileOffset offset = Meta::save(writer);
+  writer.push_signedVarint(this->_value);
+  return offset;
+}
+
+binary::MetaFileOffset binary::EnumMeta::save(BinaryWriter& writer) {
+  binary::MetaFileOffset offset = Meta::save(writer);
+  size_t next = 0;
+  while (next < this->_members.size()) {
+    bool isConstant = this->_members[next].isConstant;
+    size_t end = next;
+    while (end < this->_members.size() &&
+           this->_members[end].isConstant == isConstant) {
+      end++;
+    }
+    writer.push_varint((uint64_t)(end - next) << 1 | (isConstant ? 1 : 0));
+    for (; next < end; next++) {
+      Member& member = this->_members[next];
+      if (isConstant) {
+        member.offset = member.constant.save(writer);
+      } else {
+        writer.push_pointer(member.name);
+        writer.push_signedVarint(member.constant._value);
+      }
+    }
+  }
+  writer.push_varint(0);
+  return offset;
 }
 
 binary::MetaFileOffset binary::RecordMeta::save(BinaryWriter& writer)
@@ -52,16 +96,28 @@ binary::MetaFileOffset binary::MethodMeta::save(BinaryWriter& writer)
     return offset;
 }
 
-binary::MetaFileOffset binary::PropertyMeta::save(binary::BinaryWriter& writer)
-{
-    binary::MetaFileOffset offset = Meta::save(writer);
-    if (this->_getter) {
-        writer.push_pointer(this->_getter);
-    }
-    if (this->_setter) {
-        writer.push_pointer(this->_setter);
-    }
-    return offset;
+binary::MetaFileOffset binary::PropertyMeta::save(
+    binary::BinaryWriter& writer) {
+  if (this->_flags & BinaryFlags::PropertySetterIsImplied) {
+    // Read as a method record that ends after the version, right in front of
+    // the property.
+    writer.push_short(
+        BinaryFlags::MethodIsImpliedSetter |
+        (this->_flags & (BinaryFlags::MemberIsOptional |
+                         BinaryFlags::IsIosAppExtensionAvailable)));
+    writer.push_byte(this->_introduced);
+  }
+  binary::MetaFileOffset offset = MemberMeta::save(writer);
+  if (this->_encoding) {
+    writer.push_pointer(this->_encoding);
+  }
+  if (this->_getter) {
+    writer.push_pointer(this->_getter);
+  }
+  if (this->_setter) {
+    writer.push_pointer(this->_setter);
+  }
+  return offset;
 }
 
 binary::MetaFileOffset binary::BaseClassMeta::save(BinaryWriter& writer)

@@ -60,7 +60,7 @@ bool TryEnsureExtendedClass(Local<Context> context, Local<v8::Function> ctor, Cl
 // thrown and false returned. `allowClass` admits a class constructor target,
 // registering an ES class target first.
 bool ResolveProxyReceiver(Isolate* isolate, Local<Object>& receiver, const char* action,
-                          const char* memberName, bool allowClass) {
+                          const MemberName& memberName, bool allowClass) {
   if (!receiver->IsProxy()) {
     return true;
   }
@@ -98,7 +98,7 @@ bool ResolveProxyReceiver(Isolate* isolate, Local<Object>& receiver, const char*
   }
 
   if (reason != nullptr) {
-    std::string message = std::string("Cannot ") + action + " '" + memberName + "' " + reason;
+    std::string message = std::string("Cannot ") + action + " '" + memberName.str() + "' " + reason;
     isolate->ThrowException(Exception::TypeError(tns::ToV8String(isolate, message)));
     return false;
   }
@@ -579,6 +579,11 @@ Local<Value> MetadataBuilder::ResolveMetaValue(Local<Context> context, const Met
   }
 
   if (meta->type() == MetaType::JsCode) {
+    const JsCodeMeta* jsCodeMeta = static_cast<const JsCodeMeta*>(meta);
+    if (jsCodeMeta->isInteger()) {
+      return Number::New(isolate, jsCodeMeta->number());
+    }
+
     JsCodeValueState* state = Caches::StateFor<JsCodeValueState>(isolate);
     if (state != nullptr) {
       auto it = state->values.find(meta);
@@ -587,7 +592,6 @@ Local<Value> MetadataBuilder::ResolveMetaValue(Local<Context> context, const Met
       }
     }
 
-    const JsCodeMeta* jsCodeMeta = static_cast<const JsCodeMeta*>(meta);
     Local<Value> result;
     if (jsCodeMeta->isEnumTable()) {
       // Same object __tsEnum builds (runtime/js/inline-functions.js); keep them
@@ -595,18 +599,16 @@ Local<Value> MetadataBuilder::ResolveMetaValue(Local<Context> context, const Met
       // gets the reverse entry. Members are defined, not Set, so the object
       // stays in fast mode and Object.prototype setters never run.
       Local<Object> enumObject = Object::New(isolate);
-      const Array<EnumField>* fields = jsCodeMeta->enumFields();
-      for (int i = 0; i < fields->count; i++) {
-        const EnumField& field = (*fields)[i];
-        Local<v8::String> name = tns::ToV8String(isolate, field.name.valuePtr());
-        Local<Value> value = Number::New(isolate, static_cast<double>(field.value));
+      jsCodeMeta->forEachEnumField([&](const char* fieldName, int64_t fieldValue) {
+        Local<v8::String> name = tns::ToV8String(isolate, fieldName);
+        Local<Value> value = Number::New(isolate, static_cast<double>(fieldValue));
         Local<v8::String> valueKey;
         if (!value->ToString(context).ToLocal(&valueKey) ||
             !enumObject->CreateDataProperty(context, name, value).FromMaybe(false) ||
             !enumObject->CreateDataProperty(context, valueKey, name).FromMaybe(false)) {
           tns::Assert(false, isolate);
         }
-      }
+      });
       if (!enumObject->SetIntegrityLevel(context, IntegrityLevel::kFrozen).FromMaybe(false)) {
         tns::Assert(false, isolate);
       }
@@ -1126,13 +1128,13 @@ void CollectInstanceMemberNames(const BaseClassMeta* meta, Class klass, bool own
   if (ownMembers) {
     for (auto it = meta->instanceMethods->begin(); it != meta->instanceMethods->end(); it++) {
       const MethodMeta* methodMeta = (*it).valuePtr();
-      if (methodMeta->isAvailableInClasses(pair, false)) {
+      if (methodMeta->isAvailableInClasses(pair, false, *meta)) {
         names.emplace(methodMeta->name(), 0);
       }
     }
     for (auto it = meta->instanceProps->begin(); it != meta->instanceProps->end(); it++) {
       const PropertyMeta* propMeta = (*it).valuePtr();
-      if (!propMeta->isAvailableInClasses(pair, false)) {
+      if (!propMeta->isAvailableInClasses(pair, false, *meta)) {
         continue;
       }
       uint8_t accessors = (propMeta->hasGetter() ? 1 : 0) + (propMeta->hasSetter() ? 1 : 0);
@@ -1298,7 +1300,7 @@ void MetadataBuilder::RegisterInstanceMethods(
 
   for (auto it = meta->instanceMethods->begin(); it != meta->instanceMethods->end(); it++) {
     const MethodMeta* methodMeta = (*it).valuePtr();
-    if (!methodMeta->isAvailableInClasses(pair, false)) {
+    if (!methodMeta->isAvailableInClasses(pair, false, *meta)) {
       continue;
     }
 
@@ -1312,7 +1314,7 @@ void MetadataBuilder::RegisterInstanceMethods(
           FunctionTemplate::New(isolate, InstanceMethodCallback, ext);
       proto->Set(tns::ToV8String(isolate, methodMeta->jsName()), instanceMethodTemplate);
       if (guarded != nullptr) {
-        guarded->push_back(methodMeta->jsName());
+        guarded->push_back(methodMeta->jsName().str());
       }
       names.emplace(methodName, 0);
     }
@@ -1328,7 +1330,7 @@ void MetadataBuilder::RegisterInstanceProperties(
 
   for (auto it = meta->instanceProps->begin(); it != meta->instanceProps->end(); it++) {
     const PropertyMeta* propMeta = (*it).valuePtr();
-    if (!propMeta->isAvailableInClasses(pair, false)) {
+    if (!propMeta->isAvailableInClasses(pair, false, *meta)) {
       continue;
     }
 
@@ -1411,7 +1413,7 @@ void MetadataBuilder::RegisterStaticMethods(
   Isolate* isolate = v8::Isolate::GetCurrent();
   for (auto it = meta->staticMethods->begin(); it != meta->staticMethods->end(); it++) {
     const MethodMeta* methodMeta = (*it).valuePtr();
-    if (!methodMeta->isAvailableInClasses(pair, true)) {
+    if (!methodMeta->isAvailableInClasses(pair, true, *meta)) {
       continue;
     }
 
@@ -1450,7 +1452,7 @@ void MetadataBuilder::RegisterStaticProperties(
 
   for (auto it = meta->staticProps->begin(); it != meta->staticProps->end(); it++) {
     const PropertyMeta* propMeta = (*it).valuePtr();
-    if (!propMeta->isAvailableInClasses(pair, true)) {
+    if (!propMeta->isAvailableInClasses(pair, true, *meta)) {
       continue;
     }
 
@@ -1916,12 +1918,12 @@ void MetadataBuilder::StructFieldSetterCallback(Local<v8::Name> property, Local<
 }
 
 void MetadataBuilder::DefineFunctionLengthProperty(Local<Context> context,
-                                                   const TypeEncodingsList<ArrayCount>* encodings,
+                                                   const SignatureEncodings& encodings,
                                                    Local<v8::Function> func) {
   Isolate* isolate = v8::Isolate::GetCurrent();
   const PropertyAttribute readOnlyFlags = static_cast<PropertyAttribute>(
       PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
-  int paramsCount = std::max(0, encodings->count - 1);
+  int paramsCount = std::max(0, encodings.count - 1);
   bool success = func->DefineOwnProperty(context, tns::ToV8String(isolate, "length"),
                                          Number::New(isolate, paramsCount), readOnlyFlags)
                      .FromMaybe(false);
@@ -1952,7 +1954,7 @@ void MetadataBuilder::CFunctionCallback(const FunctionCallbackInfo<Value>& info)
     // Always the declared count: libffi has no type for an extra argument, and
     // the callee would read a missing one from whatever its register or stack
     // slot holds. A missing argument is undefined, which is passed as zero.
-    int argumentCount = item->meta_->encodings()->count - 1;
+    int argumentCount = item->meta_->encodings().count - 1;
 
     if (strcmp(item->meta_->jsName(), "UIApplicationMain") == 0) {
       std::vector<std::shared_ptr<Persistent<Value>>> args;
@@ -1970,7 +1972,7 @@ void MetadataBuilder::CFunctionCallback(const FunctionCallbackInfo<Value>& info)
           Local<Value> arg = args[i]->Get(isolate);
           localArgs.push_back(arg);
         }
-        const TypeEncoding* typeEncoding = item->meta_->encodings()->first();
+        const TypeEncoding* typeEncoding = item->meta_->encodings().first();
         V8VectorArgs vectorArgs(localArgs);
         Local<Context> context = Caches::Get(isolate)->GetContext();
         v8::Unlocker unlocker(isolate);
@@ -1983,7 +1985,7 @@ void MetadataBuilder::CFunctionCallback(const FunctionCallbackInfo<Value>& info)
     }
 
     V8FunctionCallbackArgs args(info, argumentCount);
-    const TypeEncoding* typeEncoding = item->meta_->encodings()->first();
+    const TypeEncoding* typeEncoding = item->meta_->encodings().first();
     Local<Context> context = isolate->GetCurrentContext();
     const FunctionMeta* funcMeta = item->meta_;
     CMethodCall methodCall(context, item->userData_, typeEncoding, args,
@@ -2039,9 +2041,8 @@ v8::Intercepted MetadataBuilder::SwizzledInstanceMethodCallback(
     return v8::Intercepted::kNo;
   }
 
-  int index = meta->instanceMethods->binarySearch([methodName](const PtrTo<MethodMeta>& current) {
-    const MethodMeta* methodMeta = current.valuePtr();
-    return strcmp(methodMeta->jsName(), methodName.c_str());
+  int index = meta->instanceMethods->binarySearch([&](const PtrTo<MethodMeta>& current) {
+    return current->jsName().compare(methodName.data(), methodName.length());
   });
 
   if (index < 0) {
@@ -2050,8 +2051,8 @@ v8::Intercepted MetadataBuilder::SwizzledInstanceMethodCallback(
 
   const MethodMeta* methodMeta = meta->instanceMethods->operator[](index).valuePtr();
 
-  const TypeEncoding* typeEncoding = methodMeta->encodings()->first();
-  int argsCount = methodMeta->encodings()->count - 1;
+  const TypeEncoding* typeEncoding = methodMeta->encodings().first();
+  int argsCount = methodMeta->encodings().count - 1;
   std::string compilerEncoding = ClassBuilder::GetTypeEncoding(typeEncoding, argsCount);
   std::shared_ptr<Persistent<Value>> poCallback =
       std::make_shared<Persistent<Value>>(isolate, value);
@@ -2087,9 +2088,8 @@ v8::Intercepted MetadataBuilder::SwizzledPropertyCallback(
     return v8::Intercepted::kNo;
   }
 
-  int index = meta->instanceProps->binarySearch([propertyName](const PtrTo<PropertyMeta>& current) {
-    const PropertyMeta* propertyMeta = current.valuePtr();
-    return strcmp(propertyMeta->jsName(), propertyName.c_str());
+  int index = meta->instanceProps->binarySearch([&](const PtrTo<PropertyMeta>& current) {
+    return strcmp(current->jsName(), propertyName.c_str());
   });
 
   if (index < 0) {
@@ -2137,7 +2137,7 @@ v8::Intercepted MetadataBuilder::SwizzledPropertyCallback(
           memset(retValue, 0, cif->rtype->size);
         } else {
           const MethodMeta* getterMeta = context->meta_->getter();
-          const TypeEncoding* typeEncoding = getterMeta->encodings()->first();
+          const TypeEncoding* typeEncoding = getterMeta->encodings().first();
           bool writtenUnowned =
               ArgConverter::SetValue(v8Context, retValue, cif->rtype->size, res, typeEncoding);
           ArgConverter::RetainOwnedResult(
@@ -2150,7 +2150,7 @@ v8::Intercepted MetadataBuilder::SwizzledPropertyCallback(
       }
     };
 
-    const TypeEncoding* typeEncoding = propertyMeta->getter()->encodings()->first();
+    const TypeEncoding* typeEncoding = propertyMeta->getter()->encodings().first();
     std::string compilerEncoding = ClassBuilder::GetAccessorTypeEncoding(typeEncoding, 0, "@@:");
 
     Local<Value> getter = desc.get();
@@ -2189,7 +2189,7 @@ v8::Intercepted MetadataBuilder::SwizzledPropertyCallback(
         Local<Object> self_ = ArgConverter::WrapCallbackSelf(v8Context, thiz);
 
         uint8_t* argBuffer = (uint8_t*)argValues[2];
-        const TypeEncoding* typeEncoding = context->meta_->setter()->encodings()->first()->next();
+        const TypeEncoding* typeEncoding = context->meta_->setter()->encodings().first()->next();
         BaseCall call(argBuffer);
         Local<Value> jsWrapper = Interop::GetResult(v8Context, typeEncoding, &call, true);
         Local<Value> params[1] = {jsWrapper};
@@ -2208,7 +2208,7 @@ v8::Intercepted MetadataBuilder::SwizzledPropertyCallback(
       }
     };
 
-    const TypeEncoding* typeEncoding = propertyMeta->setter()->encodings()->first();
+    const TypeEncoding* typeEncoding = propertyMeta->setter()->encodings().first();
     Local<Value> setter = desc.set();
     std::shared_ptr<Persistent<v8::Function>> poSetterFunc =
         std::make_shared<Persistent<v8::Function>>(isolate, setter.As<v8::Function>());

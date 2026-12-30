@@ -296,3 +296,51 @@ typedef struct TNSLinkedHolder {
 - (TNSLinkedNode*)nextOf:(TNSLinkedNode*)node;
 - (TNSLinkedHolder)holderWithLeaf:(TNSLinkedLeaf*)leaf;
 @end
+
+// Selectors that share a JS name. The two that also take the same number of
+// arguments cannot both keep it: the generator renames one of them.
+@interface TNSMemberNames : NSObject
+- (NSString*)fooBar;
+- (NSString*)fooBar:(int)value;
+- (NSString*)foo:(int)value bar:(int)other;
+- (NSString*)foo:(int)value Bar:(int)other;
+@end
+
+// Properties whose accessors are not the ones the property alone implies.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wproperty-attribute-mismatch"
+#pragma clang diagnostic ignored "-Wmismatched-parameter-types"
+@interface TNSAccessorForms : NSObject
+@property(nonatomic) int implied;
+@property(nonatomic, getter=isRenamed, setter=assignRenamed:) BOOL renamed;
+@property(nonatomic, getter=isEnabled) BOOL enabled;
+@property(nonatomic, readonly) int readonlyValue;
+@property(class, nonatomic) int shared;
+@property(nonatomic) int lateSetter;
+- (void)setLateSetter:(int)value __attribute__((availability(ios, introduced = 31.7)));
+@property(nonatomic) int lateGetter;
+- (int)lateGetter __attribute__((availability(ios, introduced = 31.7)));
+@property(nonatomic, copy) NSString* looseSetter;
+- (void)setLooseSetter:(id)value;
+@property(nonatomic) int availableLater __attribute__((availability(ios, introduced=31.7)));
+@end
+#pragma clang diagnostic pop
+
+// Members of this module on a class of another one.
+@interface NSDateComponents (TNSOtherModule)
+@property(nonatomic, readonly) int tnsCategoryProperty;
+- (int)tnsCategoryMethod:(int)value;
++ (int)tnsCategoryStaticMethod;
+@end
+
+typedef NS_ENUM(uint64_t, TNSUnsignedEnum) {
+  TNSUnsignedEnumHighest = UINT64_MAX,
+  TNSUnsignedEnumHighBit = 1ULL << 63,
+  TNSUnsignedEnumThirtyTwoBits = 1ULL << 32,
+};
+
+typedef NS_ENUM(NSInteger, TNSPartlyAvailableEnum) {
+  TNSPartlyAvailableEnumAlways = 1,
+  TNSPartlyAvailableEnumLater __attribute__((availability(ios, introduced = 31.7))) = 2,
+  TNSPartlyAvailableEnumSoon __attribute__((availability(ios, introduced = 9.0))) = 3,
+};

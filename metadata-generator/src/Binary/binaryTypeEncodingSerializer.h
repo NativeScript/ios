@@ -23,6 +23,16 @@ class BinaryTypeEncodingSerializer
   BinaryWriter& _heapWriter;
   MetaFile* _file;
 
+  std::vector<unique_ptr<TypeEncoding> > createEncodings(
+      const std::vector< ::Meta::Type*>& types);
+
+  static MetaFileOffset writeList(
+      const std::vector<unique_ptr<TypeEncoding> >& encodings,
+      BinaryWriter& writer);
+
+  static std::string encode(
+      const std::vector<unique_ptr<TypeEncoding> >& encodings);
+
   unique_ptr<TypeEncoding> serializeRecordEncoding(
       const binary::BinaryTypeEncodingType encodingType,
       const std::vector< ::Meta::RecordField>& fields);
@@ -32,6 +42,12 @@ class BinaryTypeEncodingSerializer
       : _heapWriter(heapWriter), _file(file) {}
 
   MetaFileOffset visit(std::vector< ::Meta::Type*>& types);
+
+  /*
+   * \brief The bytes \c visit would write for these types. Equal bytes mean
+   * equal types.
+   */
+  std::string encode(const std::vector< ::Meta::Type*>& types);
 
   virtual unique_ptr<TypeEncoding> visitVoid() override;
 

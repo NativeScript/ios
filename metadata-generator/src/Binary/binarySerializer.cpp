@@ -22,46 +22,60 @@ uint8_t convertVersion(Meta::Version version)
     return result;
 }
 
-void binary::BinarySerializer::serializeBase(::Meta::Meta* meta, binary::Meta& binaryMetaStruct)
-{
-    // name
-    bool hasName = meta->name != meta->jsName;
-    bool hasDemangledName = !meta->demangledName.empty();
-    if (hasName || hasDemangledName) {
-        MetaFileOffset offsets[3] = { 0 };
-        int nOffsets = 0;
-        if (hasName) {
-            offsets[nOffsets++] = this->heapWriter.push_string(meta->jsName);
-        }
-        offsets[nOffsets++] = this->heapWriter.push_string(meta->name);
-        if (hasDemangledName) {
-            offsets[nOffsets++] = this->heapWriter.push_string(meta->demangledName);
-        }
-        binaryMetaStruct._names = this->heapWriter.currentPosition();
-
-        for (int i = 0; i < nOffsets; i++) {
-            this->heapWriter.push_pointer(offsets[i]);
-        }
+// The JS name the runtime gives a member that has no explicit one: MemberName
+// in NativeScript/runtime/MemberName.h.
+static std::string jsNameFromSelector(const std::string& selector) {
+  std::string name;
+  bool startsPart = false;
+  for (char c : selector) {
+    if (c == ':') {
+      startsPart = !name.empty();
+      continue;
     }
-    else {
-        binaryMetaStruct._names = this->heapWriter.push_string(meta->jsName);
+    bool isLower = c >= 'a' && c <= 'z';
+    name.push_back(startsPart && isLower ? c - 'a' + 'A' : c);
+    startsPart = false;
+  }
+  return name;
+}
+
+void binary::BinarySerializer::serializeBase(::Meta::Meta* meta,
+                                             binary::Meta& binaryMetaStruct) {
+  this->serializeBase(meta, binaryMetaStruct, meta->name != meta->jsName);
+}
+
+void binary::BinarySerializer::serializeBase(::Meta::Meta* meta,
+                                             binary::Meta& binaryMetaStruct,
+                                             bool hasName) {
+  // name
+  bool hasDemangledName = !meta->demangledName.empty();
+  if (hasName || hasDemangledName) {
+    std::vector<MetaFileOffset> names;
+    if (hasName) {
+      names.push_back(this->heapWriter.push_string(meta->jsName));
     }
+    names.push_back(this->heapWriter.push_string(meta->name));
+    if (hasDemangledName) {
+      names.push_back(this->heapWriter.push_string(meta->demangledName));
+    }
+    binaryMetaStruct._names = this->heapWriter.push_nameList(names);
+  } else {
+    binaryMetaStruct._names = this->heapWriter.push_string(meta->name);
+  }
 
-    // flags
-    auto& flags = binaryMetaStruct._flags;
-    if (hasName)
-        flags |= BinaryFlags::HasName;
-    if (hasDemangledName)
-        flags |= BinaryFlags::HasDemangledName;
-    if (meta->getFlags(::Meta::MetaFlags::IsIosAppExtensionAvailable))
-        flags |= BinaryFlags::IsIosAppExtensionAvailable;
+  // flags
+  auto& flags = binaryMetaStruct._flags;
+  if (hasName) flags |= BinaryFlags::HasName;
+  if (hasDemangledName) flags |= BinaryFlags::HasDemangledName;
+  if (meta->getFlags(::Meta::MetaFlags::IsIosAppExtensionAvailable))
+    flags |= BinaryFlags::IsIosAppExtensionAvailable;
 
-    // module
-    binaryMetaStruct._topLevelModule =
-        this->topLevelModuleRecord(meta->module->getTopLevelModule());
+  // module
+  binaryMetaStruct._topLevelModule =
+      this->topLevelModuleIndex(meta->module->getTopLevelModule());
 
-    // introduced in
-    binaryMetaStruct._introduced = convertVersion(meta->introducedIn);
+  // introduced in
+  binaryMetaStruct._introduced = convertVersion(meta->introducedIn);
 }
 
 void binary::BinarySerializer::serializeBaseClass(::Meta::BaseClassMeta* meta, binary::BaseClassMeta& binaryMetaStruct)
@@ -74,7 +88,7 @@ void binary::BinarySerializer::serializeBaseClass(::Meta::BaseClassMeta* meta, b
     std::sort(meta->instanceMethods.begin(), meta->instanceMethods.end(), compareMetasByJsName< ::Meta::MethodMeta>);
     for (::Meta::MethodMeta* methodMeta : meta->instanceMethods) {
         binary::MethodMeta binaryMeta;
-        this->serializeMethod(methodMeta, binaryMeta);
+        this->serializeMethod(methodMeta, meta, binaryMeta);
         offsets.push_back(binaryMeta.save(this->heapWriter));
     }
     binaryMetaStruct._instanceMethods = this->heapWriter.push_binaryArray(offsets);
@@ -84,7 +98,7 @@ void binary::BinarySerializer::serializeBaseClass(::Meta::BaseClassMeta* meta, b
     std::sort(meta->staticMethods.begin(), meta->staticMethods.end(), compareMetasByJsName< ::Meta::MethodMeta>);
     for (::Meta::MethodMeta* methodMeta : meta->staticMethods) {
         binary::MethodMeta binaryMeta;
-        this->serializeMethod(methodMeta, binaryMeta);
+        this->serializeMethod(methodMeta, meta, binaryMeta);
         offsets.push_back(binaryMeta.save(this->heapWriter));
     }
     binaryMetaStruct._staticMethods = this->heapWriter.push_binaryArray(offsets);
@@ -94,7 +108,7 @@ void binary::BinarySerializer::serializeBaseClass(::Meta::BaseClassMeta* meta, b
     std::sort(meta->instanceProperties.begin(), meta->instanceProperties.end(), compareMetasByJsName< ::Meta::PropertyMeta>);
     for (::Meta::PropertyMeta* propertyMeta : meta->instanceProperties) {
         binary::PropertyMeta binaryMeta;
-        this->serializeProperty(propertyMeta, binaryMeta);
+        this->serializeProperty(propertyMeta, meta, binaryMeta);
         offsets.push_back(binaryMeta.save(this->heapWriter));
     }
     binaryMetaStruct._instanceProperties = this->heapWriter.push_binaryArray(offsets);
@@ -104,7 +118,7 @@ void binary::BinarySerializer::serializeBaseClass(::Meta::BaseClassMeta* meta, b
     std::sort(meta->staticProperties.begin(), meta->staticProperties.end(), compareMetasByJsName< ::Meta::PropertyMeta>);
     for (::Meta::PropertyMeta* propertyMeta : meta->staticProperties) {
         binary::PropertyMeta binaryMeta;
-        this->serializeProperty(propertyMeta, binaryMeta);
+        this->serializeProperty(propertyMeta, meta, binaryMeta);
         offsets.push_back(binaryMeta.save(this->heapWriter));
     }
     binaryMetaStruct._staticProperties = this->heapWriter.push_binaryArray(offsets);
@@ -129,58 +143,140 @@ void binary::BinarySerializer::serializeBaseClass(::Meta::BaseClassMeta* meta, b
     binaryMetaStruct._initializersStartIndex = firstInitializerIndex;
 }
 
-void binary::BinarySerializer::serializeMember(::Meta::Meta* meta, binary::MemberMeta& binaryMetaStruct)
-{
-    this->serializeBase(meta, binaryMetaStruct);
-    // Clear only the type information in the lower 3 bits. The old mask also
-    // dropped bits 8 and up, which would silently discard any member flag
-    // stored there.
-    binaryMetaStruct._flags &= ~0b111;
+void binary::BinarySerializer::serializeMember(
+    ::Meta::Meta* meta, const ::Meta::BaseClassMeta* owner,
+    binary::MemberMeta& binaryMetaStruct) {
+  this->serializeBase(meta, binaryMetaStruct,
+                      jsNameFromSelector(meta->name) != meta->jsName);
+  // Members have no declaration type. The bits above it hold member flags.
+  binaryMetaStruct._flags &= ~0b111;
 
-    if (meta->getFlags(::Meta::MetaFlags::MemberIsOptional))
-        binaryMetaStruct._flags |= BinaryFlags::MemberIsOptional;
+  if (meta->getFlags(::Meta::MetaFlags::MemberIsOptional))
+    binaryMetaStruct._flags |= BinaryFlags::MemberIsOptional;
 
+  if (meta->module->getTopLevelModule() != owner->module->getTopLevelModule()) {
+    binaryMetaStruct._flags |= BinaryFlags::MemberHasModule;
+  }
 }
 
-void binary::BinarySerializer::serializeMethod(::Meta::MethodMeta* meta, binary::MethodMeta& binaryMetaStruct)
-{
-    this->serializeMember(meta, binaryMetaStruct);
+void binary::BinarySerializer::serializeMethod(
+    ::Meta::MethodMeta* meta, const ::Meta::BaseClassMeta* owner,
+    binary::MethodMeta& binaryMetaStruct) {
+  this->serializeMember(meta, owner, binaryMetaStruct);
 
-    if (meta->getFlags(::Meta::MetaFlags::MethodIsVariadic))
-        binaryMetaStruct._flags |= BinaryFlags::MethodIsVariadic;
-    if (meta->getFlags(::Meta::MetaFlags::MethodIsNullTerminatedVariadic))
-        binaryMetaStruct._flags |= BinaryFlags::MethodIsNullTerminatedVariadic;
-    if (meta->getFlags(::Meta::MetaFlags::MethodOwnsReturnedCocoaObject))
-        binaryMetaStruct._flags |= BinaryFlags::MethodOwnsReturnedCocoaObject;
-    if (meta->getFlags(::Meta::MetaFlags::MethodHasErrorOutParameter))
-        binaryMetaStruct._flags |= BinaryFlags::MethodHasErrorOutParameter;
-    if (meta->getFlags(::Meta::MetaFlags::MethodIsInitializer))
-        binaryMetaStruct._flags |= BinaryFlags::MethodIsInitializer;
+  if (meta->getFlags(::Meta::MetaFlags::MethodIsVariadic))
+    binaryMetaStruct._flags |= BinaryFlags::MethodIsVariadic;
+  if (meta->getFlags(::Meta::MetaFlags::MethodIsNullTerminatedVariadic))
+    binaryMetaStruct._flags |= BinaryFlags::MethodIsNullTerminatedVariadic;
+  if (meta->getFlags(::Meta::MetaFlags::MethodOwnsReturnedCocoaObject))
+    binaryMetaStruct._flags |= BinaryFlags::MethodOwnsReturnedCocoaObject;
+  if (meta->getFlags(::Meta::MetaFlags::MethodHasErrorOutParameter))
+    binaryMetaStruct._flags |= BinaryFlags::MethodHasErrorOutParameter;
+  if (meta->getFlags(::Meta::MetaFlags::MethodIsInitializer))
+    binaryMetaStruct._flags |= BinaryFlags::MethodIsInitializer;
 
-    binaryMetaStruct._encoding = this->typeEncodingSerializer.visit(meta->signature);
-    if (!meta->constructorTokens.empty()) {
-      binaryMetaStruct._flags |= BinaryFlags::MethodHasConstructorTokens;
-      binaryMetaStruct._constructorTokens =
-          this->heapWriter.push_string(meta->constructorTokens);
-    }
+  binaryMetaStruct._encoding =
+      this->typeEncodingSerializer.visit(meta->signature);
+  if (!meta->constructorTokens.empty()) {
+    binaryMetaStruct._flags |= BinaryFlags::MethodHasConstructorTokens;
+    binaryMetaStruct._constructorTokens =
+        this->heapWriter.push_string(meta->constructorTokens);
+  }
 }
 
-void binary::BinarySerializer::serializeProperty(::Meta::PropertyMeta* meta, binary::PropertyMeta& binaryMetaStruct)
-{
-    this->serializeMember(meta, binaryMetaStruct);
+bool binary::BinarySerializer::hasAttributesOf(
+    const ::Meta::PropertyMeta& property, const ::Meta::MethodMeta& accessor) {
+  const ::Meta::MetaFlags shared[] = {
+      ::Meta::MetaFlags::MemberIsOptional,
+      ::Meta::MetaFlags::IsIosAppExtensionAvailable};
+  for (::Meta::MetaFlags flag : shared) {
+    if (accessor.getFlags(flag) != property.getFlags(flag)) {
+      return false;
+    }
+  }
+  const ::Meta::MetaFlags methodOnly[] = {
+      ::Meta::MetaFlags::MethodIsVariadic,
+      ::Meta::MetaFlags::MethodIsNullTerminatedVariadic,
+      ::Meta::MetaFlags::MethodOwnsReturnedCocoaObject,
+      ::Meta::MetaFlags::MethodHasErrorOutParameter,
+      ::Meta::MetaFlags::MethodIsInitializer};
+  for (::Meta::MetaFlags flag : methodOnly) {
+    if (accessor.getFlags(flag)) {
+      return false;
+    }
+  }
+  return accessor.constructorTokens.empty() &&
+         accessor.demangledName == property.demangledName &&
+         accessor.module->getTopLevelModule() ==
+             property.module->getTopLevelModule() &&
+         convertVersion(accessor.introducedIn) ==
+             convertVersion(property.introducedIn);
+}
 
-    if (meta->getter) {
-        binaryMetaStruct._flags |= BinaryFlags::PropertyHasGetter;
-        binary::MethodMeta binaryMeta;
-        this->serializeMethod(meta->getter, binaryMeta);
-        binaryMetaStruct._getter = binaryMeta.save(this->heapWriter);
+bool binary::BinarySerializer::impliesGetter(::Meta::PropertyMeta& property) {
+  const ::Meta::MethodMeta* getter = property.getter;
+  return getter != nullptr && getter->name == property.name &&
+         getter->jsName == property.jsName && getter->signature.size() == 1 &&
+         hasAttributesOf(property, *getter);
+}
+
+bool binary::BinarySerializer::impliesSetter(::Meta::PropertyMeta& property) {
+  const ::Meta::MethodMeta* setter = property.setter;
+  if (setter == nullptr || property.name.empty() ||
+      setter->signature.size() != 2) {
+    return false;
+  }
+  std::string selector = "set" + property.name + ":";
+  if (selector[3] >= 'a' && selector[3] <= 'z') {
+    selector[3] -= 'a' - 'A';
+  }
+  if (setter->name != selector ||
+      setter->jsName != jsNameFromSelector(selector) ||
+      !hasAttributesOf(property, *setter)) {
+    return false;
+  }
+
+  // An implied getter takes its type from the setter's signature.
+  const std::vector<::Meta::Type*>& signature = setter->signature;
+  BinaryTypeEncodingSerializer& serializer = this->typeEncodingSerializer;
+  return signature[0]->is(::Meta::TypeType::TypeVoid) &&
+         (!this->impliesGetter(property) ||
+          serializer.encode({signature[1]}) ==
+              serializer.encode(property.getter->signature));
+}
+
+void binary::BinarySerializer::serializeProperty(
+    ::Meta::PropertyMeta* meta, const ::Meta::BaseClassMeta* owner,
+    binary::PropertyMeta& binaryMetaStruct) {
+  this->serializeMember(meta, owner, binaryMetaStruct);
+
+  bool getterIsImplied = this->impliesGetter(*meta);
+  bool setterIsImplied = this->impliesSetter(*meta);
+  if (setterIsImplied) {
+    binaryMetaStruct._flags |= BinaryFlags::PropertySetterIsImplied;
+    binaryMetaStruct._encoding =
+        this->typeEncodingSerializer.visit(meta->setter->signature);
+  }
+  if (getterIsImplied) {
+    binaryMetaStruct._flags |= BinaryFlags::PropertyGetterIsImplied;
+    if (!setterIsImplied) {
+      binaryMetaStruct._encoding =
+          this->typeEncodingSerializer.visit(meta->getter->signature);
     }
-    if (meta->setter) {
-        binaryMetaStruct._flags |= BinaryFlags::PropertyHasSetter;
-        binary::MethodMeta binaryMeta;
-        this->serializeMethod(meta->setter, binaryMeta);
-        binaryMetaStruct._setter = binaryMeta.save(this->heapWriter);
-    }
+  }
+
+  if (meta->getter && !getterIsImplied) {
+    binaryMetaStruct._flags |= BinaryFlags::PropertyHasGetterRecord;
+    binary::MethodMeta binaryMeta;
+    this->serializeMethod(meta->getter, owner, binaryMeta);
+    binaryMetaStruct._getter = binaryMeta.save(this->heapWriter);
+  }
+  if (meta->setter && !setterIsImplied) {
+    binaryMetaStruct._flags |= BinaryFlags::PropertyHasSetterRecord;
+    binary::MethodMeta binaryMeta;
+    this->serializeMethod(meta->setter, owner, binaryMeta);
+    binaryMetaStruct._setter = binaryMeta.save(this->heapWriter);
+  }
 }
 
 void binary::BinarySerializer::serializeRecord(::Meta::RecordMeta* meta, binary::RecordMeta& binaryMetaStruct)
@@ -213,23 +309,21 @@ void binary::BinarySerializer::serializeContainer(std::vector<std::pair<clang::M
 void binary::BinarySerializer::serializeModules(
     const std::vector<clang::Module*>& topLevelModules) {
   for (clang::Module* module : topLevelModules) {
-    this->topLevelModuleRecord(module);
+    this->topLevelModuleIndex(module);
   }
 }
 
-binary::MetaFileOffset binary::BinarySerializer::topLevelModuleRecord(
+uint16_t binary::BinarySerializer::topLevelModuleIndex(
     clang::Module* topLevelModule) {
   std::string topLevelModuleName = topLevelModule->getFullModuleName();
-  MetaFileOffset moduleOffset =
-      this->file->getFromTopLevelModulesTable(topLevelModuleName);
-  if (moduleOffset != 0) {
-    return moduleOffset;
+  uint16_t index = 0;
+  if (this->file->tryGetTopLevelModuleIndex(topLevelModuleName, index)) {
+    return index;
   }
   binary::ModuleMeta moduleMeta{};
   serializeModule(topLevelModule, moduleMeta);
-  moduleOffset = moduleMeta.save(this->heapWriter);
-  this->file->registerInTopLevelModulesTable(topLevelModuleName, moduleOffset);
-  return moduleOffset;
+  return this->file->registerInTopLevelModulesTable(
+      topLevelModuleName, moduleMeta.save(this->heapWriter));
 }
 
 static llvm::ErrorOr<llvm::SmallString<128>> getFrameworkLib(clang::Module* framework, const std::string& library) {
@@ -371,8 +465,85 @@ void binary::BinarySerializer::serializeLibrary(clang::Module::LinkLibrary* libr
     binaryLib._name = this->heapWriter.push_string(library->Library);
 }
 
+// False when the text is anything but a decimal integer of up to 64 bits.
+static bool parseInteger(const std::string& text, int64_t& value,
+                         bool& isUnsigned) {
+  value = std::strtoll(text.c_str(), nullptr, 10);
+  isUnsigned = false;
+  if (std::to_string(value) == text) {
+    return true;
+  }
+  uint64_t unsignedValue = std::strtoull(text.c_str(), nullptr, 10);
+  value = (int64_t)unsignedValue;
+  isUnsigned = true;
+  return std::to_string(unsignedValue) == text;
+}
+
+std::vector<binary::BinarySerializer::EnumMember>
+binary::BinarySerializer::membersOf(
+    const ::Meta::EnumMeta& meta,
+    std::map<std::string, ::Meta::EnumConstantMeta*>& constants) {
+  std::vector<EnumMember> members;
+  // A stripped name can equal another member's full name. Like a repeated key
+  // in an object literal, it keeps its first position and takes the last
+  // value: the order decides which name a shared value maps back to.
+  std::unordered_map<std::string, size_t> positions;
+  auto addFields = [&](const std::vector<::Meta::EnumField>& fields) {
+    for (const ::Meta::EnumField& field : fields) {
+      // Values that would not fit signed are already emitted signed by
+      // MetaFactory, so this round-trips the full range.
+      int64_t value = std::strtoll(field.value.c_str(), nullptr, 10);
+      auto [it, inserted] = positions.try_emplace(field.name, members.size());
+      if (inserted) {
+        members.push_back({field.name, value, nullptr});
+      } else {
+        members[it->second].value = value;
+      }
+    }
+  };
+  addFields(meta.swiftNameFields);
+  addFields(meta.fullNameFields);
+
+  for (EnumMember& member : members) {
+    auto it = constants.find(member.name);
+    int64_t value = 0;
+    bool isUnsigned = false;
+    if (it != constants.end() &&
+        parseInteger(it->second->value, value, isUnsigned) &&
+        value == member.value) {
+      member.constant = it->second;
+      constants.erase(it);
+    }
+  }
+  return members;
+}
+
 void binary::BinarySerializer::start(std::vector<std::pair<clang::Module*, std::vector< ::Meta::Meta*> > >& container)
 {
+  // Only constants of the enum's own module are written with it. Constants are
+  // registered where they are written, and among declarations of several
+  // modules that share a name the first one registered wins.
+  for (auto& module : container) {
+    std::map<std::string, ::Meta::EnumConstantMeta*> constants;
+    for (::Meta::Meta* meta : module.second) {
+      if (meta->is(::Meta::MetaType::EnumConstant)) {
+        constants.emplace(meta->jsName, &meta->as<::Meta::EnumConstantMeta>());
+      }
+    }
+    for (::Meta::Meta* meta : module.second) {
+      if (!meta->is(::Meta::MetaType::Enum)) {
+        continue;
+      }
+      std::vector<EnumMember> members =
+          membersOf(meta->as<::Meta::EnumMeta>(), constants);
+      for (const EnumMember& member : members) {
+        if (member.constant != nullptr) {
+          this->constantsInEnums.insert(member.constant);
+        }
+      }
+      this->enumMembers.emplace(meta, std::move(members));
+    }
+  }
 }
 
 void binary::BinarySerializer::finish(std::vector<std::pair<clang::Module*, std::vector< ::Meta::Meta*> > >& container)
@@ -431,70 +602,88 @@ void binary::BinarySerializer::visit(::Meta::UnionMeta* meta)
     this->file->registerInGlobalTables(*meta, binaryStruct.save(this->heapWriter));
 }
 
+binary::IntegerMeta binary::BinarySerializer::createInteger(::Meta::Meta* meta,
+                                                            int64_t value,
+                                                            bool isUnsigned) {
+  binary::IntegerMeta binaryStruct;
+  serializeBase(meta, binaryStruct);
+  if (isUnsigned) {
+    binaryStruct._flags |= BinaryFlags::JsCodeIsUnsigned;
+  }
+  binaryStruct._value = value;
+  return binaryStruct;
+}
+
 void binary::BinarySerializer::visit(::Meta::EnumMeta* meta)
 {
+  binary::EnumMeta binaryStruct;
+  serializeBase(meta, binaryStruct);
+
+  const std::vector<EnumMember>& members = this->enumMembers.at(meta);
+  for (const EnumMember& member : members) {
+    binary::EnumMeta::Member binaryMember{};
+    if (member.constant != nullptr) {
+      int64_t value = 0;
+      bool isUnsigned = false;
+      parseInteger(member.constant->value, value, isUnsigned);
+      binaryMember.isConstant = true;
+      binaryMember.constant =
+          this->createInteger(member.constant, value, isUnsigned);
+    } else {
+      binaryMember.name = this->heapWriter.push_string(member.name);
+      binaryMember.constant._value = member.value;
+    }
+    binaryStruct._members.push_back(binaryMember);
+  }
+
+  this->file->registerInGlobalTables(*meta,
+                                     binaryStruct.save(this->heapWriter));
+  for (size_t i = 0; i < members.size(); i++) {
+    if (members[i].constant != nullptr) {
+      this->file->registerInGlobalTables(*members[i].constant,
+                                         binaryStruct._members[i].offset);
+    }
+  }
+}
+
+void binary::BinarySerializer::serializeValue(::Meta::Meta* meta,
+                                              const std::string& value) {
+  MetaFileOffset offset = 0;
+  int64_t integer = 0;
+  bool isUnsigned = false;
+  if (parseInteger(value, integer, isUnsigned)) {
+    offset =
+        this->createInteger(meta, integer, isUnsigned).save(this->heapWriter);
+  } else {
     binary::JsCodeMeta binaryStruct;
     serializeBase(meta, binaryStruct);
-
-    // Names are interned, so the great majority cost nothing here: the same
-    // strings already back this enum's constants as standalone globals.
-    std::vector<std::pair<MetaFileOffset, int64_t>> entries;
-    // A stripped name can equal another member's full name. Like a repeated key
-    // in an object literal, it keeps its first position and takes the last
-    // value: the order decides which name a shared value maps back to.
-    std::unordered_map<std::string, size_t> positions;
-    auto addFields = [&](std::vector<::Meta::EnumField>& fields) {
-      for (::Meta::EnumField& field : fields) {
-        // Values that would not fit signed are already emitted signed by
-        // MetaFactory, so this round-trips the full range.
-        int64_t value = std::strtoll(field.value.c_str(), nullptr, 10);
-        auto [it, inserted] = positions.try_emplace(field.name, entries.size());
-        if (inserted) {
-          entries.emplace_back(this->heapWriter.push_string(field.name), value);
-        } else {
-          entries[it->second].second = value;
-        }
-      }
-    };
-    addFields(meta->swiftNameFields);
-    addFields(meta->fullNameFields);
-
-    binaryStruct._flags |= BinaryFlags::JsCodeIsEnumTable;
-    binaryStruct._jsCode =
-        this->heapWriter.push_arrayCount((MetaArrayCount)entries.size());
-    for (std::pair<MetaFileOffset, int64_t>& entry : entries) {
-      this->heapWriter.push_pointer(entry.first);
-      this->heapWriter.push_long(entry.second);
-    }
-    this->file->registerInGlobalTables(*meta, binaryStruct.save(this->heapWriter));
+    binaryStruct._jsCode = this->heapWriter.push_string(value);
+    offset = binaryStruct.save(this->heapWriter);
+  }
+  this->file->registerInGlobalTables(*meta, offset);
 }
 
 void binary::BinarySerializer::visit(::Meta::VarMeta* meta)
 {
-    if (meta->hasValue) {
-        // serialize as JsCodeMeta
-        binary::JsCodeMeta binaryStruct;
-        serializeBase(meta, binaryStruct);
-        binaryStruct._jsCode = this->heapWriter.push_string(meta->value);
-        this->file->registerInGlobalTables(*meta, binaryStruct.save(this->heapWriter));
-    }
-    else {
-        // serialize as VarMeta
-        binary::VarMeta binaryStruct;
-        serializeBase(meta, binaryStruct);
-        unique_ptr<binary::TypeEncoding> binarySignature = meta->signature->visit(this->typeEncodingSerializer);
-        binaryStruct._encoding = binarySignature->save(this->heapWriter);
-        this->file->registerInGlobalTables(*meta, binaryStruct.save(this->heapWriter));
-    }
+  if (meta->hasValue) {
+    this->serializeValue(meta, meta->value);
+    return;
+  }
+
+  binary::VarMeta binaryStruct;
+  serializeBase(meta, binaryStruct);
+  unique_ptr<binary::TypeEncoding> binarySignature =
+      meta->signature->visit(this->typeEncodingSerializer);
+  binaryStruct._encoding = binarySignature->save(this->heapWriter);
+  this->file->registerInGlobalTables(*meta,
+                                     binaryStruct.save(this->heapWriter));
 }
 
 void binary::BinarySerializer::visit(::Meta::EnumConstantMeta* meta)
 {
-    binary::JsCodeMeta binaryStruct;
-    serializeBase(meta, binaryStruct);
-
-    binaryStruct._jsCode = this->heapWriter.push_string(meta->value);
-    this->file->registerInGlobalTables(*meta, binaryStruct.save(this->heapWriter));
+  if (this->constantsInEnums.count(meta) == 0) {
+    this->serializeValue(meta, meta->value);
+  }
 }
 
 void binary::BinarySerializer::visit(::Meta::PropertyMeta* meta)

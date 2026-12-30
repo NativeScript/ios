@@ -1,13 +1,14 @@
 #pragma once
 
-#include "Utils/memoryStream.h"
-#include "binaryHashtable.h"
-#include "binaryReader.h"
-#include "binaryWriter.h"
 #include <memory>
 #include <vector>
 
 #include "Meta/MetaEntities.h"
+#include "Utils/memoryStream.h"
+#include "binaryHashtable.h"
+#include "binaryReader.h"
+#include "binaryStringTable.h"
+#include "binaryWriter.h"
 
 using namespace std;
 
@@ -28,7 +29,8 @@ private:
     std::unique_ptr<BinaryHashtable> _globalTableSymbolsNativeProtocols;
     std::unique_ptr<BinaryHashtable> _globalTableSymbolsNativeInterfaces;
 
-    std::map<std::string, MetaFileOffset> _topLevelModules;
+    std::vector<MetaFileOffset> _topLevelModules;
+    std::map<std::string, uint16_t> _topLevelModuleIndices;
     // Class names referenced by InterfaceIndexReference encodings, in index
     // order, alongside the reverse map used to assign those indices.
     std::vector<MetaFileOffset> _classNames;
@@ -38,8 +40,9 @@ private:
     // lands, so identical lists are interchangeable.
     std::map<std::string, MetaFileOffset> _encodingLists;
     std::shared_ptr<utils::MemoryStream> _heap;
+    std::shared_ptr<BinaryStringTable> _strings;
 
-public:
+   public:
     /*
          * \brief Constructs a \c MetaFile with the given size
          * \param size The number of meta objects this file will contain
@@ -52,6 +55,7 @@ public:
         this->_globalTableSymbolsNativeInterfaces = std::unique_ptr<BinaryHashtable>(new BinaryHashtable(size/10));
         this->_heap = std::shared_ptr<utils::MemoryStream>(new utils::MemoryStream());
         this->_heap->push_byte(0); // mark heap
+        this->_strings = std::make_shared<BinaryStringTable>();
     }
     MetaFile()
         : MetaFile(10)
@@ -80,18 +84,22 @@ public:
 
     /// module table
     /*
-         * \brief Adds a top level module in module table
-         * \param moduleName The name of the module
-         * \param offset The offset in the heap
-         */
-    void registerInTopLevelModulesTable(const std::string& moduleName, MetaFileOffset offset);
+     * \brief Adds a top level module in module table
+     * \param moduleName The name of the module
+     * \param offset The offset in the heap
+     * \return Its index in the table
+     */
+    uint16_t registerInTopLevelModulesTable(const std::string& moduleName,
+                                            MetaFileOffset offset);
 
     /*
-         * \brief Returns the offset to which the specified module is mapped in the module table.
-         * \param moduleName The name of the module
-         * \return The offset in the heap
-         */
-    binary::MetaFileOffset getFromTopLevelModulesTable(const std::string& moduleName);
+     * \brief Looks up the index of a top level module in the module table.
+     * \param moduleName The name of the module
+     * \param index Receives the index
+     * \return false if the module is not in the table
+     */
+    bool tryGetTopLevelModuleIndex(const std::string& moduleName,
+                                   uint16_t& index);
 
     /// class name table
     /*

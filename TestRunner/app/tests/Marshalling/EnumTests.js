@@ -86,6 +86,33 @@ describe(module.id, function () {
         expect(TNSWideEnum[-2]).toBe("TNSWideEnumMinusTwoAlias");
     });
 
+    it("wide and negative constants are globals too", function () {
+        expect(TNSWideEnumLowest).toBe(-Math.pow(2, 63));
+        expect(TNSWideEnumHighBit).toBe(Math.pow(2, 62));
+        expect(TNSWideEnumFortyBits).toBe(Math.pow(2, 40));
+        expect(TNSWideEnumMinusTwo).toBe(-2);
+        expect(TNSWideEnumMinusTwoAlias).toBe(-2);
+    });
+
+    // An enum object reads its members as signed, a global constant does not.
+    it("unsigned 64-bit constants", function () {
+        expect(TNSUnsignedEnumHighest).toBe(Math.pow(2, 64));
+        expect(TNSUnsignedEnumHighBit).toBe(Math.pow(2, 63));
+        expect(TNSUnsignedEnumThirtyTwoBits).toBe(Math.pow(2, 32));
+        expect(TNSUnsignedEnum.TNSUnsignedEnumHighest).toBe(-1);
+        expect(TNSUnsignedEnum.TNSUnsignedEnumHighBit).toBe(-Math.pow(2, 63));
+        expect(TNSUnsignedEnum.TNSUnsignedEnumThirtyTwoBits).toBe(Math.pow(2, 32));
+    });
+
+    it("a constant introduced later than its enum keeps its own version", function () {
+        expect(TNSPartlyAvailableEnumAlways).toBe(1);
+        expect(global.TNSPartlyAvailableEnumLater).toBeUndefined();
+        expect(TNSPartlyAvailableEnumSoon).toBe(3);
+        expect(TNSPartlyAvailableEnum.Always).toBe(1);
+        expect(TNSPartlyAvailableEnum.Later).toBe(2);
+        expect(TNSPartlyAvailableEnum.Soon).toBe(3);
+    });
+
     it("a stripped name equal to another member's full name counts once", function () {
         expect(TNSNestedEnum.TNSNestedEnumA).toBe(1);
         expect(TNSNestedEnum[1]).toBe("TNSNestedEnumTNSNestedEnumA");

@@ -1,4 +1,7 @@
 #include "metaFile.h"
+
+#include <stdexcept>
+
 #include "Utils/fileStream.h"
 
 unsigned int binary::MetaFile::size()
@@ -10,12 +13,26 @@ void binary::MetaFile::registerInGlobalTables(const ::Meta::Meta& meta, binary::
 {
     this->_globalTableSymbolsJs->add(meta.jsName, offset);
 
-    auto& nativeTable = (meta.type == ::Meta::MetaType::Protocol) ? this->_globalTableSymbolsNativeProtocols : this->_globalTableSymbolsNativeInterfaces;
+    if (meta.type == ::Meta::MetaType::Protocol) {
+      this->_globalTableSymbolsNativeProtocols->add(meta.name, offset);
+      if (!meta.demangledName.empty()) {
+        this->_globalTableSymbolsNativeProtocols->add(meta.demangledName,
+                                                      offset);
+      }
+      return;
+    }
 
-    nativeTable->add(meta.name, offset);
-
+    // The runtime searches this table only for names the JS table does not
+    // have, so a row under the declaration's own JS name is never read.
+    // Interfaces keep theirs: this is the table of native class names.
+    auto addNativeName = [&](const std::string& name) {
+      if (meta.type == ::Meta::MetaType::Interface || name != meta.jsName) {
+        this->_globalTableSymbolsNativeInterfaces->add(name, offset);
+      }
+    };
+    addNativeName(meta.name);
     if (!meta.demangledName.empty()) {
-        nativeTable->add(meta.demangledName, offset);
+      addNativeName(meta.demangledName);
     }
 }
 
@@ -24,15 +41,25 @@ binary::MetaFileOffset binary::MetaFile::getFromGlobalTable(const std::string& j
     return this->_globalTableSymbolsJs->get(jsName);
 }
 
-void binary::MetaFile::registerInTopLevelModulesTable(const std::string& moduleName, binary::MetaFileOffset offset)
-{
-    this->_topLevelModules.insert(std::pair<std::string, MetaFileOffset>(moduleName, offset));
+uint16_t binary::MetaFile::registerInTopLevelModulesTable(
+    const std::string& moduleName, binary::MetaFileOffset offset) {
+  if (this->_topLevelModules.size() > UINT16_MAX) {
+    throw std::length_error("Too many modules for a 16-bit module index.");
+  }
+  uint16_t index = (uint16_t)this->_topLevelModules.size();
+  this->_topLevelModules.push_back(offset);
+  this->_topLevelModuleIndices.emplace(moduleName, index);
+  return index;
 }
 
-binary::MetaFileOffset binary::MetaFile::getFromTopLevelModulesTable(const std::string& moduleName)
-{
-    std::map<std::string, MetaFileOffset>::iterator it = this->_topLevelModules.find(moduleName);
-    return (it != this->_topLevelModules.end()) ? it->second : 0;
+bool binary::MetaFile::tryGetTopLevelModuleIndex(const std::string& moduleName,
+                                                 uint16_t& index) {
+  auto it = this->_topLevelModuleIndices.find(moduleName);
+  if (it == this->_topLevelModuleIndices.end()) {
+    return false;
+  }
+  index = it->second;
+  return true;
 }
 
 bool binary::MetaFile::internClassName(const std::string& name,
@@ -72,7 +99,7 @@ void binary::MetaFile::recordEncodingList(const std::string& bytes,
 
 binary::BinaryWriter binary::MetaFile::heap_writer()
 {
-    return binary::BinaryWriter(this->_heap);
+  return binary::BinaryWriter(this->_heap, this->_strings);
 }
 
 binary::BinaryReader binary::MetaFile::heap_reader()
@@ -103,15 +130,17 @@ void binary::MetaFile::save(std::shared_ptr<utils::Stream> stream)
     globalTableStreamWriter.push_binaryArray(nativeInterfaceOffsets,
                                              /*shouldIntern*/ false);
 
-    std::vector<MetaFileOffset> modulesOffsets;
-    for (std::pair<std::string, MetaFileOffset> pair : this->_topLevelModules)
-        modulesOffsets.push_back(pair.second);
-    globalTableStreamWriter.push_binaryArray(modulesOffsets,
+    globalTableStreamWriter.push_binaryArray(this->_topLevelModules,
                                              /*shouldIntern*/ false);
 
     // Must stay the last table before the heap: the runtime locates the heap by
     // walking these tables in order (MetaFile::heap in Metadata.h).
-    globalTableStreamWriter.push_binaryArray(this->_classNames,
+    this->_strings->write(*this->_heap);
+    std::vector<MetaFileOffset> classNames;
+    for (MetaFileOffset name : this->_classNames) {
+      classNames.push_back(this->_strings->resolve(name));
+    }
+    globalTableStreamWriter.push_binaryArray(classNames,
                                              /*shouldIntern*/ false);
 
     // dump heap
