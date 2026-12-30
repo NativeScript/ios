@@ -94,6 +94,38 @@ static bool isRunningOnMac() {
 }
 #endif
 
+// Null if there is no such framework. Never release the bundle: its code cannot
+// be unloaded.
+static CFBundleRef createFrameworkBundle(NSString* name, bool isSystem) {
+  NSString* directoryName = [name stringByAppendingString:@".framework"];
+  auto bundleIn = [&](NSURL* baseUrl) {
+    NSURL* url = [baseUrl URLByAppendingPathComponent:directoryName isDirectory:YES];
+    return url != nil ? CFBundleCreate(kCFAllocatorDefault, (CFURLRef)url) : nullptr;
+  };
+  if (!isSystem) {
+    return bundleIn([[NSBundle mainBundle] privateFrameworksURL]);
+  }
+#if TARGET_IPHONE_SIMULATOR
+  NSBundle* foundation = [NSBundle bundleForClass:[NSString class]];
+  NSString* foundationPath = [foundation bundlePath];
+  NSString* basePathStr = [foundationPath
+      substringToIndex:[foundationPath rangeOfString:@"Foundation.framework"].location];
+  return bundleIn([NSURL fileURLWithPath:basePathStr isDirectory:YES]);
+#else
+  // On a Mac the iOS frameworks live under /System/iOSSupport; a /System/Library copy
+  // is the macOS variant or lacks the iOS symbols. Frameworks shared with macOS
+  // (Foundation, CoreGraphics, ...) exist only under /System/Library.
+  if (isRunningOnMac()) {
+    if (CFBundleRef bundle =
+            bundleIn([NSURL fileURLWithPath:@"/System/iOSSupport/System/Library/Frameworks"
+                                isDirectory:YES])) {
+      return bundle;
+    }
+  }
+  return bundleIn([NSURL fileURLWithPath:@"/System/Library/Frameworks" isDirectory:YES]);
+#endif
+}
+
 SymbolLoader& SymbolLoader::instance() {
   static SymbolLoader loader;
   return loader;
@@ -118,37 +150,8 @@ SymbolResolver* SymbolLoader::resolveModule(const ModuleMeta* module) {
 
   std::unique_ptr<SymbolResolver> resolver;
   if (module->isFramework()) {
-    NSString* frameworkPathStr = [NSString stringWithFormat:@"%s.framework", module->getName()];
-    CFBundleRef bundle = nullptr;
-    NSURL* baseUrl = nil;
-    if (module->isSystem()) {
-#if TARGET_IPHONE_SIMULATOR
-      NSBundle* foundation = [NSBundle bundleForClass:[NSString class]];
-      NSString* foundationPath = [foundation bundlePath];
-      NSString* basePathStr = [foundationPath
-          substringToIndex:[foundationPath rangeOfString:@"Foundation.framework"].location];
-      baseUrl = [NSURL fileURLWithPath:basePathStr isDirectory:YES];
-#else
-      // On a Mac the iOS frameworks live under /System/iOSSupport; a /System/Library copy
-      // is the macOS variant or lacks the iOS symbols. Frameworks shared with macOS
-      // (Foundation, CoreGraphics, ...) exist only under /System/Library.
-      if (isRunningOnMac()) {
-        NSURL* iOSSupportUrl =
-            [NSURL fileURLWithPath:@"/System/iOSSupport/System/Library/Frameworks"
-                       isDirectory:YES];
-        NSURL* bundleUrl = [NSURL URLWithString:frameworkPathStr relativeToURL:iOSSupportUrl];
-        bundle = CFBundleCreate(kCFAllocatorDefault, (CFURLRef)bundleUrl);
-      }
-      baseUrl = [NSURL fileURLWithPath:@"/System/Library/Frameworks" isDirectory:YES];
-#endif
-    } else {
-      baseUrl = [[NSBundle mainBundle] privateFrameworksURL];
-    }
-
-    if (!bundle) {
-      NSURL* bundleUrl = [NSURL URLWithString:frameworkPathStr relativeToURL:baseUrl];
-      bundle = CFBundleCreate(kCFAllocatorDefault, (CFURLRef)bundleUrl);
-    }
+    CFBundleRef bundle = createFrameworkBundle([NSString stringWithUTF8String:module->getName()],
+                                               module->isSystem());
     if (bundle) {
       resolver = std::make_unique<CFBundleSymbolResolver>(bundle);
     }
@@ -206,6 +209,27 @@ void* SymbolLoader::loadDataSymbol(const ModuleMeta* module, const char* symbolN
   }
 
   return dlsym(RTLD_DEFAULT, symbolName);
+}
+
+bool SymbolLoader::loadFramework(const std::string& name) {
+  for (const PtrTo<ModuleMeta>& entry : MetaFile::instance()->topLevelModulesTable()->modules) {
+    const ModuleMeta* module = entry.valuePtr();
+    if (name != module->getName()) {
+      continue;
+    }
+    if (module->isFramework()) {
+      return this->ensureModule(module);
+    }
+    // A static framework is part of the app's executable.
+    return !module->isSystem();
+  }
+
+  NSString* frameworkName = [NSString stringWithUTF8String:name.c_str()];
+  CFBundleRef bundle = createFrameworkBundle(frameworkName, /* isSystem */ true);
+  if (bundle == nullptr) {
+    bundle = createFrameworkBundle(frameworkName, /* isSystem */ false);
+  }
+  return bundle != nullptr && CFBundleSymbolResolver(bundle).load();
 }
 
 bool SymbolLoader::ensureModule(const ModuleMeta* module) {

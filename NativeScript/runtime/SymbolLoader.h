@@ -12,6 +12,10 @@ class SymbolLoader {
 public:
     static SymbolLoader& instance();
 
+    // Loads a framework of the system or the app by name, whether or not the
+    // metadata lists it. False if there is none, or it fails to load.
+    bool loadFramework(const std::string& name);
+
     void* loadFunctionSymbol(const ModuleMeta*, const char* symbolName);
     void* loadDataSymbol(const ModuleMeta*, const char* symbolName);
     bool ensureModule(const ModuleMeta*);

@@ -225,6 +225,8 @@ class Interop {
                                                  bool autoDelete = true);
   static void RegisterBufferFromDataFunction(v8::Local<v8::Context> context,
                                              v8::Local<v8::Object> interop);
+  static void RegisterLoadFrameworkFunction(v8::Local<v8::Context> context,
+                                            v8::Local<v8::Object> interop);
   static void RegisterStringFromCString(v8::Local<v8::Context> context,
                                         v8::Local<v8::Object> interop);
   static void RegisterHandleOfFunction(v8::Local<v8::Context> context,

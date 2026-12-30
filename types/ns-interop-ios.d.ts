@@ -26,6 +26,17 @@ declare module "ns:interop/ios" {
    */
   export function bufferFromData(data: NSDataInstance): ArrayBuffer;
 
+  /**
+   * Loads a framework of the system or the app, given its name without the
+   * extension, and returns whether it is loaded: `false` if this device or OS
+   * version does not have it. Using a framework's class, function or constant
+   * loads it too, so this is only for loading it ahead of that, or for native
+   * code that looks its classes up by name.
+   *
+   * @throws TypeError if `name` is not a framework name.
+   */
+  export function loadFramework(name: string): boolean;
+
   /** The Objective-C types, frozen. */
   export const types: Readonly<{
     id: Type<any>;
