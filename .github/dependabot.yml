@@ -8,6 +8,8 @@ updates:
       github-actions:
         patterns: ["*"]
 
+  # Security updates only: routine version bumps are done by hand. The limit
+  # does not apply to security updates.
   - package-ecosystem: npm
     directories:
       - /
@@ -27,10 +29,8 @@ updates:
     schedule:
       interval: monthly
       time: "23:00"
-    open-pull-requests-limit: 10
-    ignore:
-      - dependency-name: "*"
-        update-types: ["version-update:semver-major"]
+    open-pull-requests-limit: 0
     groups:
-      npm:
+      security:
+        applies-to: security-updates
         patterns: ["*"]
