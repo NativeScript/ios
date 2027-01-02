@@ -55,6 +55,7 @@
 #include "URLImpl.h"
 #include "URLPatternImpl.h"
 #include "URLSearchParamsImpl.h"
+#include "ada/ada.h"
 #include "napi/NapiEnv.h"
 
 using namespace v8;
@@ -185,6 +186,14 @@ Runtime::Runtime(const RuntimeOptions& options) : workerId_(options.workerId) {
     // already implies --jitless; only Mac Catalyst decides at launch.
     const std::string& flags = V8Flags();
     V8::SetFlagsFromString(flags.c_str(), flags.size());
+
+#ifdef V8_HAS_IDENTIFIER_CODE_POINT_CALLBACK
+    // Without ICU, V8 rejects identifiers such as 𝔷: it knows no letter above
+    // U+FFFF and none newer than its 2014 tables.
+    V8::SetIdentifierCodePointCallback([](uint32_t codePoint, bool isStart) {
+      return ada::idna::valid_name_code_point(codePoint, isStart);
+    });
+#endif
 
     // wrap the default platform so foreground tasks ride each runtime
     // thread's CFRunLoop instead of sitting in never-pumped libplatform queues
