@@ -53,26 +53,25 @@ private:
     template <class T>
     bool Visit(T* decl)
     {
-        try {
-            // Remove from cache if present to have a chance to process any errors
-            // in dependant types which have been pending when it was cached the 1st time.
-            // If we have the following (inspired from Tcl_HashTable):
-            // struct HashTable;
-            //
-            // struct HashEntry {
-            //  HashTable*table;
-            //  union {
-            //  }
-            // }
-            //
-            // struct HashTable {
-            //  HashEntry **entries;
-            // }
-            // We do not support unions, so HashEntry is not included in the metadata.
-            // But before the cache purge we were leaving HashTable and it caused crashes
-            // if accessed at runtime.
-
-            Meta* meta = this->_metaFactory.create(*decl, /*resetCached*/ true);
+        Meta* meta = nullptr;
+        // Remove from cache if present to have a chance to process any errors
+        // in dependant types which have been pending when it was cached the 1st time.
+        // If we have the following (inspired from Tcl_HashTable):
+        // struct HashTable;
+        //
+        // struct HashEntry {
+        //  HashTable*table;
+        //  union {
+        //  }
+        // }
+        //
+        // struct HashTable {
+        //  HashEntry **entries;
+        // }
+        // We do not support unions, so HashEntry is not included in the metadata.
+        // But before the cache purge we were leaving HashTable and it caused crashes
+        // if accessed at runtime.
+        if (this->_metaFactory.tryCreate(*decl, &meta, /*resetCached*/ true)) {
             std::string whitelistRule, blacklistRule;
             // Never blacklist NSObject - it's special and always needed by both the {N} runtime and the MDG
             if (meta->name != "NSObject" && meta->module && _modulesBlacklist.shouldBlacklist(meta->module->getFullModuleName(), meta->name.empty() ? meta->jsName : meta->name, /*r*/whitelistRule, /*r*/blacklistRule)) {
@@ -81,7 +80,8 @@ private:
                 _metaContainer.push_back(meta);
                 logSymbolAction("Included", meta, whitelistRule, blacklistRule);
             }
-        } catch (MetaCreationException& e) {
+        } else {
+            const CreationException& e = *this->_metaFactory.getCache().at(decl).second;
             if (e.isError()) {
                 log(std::stringstream() << "Exception " << e.getDetailedMessage());
             } else {
