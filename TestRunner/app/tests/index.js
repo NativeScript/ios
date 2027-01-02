@@ -129,6 +129,7 @@ require("./MetadataTests");
 require("./ApiTests");
 require("./SuperAliasTests");
 require("./ProtocolBindingTests");
+require("./LazyCategoryModuleTests");
 require("./ProxyReceiverTests");
 require("./InvalidReceiverTests");
 require("./NsRuntimeTests");

@@ -15,8 +15,10 @@ public:
     void* loadFunctionSymbol(const ModuleMeta*, const char* symbolName);
     void* loadDataSymbol(const ModuleMeta*, const char* symbolName);
     bool ensureModule(const ModuleMeta*);
+    // True for a system framework this process has not loaded yet.
+    bool isUnloadedSystemFramework(const ModuleMeta*);
 
-private:
+   private:
     SymbolResolver* resolveModule(const ModuleMeta*);
 
     robin_hood::unordered_map<const ModuleMeta*, std::unique_ptr<SymbolResolver>> _cache;
