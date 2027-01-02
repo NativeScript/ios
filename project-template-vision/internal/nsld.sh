@@ -61,11 +61,15 @@ function GEN_METADATA() {
     popd
 }
 
-GEN_MODULEMAP $TARGET_ARCH
-export OTHER_CFLAGS="${OTHER_CFLAGS:+$OTHER_CFLAGS }-fmodule-map-file=\"$MODULES_DIR/module.modulemap\""
-printf "Generating metadata..."
-GEN_METADATA $TARGET_ARCH
-DELETE_SWIFT_MODULES_DIR
+# With SWIFT_OPTIMIZATION_LEVEL = -Onone, a debug build also links a stub executable,
+# which only loads <app>.debug.dylib and embeds no metadata.
+if [[ "$*" == *__TNSMetadata* ]]; then
+    GEN_MODULEMAP $TARGET_ARCH
+    export OTHER_CFLAGS="${OTHER_CFLAGS:+$OTHER_CFLAGS }-fmodule-map-file=\"$MODULES_DIR/module.modulemap\""
+    printf "Generating metadata..."
+    GEN_METADATA $TARGET_ARCH
+    DELETE_SWIFT_MODULES_DIR
+fi
 
 function resolve_clang() {
     # 1) If NS_LD is set and executable, honor it.
