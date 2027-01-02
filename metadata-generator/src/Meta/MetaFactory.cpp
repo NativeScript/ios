@@ -94,14 +94,21 @@ void resetMetaAndAddToMap(std::unique_ptr<Meta>& metaPtrRef,
   }
 }
 
-Meta* MetaFactory::create(const clang::Decl& decl,
-                          bool resetCached /* = false*/) {
+Meta* MetaFactory::create(const clang::Decl& decl) {
+  Meta* meta = nullptr;
+  if (!tryCreate(decl, &meta)) {
+    POLYMORPHIC_THROW(_cache.at(&decl).second);
+  }
+  return meta;
+}
+
+bool MetaFactory::tryCreate(const clang::Decl& decl, Meta** meta,
+                            bool resetCached /* = false*/) {
   // Check for cached Meta
   Cache::iterator cachedMetaIt = _cache.find(&decl);
   if (!resetCached && cachedMetaIt != _cache.end()) {
-    Meta* meta = cachedMetaIt->second.first.get();
-    if (auto creationException = cachedMetaIt->second.second.get()) {
-      POLYMORPHIC_THROW(creationException);
+    if (cachedMetaIt->second.second) {
+      return false;
     }
 
     /* TODO: The meta object is not guaranteed to be fully initialized. If the
@@ -109,7 +116,8 @@ Meta* MetaFactory::create(const clang::Decl& decl,
      * not be fully initialized. This may cause some inconsistent results.
      * */
 
-    return meta;
+    *meta = cachedMetaIt->second.first.get();
+    return true;
   }
 
   if (cachedMetaIt == _cache.end()) {
@@ -202,34 +210,23 @@ Meta* MetaFactory::create(const clang::Decl& decl,
       throw logic_error("Unknown declaration type.");
     }
 
-    return insertedMetaPtrRef.get();
+    *meta = insertedMetaPtrRef.get();
+    return true;
   } catch (MetaCreationException& e) {
     if (e.getMeta() == insertedMetaPtrRef.get()) {
       insertedException = std::make_unique<MetaCreationException>(e);
-      throw;
+      return false;
     }
     std::string message = CreationException::constructMessage(
         "Can't create meta dependency.", e.getDetailedMessage());
     insertedException = std::make_unique<MetaCreationException>(
         insertedMetaPtrRef.get(), message, e.isError());
-    POLYMORPHIC_THROW(insertedException);
+    return false;
   } catch (TypeCreationException& e) {
     std::string message = CreationException::constructMessage(
         "Can't create type dependency.", e.getDetailedMessage());
     insertedException = std::make_unique<MetaCreationException>(
         insertedMetaPtrRef.get(), message, e.isError());
-    POLYMORPHIC_THROW(insertedException);
-  }
-}
-
-bool MetaFactory::tryCreate(const clang::Decl& decl, Meta** meta) {
-  try {
-    Meta* result = this->create(decl);
-    if (meta != nullptr) {
-      *meta = result;
-    }
-    return true;
-  } catch (CreationException& e) {
     return false;
   }
 }

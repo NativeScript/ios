@@ -23,9 +23,11 @@ public:
     {
     }
 
-    Meta* create(const clang::Decl& decl, bool resetCached = false);
+    Meta* create(const clang::Decl& decl);
 
-    bool tryCreate(const clang::Decl& decl, Meta** meta);
+    // Without metadata it returns false, and the declaration's entry in the cache holds the exception.
+    // It is not thrown: the SDK has tens of thousands of such declarations, and each throw is slow.
+    bool tryCreate(const clang::Decl& decl, Meta** meta, bool resetCached = false);
 
     TypeFactory& getTypeFactory()
     {
