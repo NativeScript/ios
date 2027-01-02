@@ -125,6 +125,7 @@ MaybeLocal<Object> Interop::NsInteropIosBinding(Local<Context> context) {
   Local<Object> binding = Object::New(isolate);
   RegisterAdoptFunction(context, binding);
   RegisterBufferFromDataFunction(context, binding);
+  RegisterLoadFrameworkFunction(context, binding);
   if (!binding->Set(context, tns::ToV8String(isolate, "types"), appleTypes).FromMaybe(false)) {
     return MaybeLocal<Object>();
   }
@@ -232,6 +233,27 @@ void Interop::RegisterBufferFromDataFunction(Local<Context> context, Local<Objec
 
   success =
       interop->Set(context, tns::ToV8String(isolate, "bufferFromData"), func).FromMaybe(false);
+  tns::Assert(success, isolate);
+}
+
+void Interop::RegisterLoadFrameworkFunction(Local<Context> context, Local<Object> interop) {
+  Local<v8::Function> func;
+  bool success =
+      v8::Function::New(context, [](const FunctionCallbackInfo<Value>& info) {
+        Isolate* isolate = info.GetIsolate();
+        std::string name = info[0]->IsString() ? tns::ToString(isolate, info[0]) : "";
+        if (name.empty() || name.find_first_of(std::string_view("/\0", 2)) != std::string::npos) {
+          isolate->ThrowException(Exception::TypeError(tns::ToV8String(
+              isolate, "loadFramework expects the name of a framework, such as 'PencilKit'")));
+          return;
+        }
+        info.GetReturnValue().Set(SymbolLoader::instance().loadFramework(name));
+      }).ToLocal(&func);
+
+  Isolate* isolate = v8::Isolate::GetCurrent();
+  tns::Assert(success, isolate);
+
+  success = interop->Set(context, tns::ToV8String(isolate, "loadFramework"), func).FromMaybe(false);
   tns::Assert(success, isolate);
 }
 

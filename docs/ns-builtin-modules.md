@@ -1051,7 +1051,29 @@ four copies.
 |---|---|
 | `adopt(pointer)` | Makes `pointer` own its memory, freeing it when collected; returns `pointer`. |
 | `bufferFromData(data)` | An `ArrayBuffer` over an `NSData`'s bytes, without copying; the buffer keeps the data alive. |
+| `loadFramework(name)` | Loads a framework and returns whether it is loaded. See below. |
 | `types` | Frozen object of the Objective-C types: `id`, `class`, `selector`, `protocol`, `unichar`, `noop`. |
+
+Using a framework's class, function or constant loads the framework, so most
+code never needs `loadFramework`. It is for loading one ahead of its first use,
+or for native code that looks its classes up by name:
+
+```js
+import { loadFramework } from "ns:interop/ios";
+
+if (loadFramework("PencilKit")) {
+  // NSClassFromString("PKCanvasView") finds the class from here on.
+}
+```
+
+- `name` has no path or extension. Anything but a non-empty string without `/`
+  or NUL throws a `TypeError`.
+- The framework can be the system's or one embedded in the app, and does not
+  have to be in the app's metadata. A static framework, which is part of the
+  app's executable, counts as loaded.
+- The result is `false` when this device or OS version has no such framework.
+- Loading is synchronous, and a framework stays loaded.
+- It is not a member of the global `interop`.
 
 `types/ns-interop-ios.d.ts` also adds the `ios` key to `ns:interop`'s
 `NativeClassOptions`, so a program sees only the platform options of the
@@ -1078,7 +1100,8 @@ kept so existing code keeps working:
   `interop.types.id === require("ns:interop/ios").types.id`).
 - Unlike the modules it is **not frozen**, and neither is `interop.types`;
   it remains an ordinary, enumerable, writable property of the global.
-- It carries no member the modules lack.
+- It carries no member the modules lack. The reverse does not hold: members
+  added to the modules later, such as `loadFramework`, are not on it.
 
 The global `NativeClass` is likewise `require("ns:interop").NativeClass`.
 

@@ -58,7 +58,7 @@ describe("ns:interop/ios", function () {
     var nsInteropIos = require("ns:interop/ios");
 
     it("exposes exactly the declared surface", function () {
-        expect(Object.keys(nsInteropIos).sort()).toEqual(["adopt", "bufferFromData", "types"]);
+        expect(Object.keys(nsInteropIos).sort()).toEqual(["adopt", "bufferFromData", "loadFramework", "types"]);
         expect(Object.keys(nsInteropIos.types).sort()).toEqual(APPLE_TYPES);
     });
 
@@ -88,6 +88,32 @@ describe("ns:interop/ios", function () {
 
         var nsInterop = require("ns:interop");
         expect(nsInterop.sizeof(nsInteropIos.types.id)).toBe(nsInterop.sizeof(nsInterop.types.uint64));
+    });
+
+    it("loads a framework by name", function () {
+        expect(nsInteropIos.loadFramework("Speech")).toBe(true);
+        expect(NSClassFromString("SFSpeechRecognizer")).not.toBeNull();
+        expect(nsInteropIos.loadFramework("Speech")).toBe(true);
+    });
+
+    it("loads a framework embedded in the app", function () {
+        expect(nsInteropIos.loadFramework("NativeScript")).toBe(true);
+    });
+
+    it("reports a framework that does not exist", function () {
+        expect(nsInteropIos.loadFramework("NoSuchFramework")).toBe(false);
+        expect(nsInteropIos.loadFramework("no such framework?#%")).toBe(false);
+        // A system library, not a framework.
+        expect(nsInteropIos.loadFramework("ObjectiveC")).toBe(false);
+    });
+
+    it("rejects what is not a framework name", function () {
+        [undefined, null, "", 1, {}, "UIKit.framework/UIKit", "../UIKit", "UIKit\0NoSuchFramework"].forEach(function (name) {
+            expect(function () {
+                nsInteropIos.loadFramework(name);
+            }).toThrowError(TypeError, "loadFramework expects the name of a framework, such as 'PencilKit'");
+        });
+        expect(function () { nsInteropIos.loadFramework(); }).toThrowError(TypeError);
     });
 });
 
