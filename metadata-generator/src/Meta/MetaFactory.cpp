@@ -332,6 +332,7 @@ void MetaFactory::createFromStruct(const clang::RecordDecl& record,
 
   populateMetaFields(record, structMeta);
 
+  structMeta.layout = TypeFactory::layoutOf(record);
   // set fields
   for (clang::FieldDecl* field : record.fields()) {
     RecordField recordField(field->getNameAsString(),

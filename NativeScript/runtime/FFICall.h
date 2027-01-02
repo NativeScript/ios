@@ -150,10 +150,10 @@ class FFICall : public BaseCall {
   // pruned, so it stays valid for the lifetime of the process.
   static const StructInfo& GetStructInfo(const StructMeta* structMeta,
                                          std::string structName = "");
-  static const StructInfo& GetStructInfo(size_t fieldsCount,
-                                         const TypeEncoding* fieldEncoding,
-                                         const String* fieldNames,
-                                         std::string structName = "");
+  static const StructInfo& GetStructInfo(
+      size_t fieldsCount, const TypeEncoding* fieldEncoding,
+      const String* fieldNames, const std::optional<RecordLayout>& layout,
+      std::string structName = "");
 
   inline void* ArgumentBuffer(unsigned index) {
     return this->argsArray_[index];

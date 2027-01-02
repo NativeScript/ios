@@ -3,8 +3,7 @@
 #include <vector>
 
 #include "Meta/TypeEntities.h"
-#include "binaryStructures.h"
-#include "binaryWriter.h"
+#include "binaryFormat.h"
 
 using namespace std;
 
@@ -23,9 +22,6 @@ class BinaryTypeEncodingSerializer
   BinaryWriter& _heapWriter;
   MetaFile* _file;
 
-  std::vector<unique_ptr<TypeEncoding> > createEncodings(
-      const std::vector< ::Meta::Type*>& types);
-
   static MetaFileOffset writeList(
       const std::vector<unique_ptr<TypeEncoding> >& encodings,
       BinaryWriter& writer);
@@ -35,13 +31,19 @@ class BinaryTypeEncodingSerializer
 
   unique_ptr<TypeEncoding> serializeRecordEncoding(
       const binary::BinaryTypeEncodingType encodingType,
-      const std::vector< ::Meta::RecordField>& fields);
+      const std::vector< ::Meta::RecordField>& fields,
+      const RecordLayout& layout);
 
  public:
   BinaryTypeEncodingSerializer(BinaryWriter& heapWriter, MetaFile* file)
       : _heapWriter(heapWriter), _file(file) {}
 
   MetaFileOffset visit(std::vector< ::Meta::Type*>& types);
+
+  std::vector<unique_ptr<TypeEncoding> > createEncodings(
+      const std::vector< ::Meta::Type*>& types);
+
+  MetaFileOffset save(const std::vector<unique_ptr<TypeEncoding> >& encodings);
 
   /*
    * \brief The bytes \c visit would write for these types. Equal bytes mean

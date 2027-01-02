@@ -283,16 +283,34 @@ void binary::BinarySerializer::serializeRecord(::Meta::RecordMeta* meta, binary:
 {
     this->serializeBase(meta, binaryMetaStruct);
 
-    vector< ::Meta::Type*> typeEncodings;
+    vector<::Meta::Type*> types;
     vector<MetaFileOffset> nameOffsets;
 
     for (::Meta::RecordField& recordField : meta->fields) {
-        typeEncodings.push_back(recordField.encoding);
-        nameOffsets.push_back(this->heapWriter.push_string(recordField.name));
+      types.push_back(recordField.encoding);
+      nameOffsets.push_back(this->heapWriter.push_string(recordField.name));
     }
 
     binaryMetaStruct._fieldNames = this->heapWriter.push_binaryArray(nameOffsets);
-    binaryMetaStruct._fieldsEncodings = this->typeEncodingSerializer.visit(typeEncodings);
+    vector<unique_ptr<TypeEncoding>> encodings =
+        this->typeEncodingSerializer.createEncodings(types);
+    binaryMetaStruct._fieldsEncodings =
+        this->typeEncodingSerializer.save(encodings);
+    binaryMetaStruct.setLayout(
+        layoutToStore(meta->layout, meta->is(::Meta::MetaType::Union),
+                      encodings, this->file->dataModel()));
+}
+
+void binary::BinarySerializer::registerInGlobalTables(const ::Meta::Meta& meta,
+                                                      MetaFileOffset offset) {
+  BinaryMetaType type = BinaryMetaType::Undefined;
+  if (meta.is(::Meta::MetaType::Interface)) {
+    type = BinaryMetaType::Interface;
+  } else if (meta.is(::Meta::MetaType::Protocol)) {
+    type = BinaryMetaType::Protocol;
+  }
+  this->file->registerInGlobalTables(
+      type, {meta.jsName, meta.name, meta.demangledName}, offset);
 }
 
 void binary::BinarySerializer::serializeContainer(std::vector<std::pair<clang::Module*, std::vector< ::Meta::Meta*> > >& container)
@@ -557,14 +575,14 @@ void binary::BinarySerializer::visit(::Meta::InterfaceMeta* meta)
     if (meta->base != nullptr) {
         binaryStruct._baseName = this->heapWriter.push_string(meta->base->jsName);
     }
-    this->file->registerInGlobalTables(*meta, binaryStruct.save(this->heapWriter));
+    this->registerInGlobalTables(*meta, binaryStruct.save(this->heapWriter));
 }
 
 void binary::BinarySerializer::visit(::Meta::ProtocolMeta* meta)
 {
     binary::ProtocolMeta binaryStruct;
     serializeBaseClass(meta, binaryStruct);
-    this->file->registerInGlobalTables(*meta, binaryStruct.save(this->heapWriter));
+    this->registerInGlobalTables(*meta, binaryStruct.save(this->heapWriter));
 }
 
 void binary::BinarySerializer::visit(::Meta::CategoryMeta* meta)
@@ -585,21 +603,21 @@ void binary::BinarySerializer::visit(::Meta::FunctionMeta* meta)
         binaryStruct._flags |= BinaryFlags::FunctionReturnsUnmanaged;
 
     binaryStruct._encoding = this->typeEncodingSerializer.visit(meta->signature);
-    this->file->registerInGlobalTables(*meta, binaryStruct.save(this->heapWriter));
+    this->registerInGlobalTables(*meta, binaryStruct.save(this->heapWriter));
 }
 
 void binary::BinarySerializer::visit(::Meta::StructMeta* meta)
 {
     binary::StructMeta binaryStruct;
     serializeRecord(meta, binaryStruct);
-    this->file->registerInGlobalTables(*meta, binaryStruct.save(this->heapWriter));
+    this->registerInGlobalTables(*meta, binaryStruct.save(this->heapWriter));
 }
 
 void binary::BinarySerializer::visit(::Meta::UnionMeta* meta)
 {
     binary::UnionMeta binaryStruct;
     serializeRecord(meta, binaryStruct);
-    this->file->registerInGlobalTables(*meta, binaryStruct.save(this->heapWriter));
+    this->registerInGlobalTables(*meta, binaryStruct.save(this->heapWriter));
 }
 
 binary::IntegerMeta binary::BinarySerializer::createInteger(::Meta::Meta* meta,
@@ -636,12 +654,11 @@ void binary::BinarySerializer::visit(::Meta::EnumMeta* meta)
     binaryStruct._members.push_back(binaryMember);
   }
 
-  this->file->registerInGlobalTables(*meta,
-                                     binaryStruct.save(this->heapWriter));
+  this->registerInGlobalTables(*meta, binaryStruct.save(this->heapWriter));
   for (size_t i = 0; i < members.size(); i++) {
     if (members[i].constant != nullptr) {
-      this->file->registerInGlobalTables(*members[i].constant,
-                                         binaryStruct._members[i].offset);
+      this->registerInGlobalTables(*members[i].constant,
+                                   binaryStruct._members[i].offset);
     }
   }
 }
@@ -660,7 +677,7 @@ void binary::BinarySerializer::serializeValue(::Meta::Meta* meta,
     binaryStruct._jsCode = this->heapWriter.push_string(value);
     offset = binaryStruct.save(this->heapWriter);
   }
-  this->file->registerInGlobalTables(*meta, offset);
+  this->registerInGlobalTables(*meta, offset);
 }
 
 void binary::BinarySerializer::visit(::Meta::VarMeta* meta)
@@ -675,8 +692,7 @@ void binary::BinarySerializer::visit(::Meta::VarMeta* meta)
   unique_ptr<binary::TypeEncoding> binarySignature =
       meta->signature->visit(this->typeEncodingSerializer);
   binaryStruct._encoding = binarySignature->save(this->heapWriter);
-  this->file->registerInGlobalTables(*meta,
-                                     binaryStruct.save(this->heapWriter));
+  this->registerInGlobalTables(*meta, binaryStruct.save(this->heapWriter));
 }
 
 void binary::BinarySerializer::visit(::Meta::EnumConstantMeta* meta)

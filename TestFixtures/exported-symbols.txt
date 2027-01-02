@@ -228,3 +228,15 @@ __SCNVector3FromFloat3
 __SCNVector4FromFloat4
 __SCNMatrix4FromMat4
 _getStructFromCallback
+_getPackedStruct
+_sumPackedStruct
+_getStructWithPackedPart
+_sumStructWithPackedPart
+_getBitfieldStruct
+_describeBitfieldStruct
+_getPaddedStruct
+_sumPaddedStructs
+_describeStructAroundStructs
+_getStructWithFlexibleArray
+_getStructAroundVector
+_sumStructAroundVector

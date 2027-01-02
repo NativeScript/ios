@@ -143,7 +143,8 @@ public:
    if (!cla_outputBinFile.empty()) {
      binary::MetaFile file(
          metaContainer.size() /
-         10);  // Average number of hash collisions: 10 per bucket
+             10,  // Average number of hash collisions: 10 per bucket
+         dataModelOf(Context.getTargetInfo()));
      binary::BinarySerializer serializer(&file);
      serializer.serializeContainer(metasByModules);
      serializer.serializeModules(reexportOnly);
@@ -231,6 +232,13 @@ public:
     }
 
 private:
+ static binary::DataModel dataModelOf(const clang::TargetInfo& target) {
+   auto bytes = [](uint64_t bits) { return static_cast<uint8_t>(bits / 8); };
+   return {bytes(target.getPointerWidth(clang::LangAS::Default)),
+           bytes(target.getLongWidth()), bytes(target.getLongLongAlign()),
+           bytes(target.getDoubleAlign())};
+ }
+
  // The parsed top-level modules that declare nothing but re-export (per
  // their module map) a module that does. Their namespaces exist only
  // through their re-exports.

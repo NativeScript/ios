@@ -5,6 +5,7 @@
 
 #include "TypeVisitor.h"
 #include "Utils/Noncopyable.h"
+#include "metagen/binary/Layout.h"
 
 namespace Meta {
 class ProtocolMeta;
@@ -304,18 +305,22 @@ class UnionType : public Type {
 
 class AnonymousStructType : public Type {
  public:
-  AnonymousStructType(std::vector<RecordField> fields)
-      : Type(TypeType::TypeAnonymousStruct), fields(fields) {}
+  AnonymousStructType(std::vector<RecordField> fields,
+                      metagen::binary::RecordLayout layout)
+      : Type(TypeType::TypeAnonymousStruct), fields(fields), layout(layout) {}
 
   std::vector<RecordField> fields;
+  metagen::binary::RecordLayout layout;
 };
 
 class AnonymousUnionType : public Type {
  public:
-  AnonymousUnionType(std::vector<RecordField> fields)
-      : Type(TypeType::TypeAnonymousUnion), fields(fields) {}
+  AnonymousUnionType(std::vector<RecordField> fields,
+                     metagen::binary::RecordLayout layout)
+      : Type(TypeType::TypeAnonymousUnion), fields(fields), layout(layout) {}
 
   std::vector<RecordField> fields;
+  metagen::binary::RecordLayout layout;
 };
 
 class EnumType : public Type {

@@ -3,6 +3,7 @@
 
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stack>
 #include <string>
@@ -68,6 +69,8 @@ enum MetaFlags {
   FunctionReturnsUnmanaged = 3,
   FunctionIsVariadic = 5,
   FunctionOwnsReturnedCocoaObject = 4,
+  // The record ends with a layout.
+  RecordHasLayout = 3,
   MemberIsOptional = 0,  // Mustn't equal any Method or Property flag since it
                          // can be applicable to both
   MethodIsInitializer = 1,
@@ -364,6 +367,21 @@ struct ClassNameTable {
   int sizeInBytes() const { return names.sizeInBytes(); }
 };
 
+/// Before the first table. The numbers are what layouts were computed with.
+struct MetaFileHeader {
+  static constexpr char kMagic[4] = {'N', 'S', 'M', 'D'};
+  static constexpr uint16_t kVersion = 1;
+
+  char magic[4];
+  uint16_t version;
+  uint8_t pointerSize;
+  uint8_t longSize;
+  uint8_t longLongAlignment;
+  uint8_t doubleAlignment;
+  uint16_t reserved;
+};
+static_assert(sizeof(MetaFileHeader) == 12);
+
 struct MetaFile {
 private:
     GlobalTable<GlobalTableType::ByJsName> _globalTableJs;
@@ -378,8 +396,12 @@ private:
    public:
     static MetaFile* instance() { return _instance; }
 
+    /// Why this runtime cannot read the file, or null when it can.
+    static const char* incompatibility(const void* metadataPtr);
+
     static MetaFile* setInstance(void* metadataPtr) {
-      _instance = reinterpret_cast<MetaFile*>(metadataPtr);
+      _instance = reinterpret_cast<MetaFile*>(
+          static_cast<MetaFileHeader*>(metadataPtr) + 1);
       _modules = _instance->topLevelModulesTable();
       _classNames = _instance->classNamesTable();
       _heap = offset(_classNames, _classNames->sizeInBytes());
@@ -478,6 +500,71 @@ class SignatureEncodings {
   const TypeEncoding* const first_;
 };
 
+/// Reads LEB128 numbers: seven bits per byte, lowest first, until a byte whose
+/// top bit is clear.
+class VarintReader {
+ public:
+  explicit VarintReader(const void* position)
+      : position_(static_cast<const uint8_t*>(position)) {}
+
+  uint64_t readUnsigned() {
+    uint64_t value = 0;
+    int shift = 0;
+    uint8_t byte;
+    do {
+      byte = *this->position_++;
+      value |= (uint64_t)(byte & 0x7f) << shift;
+      shift += 7;
+    } while (byte & 0x80);
+    return value;
+  }
+
+  /// Zigzag-encoded: 0, -1, 1, -2… are stored as 0, 1, 2, 3…
+  int64_t readSigned() {
+    uint64_t value = this->readUnsigned();
+    return (int64_t)((value >> 1) ^ (~(value & 1) + 1));
+  }
+
+  template <typename T>
+  const T* read() {
+    const T* value = reinterpret_cast<const T*>(this->position_);
+    this->position_ += sizeof(T);
+    return value;
+  }
+
+  const void* position() const { return this->position_; }
+
+ private:
+  const uint8_t* position_;
+};
+
+/// Of a record that C's rules alone do not lay out: packed, over-aligned or
+/// with bitfields.
+struct RecordLayout {
+  struct Field {
+    uint64_t offsetInBits;
+    // -1 when it is not a bitfield
+    int bitWidth;
+  };
+
+  uint64_t size;
+  uint64_t alignment;
+  std::vector<Field> fields;
+
+  static RecordLayout read(VarintReader& reader, size_t fieldsCount) {
+    RecordLayout layout;
+    layout.size = reader.readUnsigned();
+    layout.alignment = reader.readUnsigned();
+    layout.fields.reserve(fieldsCount);
+    for (size_t i = 0; i < fieldsCount; i++) {
+      uint64_t value = reader.readUnsigned();
+      int bitWidth = value & 1 ? (int)reader.readUnsigned() : -1;
+      layout.fields.push_back({value >> 1, bitWidth});
+    }
+    return layout;
+  }
+};
+
 union TypeEncodingDetails {
     struct IdDetails {
         PtrTo<Array<String>> _protocols;
@@ -528,6 +615,9 @@ union TypeEncodingDetails {
         const TypeEncoding* getFieldsEncodings() const {
             return reinterpret_cast<const TypeEncoding*>(getFieldNames() + this->fieldsCount);
         }
+        // Null when it is the default one.
+        std::optional<RecordLayout> layout() const;
+        inline const TypeEncoding* end() const;
     } anonymousRecord;
 };
 
@@ -615,11 +705,7 @@ struct TypeEncoding {
         }
         case BinaryTypeEncodingType::AnonymousStructEncoding:
         case BinaryTypeEncodingType::AnonymousUnionEncoding: {
-            const TypeEncoding* current = this->details.anonymousRecord.getFieldsEncodings();
-            for (int i = 0; i < this->details.anonymousRecord.fieldsCount; i++) {
-                current = current->next();
-            }
-            return current;
+          return this->details.anonymousRecord.end();
         }
         default: {
             return afterTypePtr;
@@ -627,6 +713,33 @@ struct TypeEncoding {
         }
     }
 };
+
+inline const void* EndOfFieldEncodings(
+    const TypeEncodingDetails::AnonymousRecordDetails& record) {
+  const TypeEncoding* current = record.getFieldsEncodings();
+  for (int i = 0; i < record.fieldsCount; i++) {
+    current = current->next();
+  }
+  return current;
+}
+
+inline std::optional<RecordLayout>
+TypeEncodingDetails::AnonymousRecordDetails::layout() const {
+  VarintReader reader(EndOfFieldEncodings(*this));
+  if (*reader.read<uint8_t>() == 0) {
+    return std::nullopt;
+  }
+  return RecordLayout::read(reader, this->fieldsCount);
+}
+
+inline const TypeEncoding* TypeEncodingDetails::AnonymousRecordDetails::end()
+    const {
+  VarintReader reader(EndOfFieldEncodings(*this));
+  if (*reader.read<uint8_t>() != 0) {
+    RecordLayout::read(reader, this->fieldsCount);
+  }
+  return static_cast<const TypeEncoding*>(reader.position());
+}
 
 struct ModuleMeta {
 public:
@@ -807,6 +920,15 @@ public:
     inline const TypeEncodingsList<ArrayCount>* fieldsEncodings() const {
         return _fieldsEncodings.valuePtr();
     }
+
+    /// Null when it is the default one.
+    inline std::optional<RecordLayout> layout() const {
+      if (!this->flag(MetaFlags::RecordHasLayout)) {
+        return std::nullopt;
+      }
+      VarintReader reader(this + 1);
+      return RecordLayout::read(reader, this->fieldsCount());
+    }
 };
 
 struct StructMeta : RecordMeta {
@@ -837,42 +959,6 @@ public:
     bool returnsUnmanaged() const {
         return this->flag(MetaFlags::FunctionReturnsUnmanaged);
     }
-};
-
-/// Reads LEB128 numbers: seven bits per byte, lowest first, until a byte whose
-/// top bit is clear.
-class VarintReader {
- public:
-  explicit VarintReader(const void* position)
-      : position_(static_cast<const uint8_t*>(position)) {}
-
-  uint64_t readUnsigned() {
-    uint64_t value = 0;
-    int shift = 0;
-    uint8_t byte;
-    do {
-      byte = *this->position_++;
-      value |= (uint64_t)(byte & 0x7f) << shift;
-      shift += 7;
-    } while (byte & 0x80);
-    return value;
-  }
-
-  /// Zigzag-encoded: 0, -1, 1, -2… are stored as 0, 1, 2, 3…
-  int64_t readSigned() {
-    uint64_t value = this->readUnsigned();
-    return (int64_t)((value >> 1) ^ (~(value & 1) + 1));
-  }
-
-  template <typename T>
-  const T* read() {
-    const T* value = reinterpret_cast<const T*>(this->position_);
-    this->position_ += sizeof(T);
-    return value;
-  }
-
- private:
-  const uint8_t* position_;
 };
 
 /// Followed by the members of an enum, by an integer, or by a pointer to JS

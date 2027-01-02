@@ -848,6 +848,28 @@ void MetadataBuilder::StructConstructorCallback(const FunctionCallbackInfo<Value
   }
 }
 
+// The bytes between the fields can hold anything.
+static bool AreFieldsEqual(const StructInfo& structInfo, const void* a, const void* b) {
+  for (const StructField& field : structInfo.Fields()) {
+    const uint8_t* fieldOfA = static_cast<const uint8_t*>(a) + field.Offset();
+    const uint8_t* fieldOfB = static_cast<const uint8_t*>(b) + field.Offset();
+    BinaryTypeEncodingType type = field.Encoding()->type;
+    bool isEqual;
+    if (field.IsBitfield()) {
+      isEqual = Interop::ReadBitfield(a, field) == Interop::ReadBitfield(b, field);
+    } else if (type == BinaryTypeEncodingType::StructDeclarationReference ||
+               type == BinaryTypeEncodingType::AnonymousStructEncoding) {
+      isEqual = AreFieldsEqual(FFICall::GetStructInfo(field.Encoding()), fieldOfA, fieldOfB);
+    } else {
+      isEqual = memcmp(fieldOfA, fieldOfB, field.FFIType()->size) == 0;
+    }
+    if (!isEqual) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void MetadataBuilder::StructEqualsCallback(const FunctionCallbackInfo<Value>& info) {
   Isolate* isolate = info.GetIsolate();
   Local<Context> context = isolate->GetCurrentContext();
@@ -880,12 +902,10 @@ void MetadataBuilder::StructEqualsCallback(const FunctionCallbackInfo<Value>& in
     return;
   }
 
-  ffi_type* ffiType1 = pair1.first;
   void* arg1Data = pair1.second;
   void* arg2Data = pair2.second;
 
-  int result = memcmp(arg1Data, arg2Data, ffiType1->size);
-  bool areEqual = result == 0;
+  bool areEqual = AreFieldsEqual(structInfo, arg1Data, arg2Data);
 
   // these were created by GetStructData
   if (arg1->InternalFieldCount() < 1) {
@@ -906,7 +926,7 @@ std::pair<ffi_type*, void*> MetadataBuilder::GetStructData(Local<Context> contex
 
   if (initializer->InternalFieldCount() < 1) {
     ffiType = structInfo.FFIType();
-    data = malloc(ffiType->size);
+    data = calloc(1, ffiType->size);
     Interop::InitializeStruct(context, data, structInfo.Fields(), initializer);
   } else {
     Isolate* isolate = v8::Isolate::GetCurrent();
@@ -1884,7 +1904,9 @@ void MetadataBuilder::StructFieldGetterCallback(Local<v8::Name> property,
   StructWrapper* wrapper = static_cast<StructWrapper*>(baseWrapper);
 
   const StructField& field = wrapper->StructInfo().Fields()[data & kStructFieldIndexMask];
-  BaseCall call((uint8_t*)wrapper->Data(), field.Offset());
+  uint64_t bits = field.IsBitfield() ? Interop::ReadBitfield(wrapper->Data(), field) : 0;
+  BaseCall call = field.IsBitfield() ? BaseCall(reinterpret_cast<uint8_t*>(&bits))
+                                     : BaseCall((uint8_t*)wrapper->Data(), field.Offset());
 
   Local<Context> context = isolate->GetCurrentContext();
   Local<Value> result = Interop::GetResult(context, field.Encoding(), &call, false,

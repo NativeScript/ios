@@ -57,6 +57,9 @@ public:
 
     static std::shared_ptr<Type> getProtocolType();
 
+    static metagen::binary::RecordLayout layoutOf(
+        const clang::RecordDecl& record);
+
     std::shared_ptr<Type> create(const clang::Type* type);
 
     std::shared_ptr<Type> create(const clang::QualType& type);

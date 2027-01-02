@@ -20,8 +20,22 @@ ffi_type* FFICall::GetArgumentType(const TypeEncoding* typeEncoding, bool isStru
         case BinaryTypeEncodingType::ClassEncoding:
         case BinaryTypeEncodingType::PointerEncoding:
         case BinaryTypeEncodingType::ProtocolEncoding:
-        case BinaryTypeEncodingType::FunctionPointerEncoding:
+        case BinaryTypeEncodingType::FunctionPointerEncoding: {
+          return &ffi_type_pointer;
+        }
         case BinaryTypeEncodingType::IncompleteArrayEncoding: {
+          if (isStructMember) {
+            // The elements come after the struct.
+            const TypeEncoding* innerType =
+                typeEncoding->details.incompleteArray.getInnerType();
+            ffi_type* innerFFIType =
+                FFICall::GetArgumentType(innerType, isStructMember);
+            return new ffi_type({.size = 0,
+                                 .alignment = innerFFIType->alignment,
+                                 .type = FFI_TYPE_STRUCT,
+                                 .elements = new ffi_type*[1]{nullptr}});
+          }
+
             return &ffi_type_pointer;
         }
         case BinaryTypeEncodingType::UnicharEncoding: {
@@ -177,6 +191,9 @@ size_t FFICall::GetTypeSize(const TypeEncoding* typeEncoding,
       return typeEncoding->details.constantArray.size *
              FFICall::GetTypeSize(innerType, true);
     }
+    case BinaryTypeEncodingType::IncompleteArrayEncoding: {
+      return isStructMember ? 0 : ffi_type_pointer.size;
+    }
     case BinaryTypeEncodingType::ExtVectorEncoding: {
       const TypeEncoding* innerType =
           typeEncoding->details.extVector.getInnerType();
@@ -218,7 +235,8 @@ const StructInfo& FFICall::GetStructInfo(const TypeEncoding* typeEncoding) {
     structInfo = &FFICall::GetStructInfo(
         typeEncoding->details.anonymousRecord.fieldsCount,
         typeEncoding->details.anonymousRecord.getFieldsEncodings(),
-        typeEncoding->details.anonymousRecord.getFieldNames());
+        typeEncoding->details.anonymousRecord.getFieldNames(),
+        typeEncoding->details.anonymousRecord.layout());
   }
 
   SpinLock lock(structInfosByEncodingMutex_);
@@ -235,20 +253,31 @@ const StructInfo& FFICall::GetStructInfo(const StructMeta* structMeta,
     structName = structMeta->name();
   }
   return FFICall::GetStructInfo(fieldsCount, fieldEncoding, fieldNames,
-                                structName);
+                                structMeta->layout(), structName);
 }
 
-const StructInfo& FFICall::GetStructInfo(size_t fieldsCount,
-                                         const TypeEncoding* fieldEncoding,
-                                         const String* fieldNames,
-                                         std::string structName) {
+static size_t AlignTo(size_t value, size_t alignment) {
+  return (value + alignment - 1) / alignment * alignment;
+}
+
+const StructInfo& FFICall::GetStructInfo(
+    size_t fieldsCount, const TypeEncoding* fieldEncoding,
+    const String* fieldNames, const std::optional<RecordLayout>& layout,
+    std::string structName) {
   if (structName.empty()) {
     const TypeEncoding* temp = fieldEncoding;
     std::stringstream ss;
     for (int i = 0; i < fieldsCount; i++) {
       std::string fieldName = fieldNames[i].valuePtr();
       ss << fieldName << "_" << temp->type;
+      if (layout) {
+        ss << "@" << layout->fields[i].offsetInBits << ":"
+           << layout->fields[i].bitWidth;
+      }
       temp = temp->next();
+    }
+    if (layout) {
+      ss << "@" << layout->size << ":" << layout->alignment;
     }
     structName = ss.str();
   }
@@ -264,9 +293,9 @@ const StructInfo& FFICall::GetStructInfo(size_t fieldsCount,
   std::vector<StructField> fields;
   fields.reserve(fieldsCount);
   ffi_type* ffiType =
-      new ffi_type({.size = 0, .alignment = 0, .type = FFI_TYPE_STRUCT});
+      new ffi_type({.size = 0, .alignment = 1, .type = FFI_TYPE_STRUCT});
 
-  ffiType->elements = new ffi_type*[fieldsCount + 1];
+  std::vector<ffi_type*> elements;
 
 #if defined(__x86_64__)
     bool hasNestedStruct = false;
@@ -277,26 +306,42 @@ const StructInfo& FFICall::GetStructInfo(size_t fieldsCount,
 #if defined(__x86_64__)
         hasNestedStruct = hasNestedStruct || (fieldFFIType->type == FFI_TYPE_STRUCT);
 #endif
-        ffiType->elements[i] = fieldFFIType;
+        size_t offsetInBits =
+            layout ? layout->fields[i].offsetInBits
+                   : AlignTo(ffiType->size, fieldFFIType->alignment) * 8;
+        int bitWidth = layout ? layout->fields[i].bitWidth : -1;
+        size_t end = offsetInBits / 8 + fieldFFIType->size;
 
-        size_t offset = ffiType->size;
-        unsigned short alignment = fieldFFIType->alignment;
+        if (bitWidth >= 0) {
+          // libffi has no bitfields: the bytes they take stand for them.
+          end = (offsetInBits + bitWidth + 7) / 8;
+          for (size_t byte = std::max(offsetInBits / 8, ffiType->size);
+               byte < end; byte++) {
+            elements.push_back(&ffi_type_uint8);
+          }
+        } else if (fieldFFIType->size > 0) {
+          elements.push_back(fieldFFIType);
+        }
 
-        size_t padding = (alignment - (offset % alignment)) % alignment;
+        fields.emplace_back(offsetInBits, bitWidth, fieldFFIType,
+                            fieldNames[i].valuePtr(), fieldEncoding);
 
-        std::string fieldName = fieldNames[i].valuePtr();
-        offset += padding;
-        StructField field(offset, fieldFFIType, fieldName, fieldEncoding);
-
-        fields.push_back(field);
-
-        ffiType->size = offset + fieldFFIType->size;
+        ffiType->size = std::max(ffiType->size, end);
         ffiType->alignment = std::max(ffiType->alignment, fieldFFIType->alignment);
 
         fieldEncoding = fieldEncoding->next();
     }
 
-    ffiType->elements[fieldsCount] = nullptr;
+    if (layout) {
+      ffiType->size = layout->size;
+      ffiType->alignment = layout->alignment;
+    } else {
+      ffiType->size = AlignTo(ffiType->size, ffiType->alignment);
+    }
+
+    ffiType->elements = new ffi_type*[elements.size() + 1];
+    std::copy(elements.begin(), elements.end(), ffiType->elements);
+    ffiType->elements[elements.size()] = nullptr;
 
 #if defined(__x86_64__)
     /*

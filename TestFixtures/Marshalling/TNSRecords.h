@@ -132,6 +132,71 @@ typedef struct StructWithVectorAndDouble {
     double dbl; //offset 16, size 8
 } StructWithVectorAndDouble;
 
+typedef struct __attribute__((packed)) TNSPackedStruct {
+  uint8_t a;
+  double b;
+  uint16_t c;
+  struct {
+    uint8_t d;
+    uint32_t e;
+  } inner;
+} TNSPackedStruct;
+
+typedef struct TNSStructWithPackedPart {
+  uint8_t a;
+  struct __attribute__((packed)) {
+    uint8_t b;
+    uint32_t c;
+  } part;
+  uint32_t d;
+} TNSStructWithPackedPart;
+
+typedef struct TNSBitfieldStruct {
+  uint32_t a : 3;
+  int32_t b : 5;
+  bool c : 1;
+  uint32_t : 4;
+  uint64_t wide : 50;
+  int16_t tail;
+  float number;
+} TNSBitfieldStruct;
+
+typedef struct TNSPaddedStruct {
+  double a;
+  int32_t b;
+} TNSPaddedStruct;
+
+typedef struct TNSStructAroundStructs {
+  int32_t a;
+  TNSStructWith2Doubles b;
+  int32_t c;
+  TNSSimpleStruct d;
+  int32_t* e;
+  struct {
+    int64_t f;
+    int32_t g;
+  } h;
+  bool i;
+  int32_t j[2];
+  int32_t k;
+} TNSStructAroundStructs;
+
+typedef struct TNSStructWithFlexibleArray {
+  int32_t count;
+  int16_t items[];
+} TNSStructWithFlexibleArray;
+
+TNSPackedStruct getPackedStruct();
+double sumPackedStruct(TNSPackedStruct value);
+TNSStructWithPackedPart getStructWithPackedPart();
+int64_t sumStructWithPackedPart(TNSStructWithPackedPart value);
+TNSBitfieldStruct getBitfieldStruct();
+NSString* describeBitfieldStruct(TNSBitfieldStruct value);
+TNSPaddedStruct getPaddedStruct(uint8_t padding);
+double sumPaddedStructs(TNSPaddedStruct* values, int32_t count);
+NSString* describeStructAroundStructs(TNSStructAroundStructs* value);
+TNSStructWithFlexibleArray* getStructWithFlexibleArray();
+
 TNSVerySimpleStruct getSimpleStruct();
 CGRect getRectStruct();
 TNSComplexStruct getComplexStruct();
@@ -203,5 +268,13 @@ simd_float4x4 _SCNMatrix4ToMat4(SCNMatrix4 m);
 SCNVector3 _SCNVector3FromFloat3(simd_float3 v);
 SCNVector4 _SCNVector4FromFloat4(simd_float4 v);
 SCNMatrix4 _SCNMatrix4FromMat4(simd_float4x4 m);
+
+typedef struct TNSStructAroundVector {
+  char a;
+  simd_float3 b;
+  float c;
+} TNSStructAroundVector;
+TNSStructAroundVector getStructAroundVector();
+float sumStructAroundVector(TNSStructAroundVector value);
 
 CGRect getStructFromCallback(CGRect (*f)());

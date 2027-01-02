@@ -120,11 +120,23 @@ struct V8EmptyValueArgs : public V8Args {
 
 struct StructField {
  public:
-  StructField(ptrdiff_t offset, ffi_type* ffiType, std::string name,
-              const TypeEncoding* encoding)
-      : offset_(offset), ffiType_(ffiType), name_(name), encoding_(encoding) {}
+  // `bitWidth` is -1 for a field that is not a bitfield.
+  StructField(size_t offsetInBits, int bitWidth, ffi_type* ffiType,
+              std::string name, const TypeEncoding* encoding)
+      : offsetInBits_(offsetInBits),
+        bitWidth_(bitWidth),
+        ffiType_(ffiType),
+        name_(name),
+        encoding_(encoding) {}
 
-  ptrdiff_t Offset() const { return this->offset_; }
+  // Of a bitfield, the byte its first bit is in.
+  ptrdiff_t Offset() const { return this->offsetInBits_ / 8; }
+
+  bool IsBitfield() const { return this->bitWidth_ >= 0; }
+
+  size_t OffsetInBits() const { return this->offsetInBits_; }
+
+  int BitWidth() const { return this->bitWidth_; }
 
   ffi_type* FFIType() const { return this->ffiType_; }
 
@@ -133,7 +145,8 @@ struct StructField {
   const TypeEncoding* Encoding() const { return this->encoding_; }
 
  private:
-  ptrdiff_t offset_;
+  size_t offsetInBits_;
+  int bitWidth_;
   ffi_type* ffiType_;
   std::string name_;
   const TypeEncoding* encoding_;

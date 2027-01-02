@@ -9,6 +9,20 @@ namespace tns {
 
 using namespace std;
 
+const char* MetaFile::incompatibility(const void* metadataPtr) {
+  const MetaFileHeader* header = static_cast<const MetaFileHeader*>(metadataPtr);
+  if (memcmp(header->magic, MetaFileHeader::kMagic, sizeof(header->magic)) != 0) {
+    return "it has no header; the metadata generator that made it is older than this runtime";
+  }
+  if (header->version != MetaFileHeader::kVersion) {
+    return "its format has another version than this runtime reads";
+  }
+  if (header->pointerSize != sizeof(void*) || header->longSize != sizeof(long)) {
+    return "it was generated for another architecture";
+  }
+  return nullptr;
+}
+
 void LogMetadataUnavailable(const char* identifierString, uint8_t majorVersion,
                             uint8_t minorVersion, const char* baseName) {
   Log(@"** \"%s\" introduced in iOS SDK %d.%d is currently unavailable, attempting to load its "
