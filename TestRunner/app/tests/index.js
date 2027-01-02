@@ -141,6 +141,7 @@ require("./GCFinalizerTests");
 require("./NativeCallbackSelfTests");
 require("./JSAccessorEncodingTests");
 require("./JSAccessorReceiverTests");
+require("./KeyValueObservedInstanceTests");
 require("./WrapperLifetimeTests");
 require("./WrapperLifetimeModesTests");
 require("./WrapperLifetimeWeakCollectionsTests");
