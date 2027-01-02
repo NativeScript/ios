@@ -57,6 +57,36 @@ bool IsKVOSubclassOf(Class klass, Class base) {
          strncmp(class_getName(klass), prefix, sizeof(prefix) - 1) == 0;
 }
 
+// Whether a JS call of a native method on `target` runs the implementation of
+// the native class below its JS classes instead of messaging the object, which
+// would run a JS override again when that override is what makes the call.
+bool CallsNativeBase(Isolate* isolate, id target, SEL selector) {
+  Class targetClass = object_getClass(target);
+  Class nativeClass = ClassBuilder::FindNativeClass(targetClass);
+  if (nativeClass == targetClass) {
+    return false;
+  }
+  auto cache = Caches::Get(isolate);
+  auto isJsClass = [&cache](Class klass) {
+    return cache->ClassPrototypes.find(std::string_view(class_getName(klass))) !=
+           cache->ClassPrototypes.end();
+  };
+  if (isJsClass(targetClass)) {
+    return true;
+  }
+  // An instance of a subclass made at run time, as key-value observing does.
+  // That subclass has overrides of its own (the setters that notify), so the
+  // object is still messaged unless the message would reach a JS override.
+  for (Class klass = class_getSuperclass(targetClass); klass != nil && klass != nativeClass;
+       klass = class_getSuperclass(klass)) {
+    if (isJsClass(klass)) {
+      return class_getMethodImplementation(klass, selector) !=
+             class_getMethodImplementation(nativeClass, selector);
+    }
+  }
+  return false;
+}
+
 // Canary mode: constructors of wrappers that carry the canary handlers, per
 // CanaryKind (kNone has none).
 struct CanaryWrapperConstructors {
@@ -151,7 +181,6 @@ Local<Value> ArgConverter::Invoke(Local<Context> context, Class klass, Local<Obj
   id target = nil;
   Class allocKlass = nil;
   bool instanceMethod = !receiver.IsEmpty();
-  bool callSuper = false;
   WrapperLifetime::DrainAtCallEntry(isolate);
   if (instanceMethod) {
     BaseDataWrapper* wrapper = tns::GetValue(isolate, receiver);
@@ -181,11 +210,6 @@ Local<Value> ArgConverter::Invoke(Local<Context> context, Class klass, Local<Obj
         tns::ThrowReleasedObject(isolate, tns::ReleasedReason::kNone,
                                  std::string("method '") + jsNameStr + "' receiver");
       }
-
-      auto cache = Caches::Get(isolate);
-      auto it = cache->ClassPrototypes.find(std::string_view(object_getClassName(target)));
-      // For extended classes we will call the base method
-      callSuper = isMethodCallback && it != cache->ClassPrototypes.end();
     } else {
       ThrowInvalidReceiver(isolate, klass, meta,
                            "a receiver that is not a native object instance (wrapper type " +
@@ -221,6 +245,9 @@ Local<Value> ArgConverter::Invoke(Local<Context> context, Class klass, Local<Obj
     std::string errorMessage = errorStream.str();
     throw NativeScriptException(errorMessage);
   }
+
+  bool callSuper =
+      isMethodCallback && target != nil && CallsNativeBase(isolate, target, meta->selector());
 
   if (allocKlass != nil) {
     // The +1 belongs to the initializer invoked below, which consumes it. If
